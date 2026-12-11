@@ -18,3 +18,6 @@ Read `HANDOFF.md` and `README.md` in this version folder before editing any file
 3. `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build` succeeds (if desktop/packaging files were touched).
 4. `./target/release/mimirwell-cli --run-screener --digest` runs cleanly (if CLI/core/market crates were touched).
 5. Update `HANDOFF.md` with exact changes, new constraints, and updated next steps.
+
+## Google Drive Mount (`ai`)
+- Google Drive is mounted locally at `/home/greg/GoogleDrive`. Sync release docs directly via `cp` to `/home/greg/GoogleDrive/mimirwell/v<VERSION>/` (no `rclone copy` needed).

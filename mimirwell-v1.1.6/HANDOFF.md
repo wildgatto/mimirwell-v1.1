@@ -22,3 +22,6 @@
 1. **SimpleFIN Account Mapping UI:** Account-matching panel in **6. Vault & Data Hub** for users who opt into SimpleFIN Bridge syncing.
 2. **Smart Rules Editor UI:** Create, test, and edit merchant auto-categorization rules in **2. Cash & Flow**.
 3. **Recurring Bills & Budgets Editor:** Add/edit/delete recurring bills and monthly category budget limits directly in the UI.
+
+## 4. Build Host & Drive Sync
+* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.1.6/`.
