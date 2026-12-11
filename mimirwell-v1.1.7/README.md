@@ -1,4 +1,4 @@
-# MimirWell Wealth OS (`v1.1.6`)
+# MimirWell Wealth OS (`v1.1.7`)
 
 MimirWell is a local-first, privacy-focused personal finance and wealth management desktop application built with a **6-crate Rust Cargo Workspace**, **Tauri 2**, **React 19 / TypeScript / Vite**, and bundled **SQLite3** (`rusqlite`).
 
@@ -7,8 +7,8 @@ MimirWell is a local-first, privacy-focused personal finance and wealth manageme
 ## Architecture & Workspace Layout
 
 ```text
-mimirwell-v1.1.6/
-├── Cargo.toml                  # Workspace manifest (v1.1.6)
+mimirwell-v1.1.7/
+├── Cargo.toml                  # Workspace manifest (v1.1.7)
 ├── build_v1.sh                 # Full test, UI build, CLI & bundle script
 ├── crates/
 │   ├── mimirwell-core/         # SQLite3 ledger, double-entry engine, GnuCash/QFX/OFX/QIF/CSV/SimpleFIN I/O, backups
@@ -47,7 +47,7 @@ mimirwell-v1.1.6/
 ## Build, Test & Run
 
 ```bash
-cd mimirwell-v1.1.6
+cd mimirwell-v1.1.7
 
 # 1. Run workspace unit & integration tests
 cargo test --workspace
