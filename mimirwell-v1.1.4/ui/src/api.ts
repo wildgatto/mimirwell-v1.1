@@ -1,0 +1,139 @@
+import { invoke } from '@tauri-apps/api/core';
+import { open, save } from '@tauri-apps/plugin-dialog';
+
+export interface Account {
+  id: string; parent_id: string | null; name: string; account_type: string;
+  tax_bucket: string; currency: string; owner: string; is_liquid: boolean;
+  asset_category: string; linked_asset_id: string | null;
+  hidden: boolean; closed: boolean; beneficiary: string;
+}
+export interface AccountTreeNode {
+  account: Account; full_path: string; depth: number;
+  direct_balance: string; rolled_up_balance: string; usd_rolled_up_balance: string;
+  net_equity: string | null; has_children: boolean; split_count: number;
+}
+export interface Split {
+  id: string; transaction_id: string; account_id: string; account_name: string;
+  amount: string; memo: string; reconcile_state: string;
+}
+export interface Transaction {
+  id: string; date: string; description: string; fitid: string | null; splits: Split[];
+}
+export interface Holding {
+  id: string; account_id: string; account_name: string; tax_bucket: string;
+  ticker: string; asset_class: string; sector: string; shares: string;
+  cost_basis: string; current_price: string; expense_ratio_pct: number;
+  dividend_yield_pct: number; market_value: string; unrealized_gain: string;
+  est_annual_dividend: string; est_annual_fee: string;
+}
+export interface PortfolioAnalytics {
+  total_market_value: string; total_cost_basis: string; total_unrealized_gain: string;
+  total_return_pct: number; est_annual_dividends: string; portfolio_yield_pct: number;
+  weighted_expense_ratio_pct: number; est_annual_fee_drag: string; benchmark_spy_ytd_pct: number;
+  drift_rows: { asset_class: string; actual_value: string; actual_pct: number; target_pct: number; drift_pct: number; rebalance_action: string; }[];
+}
+export interface ScreenerResult {
+  id: string; run_date: string; ticker: string; name: string; sector: string; price: string;
+  total_score: number; value_score: number; quality_score: number; momentum_score: number;
+  income_score: number; signal: string; rationale: string; ai_thesis_json: string | null;
+}
+export interface WatchlistItem {
+  id: string; ticker: string; target_buy_price: string; notes: string;
+  current_price: string; alert_triggered: boolean;
+}
+export interface SavingsGoal {
+  id: string; name: string; category: string; target_amount: string;
+  current_amount: string; target_date: string; priority: number;
+  progress_pct: number; monthly_needed: string;
+}
+export interface BudgetStatus {
+  id: string; account_id: string; account_name: string; monthly_limit: string;
+  rollover: boolean; actual_spent: string; remaining: string; pct_used: number;
+}
+export interface CashflowForecastPoint {
+  date: string; projected_balance: string; delta: string; note: string;
+}
+export interface EstateDocument {
+  id: string; title: string; category: string; location: string; notes: string; verified: boolean;
+}
+export interface AiThesisCard {
+  ticker: string; bull_case: string; bear_case: string; key_risks: string; portfolio_fit: string; source: string;
+}
+export interface PreTradeSimulation {
+  ticker: string; action: string; trade_value: string; target_bucket: string;
+  tax_placement_advice: string; wash_sale_risk: boolean; wash_sale_note: string;
+  estimated_realized_gain: string; projected_magi: number; irmaa_headroom_after: number;
+  irmaa_breached: boolean; post_trade_ticker_weight_pct: number;
+}
+export interface CommandCenterSummary {
+  total_assets: string; total_liabilities: string; net_worth: string;
+  liquid_net_worth: string; illiquid_net_worth: string; liquid_cash: string; invested_assets: string;
+  savings_rate_pct: number; debt_to_asset_pct: number; emergency_runway_months: number;
+  ytd_realized_st: string; ytd_realized_lt: string;
+  balance_sheet_tree: AccountTreeNode[];
+  category_breakdown: { category: string; amount: string; pct: number; }[];
+  net_worth_history: { date: string; net_worth: string; liquid_net_worth: string; }[];
+  action_inbox: { severity: string; category: string; title: string; detail: string; target_hub: string; target_id: string | null; }[];
+}
+export interface RetirementInput {
+  spouse_a_age: number; spouse_b_age: number; spouse_a_ss_age: number; spouse_b_ss_age: number;
+  spouse_a_ss_annual: number; spouse_b_ss_annual: number; taxable_balance: number;
+  traditional_balance: number; roth_balance: number; annual_spending: number;
+  healthcare_bridge_annual: number; part_time_income_annual: number; part_time_years: number;
+  expected_return_pct: number; inflation_pct: number;
+  life_event_year_offset: number; life_event_delta: number;
+}
+export interface RetirementResult {
+  success_rate_pct: number; irmaa_cliff_mfj_2026: number; current_est_magi: number;
+  roth_conversion_headroom_22pct: number; irmaa_headroom: number;
+  limits_2026: { k401_base: number; k401_catchup_50: number; ira_base: number; ira_catchup_50: number; hsa_family: number; };
+  limits_2027: { k401_base: number; k401_catchup_50: number; ira_base: number; ira_catchup_50: number; hsa_family: number; };
+  projections: { year: number; spouse_a_age: number; p10_balance: number; p50_balance: number; p90_balance: number; }[];
+}
+export interface DebtPayoffComparison {
+  snowball_months: number; snowball_interest: number;
+  avalanche_months: number; avalanche_interest: number; interest_saved_by_avalanche: number;
+}
+
+export const api = {
+  getCommandCenter: (ownerFilter: string) => invoke<CommandCenterSummary>('get_command_center', { ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
+  getAccountTree: (includeHidden = false, ownerFilter = 'All') => invoke<AccountTreeNode[]>('get_account_tree', { includeHidden, ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
+  deleteAccount: (accountId: string) => invoke<string>('delete_account', { accountId }),
+  listTransactions: (accountId: string | null, includeSubaccounts: boolean, search: string) => invoke<Transaction[]>('list_transactions', { accountId, includeSubaccounts, search: search || null }),
+  listBudgets: () => invoke<BudgetStatus[]>('list_budgets'),
+  forecastCashflow: (daysAhead: number) => invoke<CashflowForecastPoint[]>('forecast_cashflow', { daysAhead }),
+  listHoldings: () => invoke<Holding[]>('list_holdings'),
+  getPortfolioAnalytics: () => invoke<PortfolioAnalytics>('get_portfolio_analytics'),
+  listWatchlist: () => invoke<WatchlistItem[]>('list_watchlist'),
+  addWatchlistItem: (ticker: string, targetPrice: string, notes: string) => invoke<string>('add_watchlist_item', { ticker, targetPrice, notes }),
+  listGoals: () => invoke<SavingsGoal[]>('list_goals'),
+  compareDebts: (debts: { name: string; balance: number; apr_pct: number; min_payment: number }[], extraMonthly: number) => invoke<DebtPayoffComparison>('compare_debts', { debts, extraMonthly }),
+  listScreenerResults: () => invoke<ScreenerResult[]>('list_screener_results'),
+  runScreener: (weights?: { value_weight: number; quality_weight: number; momentum_weight: number; income_weight: number }) => invoke<ScreenerResult[]>('run_screener', { weights: weights ?? null }),
+  generateAiThesis: (ticker: string, ollamaUrl: string, model: string) => invoke<AiThesisCard>('generate_ai_thesis', { ticker, ollamaUrl, model }),
+  askAi: (question: string, ollamaUrl: string, model: string) => invoke<string>('ask_ai', { question, ollamaUrl, model }),
+  simulateTrade: (req: { account_id: string; ticker: string; action: string; shares: string; price: string; estimated_magi_before: number; }) => invoke<PreTradeSimulation>('simulate_trade', { req }),
+  commitTrade: (args: { accountId: string; ticker: string; assetClass: string; action: string; shares: string; price: string; }) => invoke<string>('commit_trade', args),
+  runRetirement: (input: RetirementInput) => invoke<RetirementResult>('run_retirement', { input }),
+  claimSimpleFin: (setupToken: string) => invoke<string>('claim_simplefin', { setupToken }),
+  syncSimpleFinNow: (daysBack: number) => invoke<{ message: string }>('sync_simplefin_now', { daysBack }),
+  importGnuCash: (path: string, skipHidden: boolean, skipClosed: boolean) => invoke<{ message: string }>('import_gnucash', { path, skipHidden, skipClosed }),
+  importStatement: (path: string, targetAccountId: string, offsetAccountId: string) => invoke<string>('import_statement', { path, targetAccountId, offsetAccountId }),
+  clearDatabase: () => invoke<string>('clear_database'),
+  loadDemoData: () => invoke<string>('load_demo_data'),
+  createStarterAccounts: () => invoke<string>('create_starter_accounts'),
+  listEstateDocs: () => invoke<EstateDocument[]>('list_estate_docs'),
+  exportIceBinder: (path: string) => invoke<string>('export_ice_binder', { path }),
+  exportCsv: (path: string) => invoke<string>('export_csv', { path }),
+  runBackup: (dir: string) => invoke<string>('run_backup', { dir }),
+  updateQuotes: (provider: string) => invoke<string>('update_quotes', { provider }),
+  pickFile: async (title: string) => { const res = await open({ title, multiple: false }); return typeof res === 'string' ? res : null; },
+  pickFolder: async (title: string) => { const res = await open({ title, directory: true, multiple: false }); return typeof res === 'string' ? res : null; },
+  saveFile: async (title: string, defaultPath: string) => (await save({ title, defaultPath })) ?? null,
+};
+
+export function fmtUsd(v: string | number): string {
+  const n = typeof v === 'string' ? parseFloat(v) : v;
+  if (Number.isNaN(n)) return '$0.00';
+  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}

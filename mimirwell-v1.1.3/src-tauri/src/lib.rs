@@ -1,0 +1,296 @@
+use mimirwell_ai::{ask_wealth_assistant, generate_stock_thesis, AiThesisCard};
+use mimirwell_core::{
+    gnucash_import, io_ofx_csv, simplefin, AccountTreeNode, BudgetStatus, CashflowForecastPoint,
+    CommandCenterSummary, Database, EstateDocument, GnuCashImportOptions, Holding, ImportSummary,
+    RecurringBill, SavingsGoal, ScreenerResult, WatchlistItem,
+};
+use mimirwell_market::{
+    compute_portfolio_analytics, refresh_portfolio_quotes, run_quantitative_screener,
+    simulate_pre_trade, PortfolioAnalytics, PreTradeRequest, PreTradeSimulation, QuoteProvider,
+    ScreenerWeights,
+};
+use mimirwell_planner::{
+    compare_debt_payoff, run_retirement_simulation, DebtAccountInput, DebtPayoffComparison,
+    RetirementInput, RetirementResult,
+};
+use rust_decimal::Decimal;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Mutex;
+use tauri::State;
+
+struct AppState {
+    db: Mutex<Database>,
+}
+
+fn default_db_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/mimirwell/mimirwell.db")
+}
+
+#[tauri::command]
+fn get_command_center(state: State<AppState>, owner_filter: Option<String>) -> Result<CommandCenterSummary, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_command_center_summary(owner_filter.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_account_tree(state: State<AppState>, include_hidden: bool, owner_filter: Option<String>) -> Result<Vec<AccountTreeNode>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_account_tree(include_hidden, owner_filter.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_account(state: State<AppState>, account_id: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_account(&account_id).map_err(|e| e.to_string())?;
+    Ok("Account deleted cleanly.".into())
+}
+
+#[tauri::command]
+fn list_transactions(state: State<AppState>, account_id: Option<String>, include_subaccounts: bool, search: Option<String>) -> Result<Vec<mimirwell_core::Transaction>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_transactions(account_id.as_deref(), include_subaccounts, search.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_budgets(state: State<AppState>) -> Result<Vec<BudgetStatus>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_budgets().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_recurring_bills(state: State<AppState>) -> Result<Vec<RecurringBill>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_recurring_bills().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn forecast_cashflow(state: State<AppState>, days_ahead: i64) -> Result<Vec<CashflowForecastPoint>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.forecast_cashflow(days_ahead).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_holdings(state: State<AppState>) -> Result<Vec<Holding>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_holdings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_portfolio_analytics(state: State<AppState>) -> Result<PortfolioAnalytics, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    compute_portfolio_analytics(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_watchlist(state: State<AppState>) -> Result<Vec<WatchlistItem>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_watchlist().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_watchlist_item(state: State<AppState>, ticker: String, target_price: String, notes: String) -> Result<String, String> {
+    let px = Decimal::from_str(target_price.trim()).map_err(|_| "Invalid target price".to_string())?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_watchlist(&ticker, px, &notes).map_err(|e| e.to_string())?;
+    Ok(format!("Watchlist alert saved for {} at ${}.", ticker.to_uppercase(), px))
+}
+
+#[tauri::command]
+fn list_goals(state: State<AppState>) -> Result<Vec<SavingsGoal>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_goals().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn compare_debts(debts: Vec<DebtAccountInput>, extra_monthly: f64) -> Result<DebtPayoffComparison, String> {
+    Ok(compare_debt_payoff(&debts, extra_monthly))
+}
+
+#[tauri::command]
+fn run_screener(state: State<AppState>, weights: Option<ScreenerWeights>) -> Result<Vec<ScreenerResult>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    run_quantitative_screener(&db, weights.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_screener_results(state: State<AppState>) -> Result<Vec<ScreenerResult>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let existing = db.list_screener_results().map_err(|e| e.to_string())?;
+    if existing.is_empty() {
+        return run_quantitative_screener(&db, ScreenerWeights::default()).map_err(|e| e.to_string());
+    }
+    Ok(existing)
+}
+
+#[tauri::command]
+fn generate_ai_thesis(state: State<AppState>, ticker: String, ollama_url: String, model: String) -> Result<AiThesisCard, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let list = db.list_screener_results().map_err(|e| e.to_string())?;
+    let cand = list.into_iter().find(|c| c.ticker.eq_ignore_ascii_case(&ticker))
+        .ok_or_else(|| format!("Ticker {ticker} not found"))?;
+    let card = generate_stock_thesis(&cand, &ollama_url, &model);
+    let json = serde_json::to_string(&card).map_err(|e| e.to_string())?;
+    db.attach_ai_thesis(&cand.ticker, &json).map_err(|e| e.to_string())?;
+    Ok(card)
+}
+
+#[tauri::command]
+fn ask_ai(state: State<AppState>, question: String, ollama_url: String, model: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let s = db.get_command_center_summary(None).map_err(|e| e.to_string())?;
+    let p = compute_portfolio_analytics(&db).map_err(|e| e.to_string())?;
+    let ctx = format!(
+        "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo. Portfolio: ${} (Est. Div: ${}/yr, Weighted ER: {:.3}%).",
+        s.net_worth, s.liquid_net_worth, s.illiquid_net_worth, s.total_liabilities,
+        s.savings_rate_pct, s.emergency_runway_months, p.total_market_value, p.est_annual_dividends, p.weighted_expense_ratio_pct
+    );
+    Ok(ask_wealth_assistant(&question, &ctx, &ollama_url, &model))
+}
+
+#[tauri::command]
+fn simulate_trade(state: State<AppState>, req: PreTradeRequest) -> Result<PreTradeSimulation, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    simulate_pre_trade(&db, &req).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn commit_trade(state: State<AppState>, account_id: String, ticker: String, asset_class: String, action: String, shares: String, price: String) -> Result<String, String> {
+    let sh = Decimal::from_str(shares.trim()).map_err(|_| "Invalid share count".to_string())?;
+    let px = Decimal::from_str(price.trim()).map_err(|_| "Invalid share price".to_string())?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let holdings = db.list_holdings().map_err(|e| e.to_string())?;
+    let existing = holdings.iter().find(|h| h.account_id == account_id && h.ticker.eq_ignore_ascii_case(&ticker));
+    let is_buy = action.eq_ignore_ascii_case("BUY");
+    let (new_shares, new_basis) = match existing {
+        Some(h) if is_buy => (h.shares + sh, h.cost_basis + (sh * px)),
+        Some(h) => {
+            let rem = (h.shares - sh).max(Decimal::ZERO);
+            let ratio = if h.shares.is_zero() { Decimal::ZERO } else { rem / h.shares };
+            (rem, (h.cost_basis * ratio).round_dp(2))
+        }
+        None if is_buy => (sh, (sh * px).round_dp(2)),
+        None => return Err("Cannot sell a ticker not held in this account.".into()),
+    };
+    db.upsert_holding(&account_id, &ticker, &asset_class, "Equity", new_shares, new_basis, px, 0.05, 1.50).map_err(|e| e.to_string())?;
+    Ok(format!("Committed {} {} shares of {} @ ${}.", action.to_uppercase(), sh, ticker.to_uppercase(), px))
+}
+
+#[tauri::command]
+fn run_retirement(input: RetirementInput) -> Result<RetirementResult, String> {
+    Ok(run_retirement_simulation(&input))
+}
+
+#[tauri::command]
+fn claim_simplefin(state: State<AppState>, setup_token: String) -> Result<String, String> {
+    let access_url = simplefin::claim_setup_token(&setup_token).map_err(|e| e.to_string())?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.set_setting("simplefin_access_url", &access_url).map_err(|e| e.to_string())?;
+    Ok("SimpleFIN Bridge linked and stored locally.".into())
+}
+
+#[tauri::command]
+fn sync_simplefin_now(state: State<AppState>, days_back: i64) -> Result<ImportSummary, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let access_url = db.get_setting("simplefin_access_url").map_err(|e| e.to_string())?
+        .ok_or_else(|| "No SimpleFIN Bridge linked yet. Claim a setup token first.".to_string())?;
+    simplefin::sync_simplefin(&db, &access_url, days_back).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_gnucash(state: State<AppState>, path: String, skip_hidden: bool, skip_closed: bool) -> Result<ImportSummary, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    gnucash_import::import_gnucash_file(&db, std::path::Path::new(path.trim()), GnuCashImportOptions { skip_hidden, skip_closed }).map_err(|e| e.to_string())
+}
+
+
+#[tauri::command]
+fn import_statement(
+    state: State<AppState>,
+    path: String,
+    target_account_id: String,
+    offset_account_id: String,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let p = std::path::Path::new(path.trim());
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let count = match ext.as_str() {
+        "qfx" | "ofx" => io_ofx_csv::import_ofx_file(&db, p, target_account_id.trim(), offset_account_id.trim())
+            .map_err(|e| e.to_string())?,
+        "qif" => io_ofx_csv::import_qif_file(&db, p, target_account_id.trim(), offset_account_id.trim())
+            .map_err(|e| e.to_string())?,
+        _ => return Err("Unsupported file type. Please select a .qfx, .ofx, or .qif statement.".into()),
+    };
+    Ok(format!("Imported {count} transaction(s) from {}", p.file_name().and_then(|n| n.to_str()).unwrap_or(&path)))
+}
+
+
+#[tauri::command]
+fn create_starter_accounts(state: State<AppState>) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let n = db.create_starter_accounts().map_err(|e| e.to_string())?;
+    Ok(format!("Created {n} starter account(s): Checking, Credit Card, Uncategorized Expenses, and Deposits & Income."))
+}
+
+#[tauri::command]
+fn clear_database(state: State<AppState>) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.clear_all_data().map_err(|e| e.to_string())?;
+    Ok("Database cleared. Ready for a clean import.".into())
+}
+
+#[tauri::command]
+fn list_estate_docs(state: State<AppState>) -> Result<Vec<EstateDocument>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_estate_documents().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_ice_binder(state: State<AppState>, path: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    io_ofx_csv::export_ice_binder_markdown(&db, std::path::Path::new(path.trim())).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_csv(state: State<AppState>, path: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let n = io_ofx_csv::export_splits_csv(&db, std::path::Path::new(path.trim())).map_err(|e| e.to_string())?;
+    Ok(format!("Exported {n} split rows to {path}"))
+}
+
+#[tauri::command]
+fn run_backup(state: State<AppState>, dir: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let dest = db.backup_to_directory(dir.trim(), 14).map_err(|e| e.to_string())?;
+    Ok(format!("Atomic backup created at {}", dest.display()))
+}
+
+#[tauri::command]
+fn update_quotes(state: State<AppState>, provider: String) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let prov = if provider.eq_ignore_ascii_case("finnhub") { QuoteProvider::Finnhub } else { QuoteProvider::Yahoo };
+    let n = refresh_portfolio_quotes(&db, prov).map_err(|e| e.to_string())?;
+    Ok(format!("Updated {n} live quote(s) via {provider}."))
+}
+
+pub fn run() {
+    let db = Database::open(default_db_path()).expect("Failed to open MimirWell SQLite database");
+    if !db.is_auto_seed_disabled() { let _ = db.seed_demo_data(); }
+    let _ = run_quantitative_screener(&db, ScreenerWeights::default());
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState { db: Mutex::new(db) })
+        .invoke_handler(tauri::generate_handler![
+            get_command_center, get_account_tree, delete_account, list_transactions,
+            list_budgets, list_recurring_bills, forecast_cashflow,
+            list_holdings, get_portfolio_analytics, list_watchlist, add_watchlist_item,
+            list_goals, compare_debts, run_screener, list_screener_results,
+            generate_ai_thesis, ask_ai, simulate_trade, commit_trade,
+            run_retirement, claim_simplefin, sync_simplefin_now, import_gnucash, import_statement, clear_database, create_starter_accounts,
+            list_estate_docs, export_ice_binder, export_csv, run_backup, update_quotes,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MimirWell Tauri application");
+}
