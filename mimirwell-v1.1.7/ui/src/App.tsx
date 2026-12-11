@@ -220,7 +220,7 @@ export default function App() {
       parent_id: null,
       name: '',
       account_type: selectedNode?.account.account_type ?? 'Asset',
-      tax_bucket: 'None',
+      tax_bucket: 'Exempt',
       currency: 'USD',
       owner: 'Joint',
       is_liquid: false,
@@ -688,8 +688,8 @@ export default function App() {
                             <option value="Taxable">Taxable</option>
                             <option value="Traditional">Traditional</option>
                             <option value="Roth">Roth</option>
-                            <option value="HSA">HSA</option>
-                            <option value="None">None</option>
+                            <option value="Hsa">HSA</option>
+                            <option value="Exempt">Exempt</option>
                           </select>
                         </label>
                         <label style={{ fontSize: 12, color: 'var(--muted)' }}>
