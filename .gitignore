@@ -44,3 +44,10 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+**/target/
+**/node_modules/
+**/dist/
+*.db
+*.db-wal
+*.db-shm
+.Trash-1000/
