@@ -1,0 +1,46 @@
+# Rust / Cargo build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite / UI build artifacts
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+
+# Tauri build & generated artifacts
+src-tauri/gen/schemas/
+*.AppImage
+*.deb
+*.rpm
+*.dmg
+*.msi
+*.exe
+
+# Sensitive data, credentials, and local financial databases
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.gnucash
+*.ofx
+*.qif
+*.pem
+*.key
+*.p12
+*.secret
+*.token
+secrets/
+
+# Logs & OS/Editor files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
