@@ -1,14 +1,15 @@
 # MimirWell — Version `v1.1.8` Handoff & Context
 
 ## 1. Current State (`v1.1.8`)
-* **Status:** Compiles cleanly, `cargo test --workspace` passes (7/7), `npm --prefix ui run build` succeeds, `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build` builds Linux bundles (`.deb`, `.rpm`, `.AppImage`), and `./target/release/mimirwell-cli --run-screener --digest` runs cleanly.
+* **Status:** Compiles cleanly, `cargo test --workspace` passes (7/7), `npm --prefix ui run build` succeeds, Linux desktop bundles (`.deb`, `.rpm`, `.AppImage`) build cleanly via `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`, and `./target/release/mimirwell-cli --run-screener --digest` passes.
 * **Changes Included in `v1.1.8` (Bundle A — Daily Workflow Power-Up, from `v1.1.7`):**
   * **Schema Migration (`PRAGMA user_version = 13`, `crates/mimirwell-core/src/db.rs`):** Added idempotent `ensure_column()` migrations for `transactions.needs_review`, `smart_rules.normalized_payee`, and `smart_rules.priority`.
-  * **Auto-Flagged Imports (`crates/mimirwell-core/src/io_ofx_csv.rs`, `simplefin.rs`):** Added `Database::insert_transaction_with_review()` and flagged newly imported OFX/QFX/QIF/CSV and SimpleFIN transactions with `needs_review = true`.
-  * **"Needs Review" Triage Inbox & Bulk Editor (`db.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `bulk_set_needs_review`, `bulk_recategorize_transactions`, and `bulk_normalize_payees` (preserving `SUM(splits) == 0`), plus a **Needs Review** filter toggle, row checkboxes, and bulk triage action bar (**Approve**, **Flag Review**, **Recategorize**, **Rename**) in **2. Cash & Flow → Register & Splits**.
-  * **Smart Rules & Payee Normalizer UI (`db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `list_smart_rules`, `upsert_smart_rule`, `delete_smart_rule`, `preview_smart_rule`, `apply_smart_rules`, and `propose_smart_rules`, wired to a new **Smart Rules & Payees** subtab in **2. Cash & Flow** with priority ordering, live match preview, batch rule execution, and 1-click **Scan & Propose Rules** from register history (100% offline-safe).
+  * **Auto-Flagged Imports (`crates/mimirwell-core/src/io_ofx_csv.rs`, `simplefin.rs`):** Added `Database::insert_transaction_with_review()` so newly imported OFX/QFX/QIF/CSV and SimpleFIN transactions land in the review queue (`needs_review = true`).
+  * **"Needs Review" Triage Inbox & Bulk Editor (`db.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `bulk_set_needs_review`, `bulk_recategorize_transactions`, and `bulk_normalize_payees` (preserving `SUM(splits) == 0`), plus a **Needs Review** filter toggle, row checkboxes, and bulk triage bar (**Approve**, **Flag Review**, **Recategorize**, **Rename**) in **2. Cash & Flow → Register & Splits**.
+  * **Smart Rules & Payee Normalizer UI (`db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `list_smart_rules`, `upsert_smart_rule`, `delete_smart_rule`, `preview_smart_rule`, `apply_smart_rules`, and `propose_smart_rules`, wired to a new **Smart Rules & Payees** subtab in **2. Cash & Flow** with priority ordering, live match preview, batch rule execution, and 1-click **Scan & Propose Rules** (100% offline-safe).
   * **Unit Tests:** Added `v118_tests::smart_rules_and_bulk_triage_preserve_double_entry` in `crates/mimirwell-core/src/db.rs` and updated `v116_tests` user_version check (`>= 12`).
   * Bumped workspace and Tauri bundle versions to `1.1.8` (`Cargo.toml` and `src-tauri/tauri.conf.json`).
+* **Previously Shipped in `v1.1.7`:** Credit-normal display sign normalization (`Income`, `Liability`, `Equity`), cycle-safe `+ Parent` creation and bulk `Move` reparenting (`TaxBucket::Exempt` default + valid enum options), and dark-mode `<select>` contrast fix.
 
 ## 2. Database & Migration Constraints
 * **Default DB Path:** `~/.local/share/mimirwell/mimirwell.db`
