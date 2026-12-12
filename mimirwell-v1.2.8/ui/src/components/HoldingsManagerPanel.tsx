@@ -1,0 +1,440 @@
+import React, { useMemo, useState } from 'react';
+import { api, AccountInvestmentRollup, AccountTreeNode, Holding } from '../api';
+
+interface Props {
+  accounts: AccountTreeNode[];
+  holdings: Holding[];
+  investmentRollups: AccountInvestmentRollup[];
+  fmtUsd: (v: string | number) => string;
+  notify: (msg: string) => void;
+  onRefresh: () => Promise<void>;
+}
+
+const SECURITY_TYPES = ['Stock', 'Mutual Fund', 'ETF', 'Bond', 'REIT', 'Cash / Core', 'Crypto', 'Other'];
+const TAX_BUCKETS = ['Taxable', 'Traditional', 'Roth', 'Hsa', 'Exempt'];
+
+export const HoldingsManagerPanel: React.FC<Props> = ({
+  accounts,
+  holdings,
+  investmentRollups,
+  fmtUsd,
+  notify,
+  onRefresh,
+}) => {
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [acctParentId, setAcctParentId] = useState<string>('');
+  const [acctCategory, setAcctCategory] = useState<string>('Investments');
+  const [acctBucket, setAcctBucket] = useState<string>('Taxable');
+  const [acctName, setAcctName] = useState<string>('');
+
+  const [showHoldingForm, setShowHoldingForm] = useState(false);
+  const [editHoldingId, setEditHoldingId] = useState<string | null>(null);
+  const [hAccountId, setHAccountId] = useState<string>('');
+  const [hTicker, setHTicker] = useState<string>('');
+  const [hAssetClass, setHAssetClass] = useState<string>('Stock');
+  const [hSector, setHSector] = useState<string>('Broad Market');
+  const [hShares, setHShares] = useState<string>('0');
+  const [hCostBasis, setHCostBasis] = useState<string>('0');
+  const [hPrice, setHPrice] = useState<string>('0');
+  const [hEr, setHEr] = useState<string>('0.03');
+  const [hDivYield, setHDivYield] = useState<string>('1.50');
+
+  const rollupChildren = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of investmentRollups) {
+      if (r.parent_id) {
+        map.set(r.parent_id, (map.get(r.parent_id) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [investmentRollups]);
+
+  const rollupById = useMemo(() => {
+    const map = new Map<string, AccountInvestmentRollup>();
+    for (const r of investmentRollups) map.set(r.account_id, r);
+    return map;
+  }, [investmentRollups]);
+
+  const visibleRollups = useMemo(() => {
+    return investmentRollups.filter((r) => {
+      let cur = r.parent_id;
+      let guard = 0;
+      while (cur && guard < 20) {
+        if (collapsedIds.has(cur)) return false;
+        cur = rollupById.get(cur)?.parent_id ?? null;
+        guard++;
+      }
+      return true;
+    });
+  }, [investmentRollups, collapsedIds, rollupById]);
+
+  const toggleCollapse = (id: string) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const collapseAll = () => {
+    const parents = new Set<string>();
+    for (const [pid] of rollupChildren.entries()) parents.add(pid);
+    setCollapsedIds(parents);
+  };
+
+  const expandAll = () => setCollapsedIds(new Set());
+
+  const assetAccounts = useMemo(
+    () => accounts.filter((a) => a.account.account_type === 'Asset' && !a.account.closed),
+    [accounts]
+  );
+
+  const startEditAccount = (node: AccountTreeNode) => {
+    setEditingAccountId(node.account.id);
+    setAcctName(node.account.name);
+    setAcctParentId(node.account.parent_id ?? '');
+    setAcctCategory(node.account.asset_category || 'Investments');
+    setAcctBucket(node.account.tax_bucket || 'Taxable');
+  };
+
+  const saveEditAccount = async (node: AccountTreeNode) => {
+    try {
+      await api.upsertAccount({
+        ...node.account,
+        name: acctName.trim() || node.account.name,
+        parent_id: acctParentId ? acctParentId : null,
+        asset_category: acctCategory,
+        tax_bucket: acctBucket as any,
+      });
+      setEditingAccountId(null);
+      await onRefresh();
+      notify(`Updated account "${acctName.trim() || node.account.name}".`);
+    } catch (e) {
+      notify(`${e}`);
+    }
+  };
+
+  const openNewHolding = () => {
+    setEditHoldingId(null);
+    const defaultAcct = assetAccounts.find((a) => a.account.asset_category === 'Investments') ?? assetAccounts[0];
+    setHAccountId(defaultAcct?.account.id ?? '');
+    setHTicker('');
+    setHAssetClass('Stock');
+    setHSector('Broad Market');
+    setHShares('10');
+    setHCostBasis('1000');
+    setHPrice('100');
+    setHEr('0.03');
+    setHDivYield('1.50');
+    setShowHoldingForm(true);
+  };
+
+  const openEditHolding = (h: Holding) => {
+    setEditHoldingId(h.id);
+    setHAccountId(h.account_id);
+    setHTicker(h.ticker);
+    setHAssetClass(h.asset_class || 'Stock');
+    setHSector(h.sector || 'Broad Market');
+    setHShares(String(h.shares));
+    setHCostBasis(String(h.cost_basis));
+    setHPrice(String(h.current_price));
+    setHEr(String(h.expense_ratio_pct));
+    setHDivYield(String(h.dividend_yield_pct));
+    setShowHoldingForm(true);
+  };
+
+  const saveHolding = async () => {
+    if (!hAccountId || !hTicker.trim()) {
+      notify('Select an investment account and enter a ticker symbol.');
+      return;
+    }
+    try {
+      const payload = {
+        accountId: hAccountId,
+        ticker: hTicker.trim().toUpperCase(),
+        assetClass: hAssetClass,
+        sector: hSector.trim() || 'Broad Market',
+        shares: hShares || '0',
+        costBasis: hCostBasis || '0',
+        currentPrice: hPrice || '0',
+        expenseRatioPct: parseFloat(hEr) || 0,
+        dividendYieldPct: parseFloat(hDivYield) || 0,
+      };
+      if (editHoldingId) {
+        await api.updateHolding({ id: editHoldingId, ...payload });
+        notify(`Updated ${payload.ticker} position.`);
+      } else {
+        await api.upsertHolding(payload);
+        notify(`Added ${payload.ticker} position.`);
+      }
+      setShowHoldingForm(false);
+      setEditHoldingId(null);
+      await onRefresh();
+    } catch (e) {
+      notify(`${e}`);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* SECTION 1: Collapsible Investment Account Rollup */}
+      <div className="card">
+        <div className="header-row" style={{ marginBottom: 10 }}>
+          <div>
+            <h2 style={{ margin: 0 }}>1. Investment Account Rollup (Parent &amp; Sub-Accounts)</h2>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Values roll up dynamically from Shares Held × Ticker DB Price. Click any parent arrow to collapse/expand.
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button className="btn btn-sm" onClick={expandAll}>Expand All</button>
+            <button className="btn btn-sm" onClick={collapseAll}>Collapse All</button>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={async () => {
+                try {
+                  const n = await api.syncInvestmentPortfolios();
+                  await onRefresh();
+                  notify(n > 0 ? `Auto-built ${n} investment portfolio position(s).` : 'Investment portfolios are already synced.');
+                } catch (e) {
+                  notify(`${e}`);
+                }
+              }}
+            >
+              Sync Portfolios from Accounts
+            </button>
+          </div>
+        </div>
+
+        {visibleRollups.length === 0 ? (
+          <p style={{ color: 'var(--muted)', fontSize: 13 }}>
+            No investment rollups yet. Assign an Asset account to <b>Investments</b> below or add a security position.
+          </p>
+        ) : (
+          <table>
+            <thead>
+              <tr>
+                <th>Account Path</th>
+                <th className="right">Positions</th>
+                <th className="right">Market Value</th>
+                <th className="right">Unrealized Gain</th>
+                <th className="right">Est. Div/yr</th>
+                <th className="right">Weighted ER</th>
+                <th>Edit Account</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleRollups.map((r) => {
+                const hasKids = (rollupChildren.get(r.account_id) ?? 0) > 0;
+                const isCollapsed = collapsedIds.has(r.account_id);
+                const acctNode = accounts.find((a) => a.account.id === r.account_id);
+                const isEditing = editingAccountId === r.account_id;
+                return (
+                  <React.Fragment key={r.account_id}>
+                    <tr style={{ fontWeight: r.depth === 0 ? 600 : 400 }}>
+                      <td style={{ paddingLeft: 8 + r.depth * 16 }}>
+                        {hasKids ? (
+                          <button
+                            className="btn btn-sm"
+                            style={{ padding: '1px 6px', marginRight: 6 }}
+                            onClick={() => toggleCollapse(r.account_id)}
+                            title={isCollapsed ? 'Expand sub-accounts' : 'Collapse sub-accounts'}
+                          >
+                            {isCollapsed ? '▸' : '▾'}
+                          </button>
+                        ) : (
+                          <span style={{ display: 'inline-block', width: 24 }} />
+                        )}
+                        {r.account_name}
+                        <span style={{ fontSize: 11, color: 'var(--muted)', marginLeft: 6 }}>({r.full_path})</span>
+                      </td>
+                      <td className="right tabular">{r.holding_count}</td>
+                      <td className="right tabular">{fmtUsd(r.market_value)}</td>
+                      <td className={`right tabular ${parseFloat(r.unrealized_gain) < 0 ? 'neg' : 'pos'}`}>
+                        {fmtUsd(r.unrealized_gain)}
+                      </td>
+                      <td className="right tabular pos">{fmtUsd(r.est_annual_dividend)}</td>
+                      <td className="right tabular">{r.weighted_expense_ratio_pct.toFixed(2)}%</td>
+                      <td>
+                        {acctNode && (
+                          <button className="btn btn-sm" onClick={() => (isEditing ? setEditingAccountId(null) : startEditAccount(acctNode))}>
+                            {isEditing ? 'Cancel' : 'Edit'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                    {isEditing && acctNode && (
+                      <tr>
+                        <td colSpan={7} style={{ background: 'rgba(255,255,255,0.03)', padding: 10 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                            <input
+                              value={acctName}
+                              onChange={(e) => setAcctName(e.target.value)}
+                              placeholder="Account Name"
+                              style={{ width: 180 }}
+                            />
+                            <select value={acctParentId} onChange={(e) => setAcctParentId(e.target.value)}>
+                              <option value="">(Top-Level Investment Parent)</option>
+                              {assetAccounts
+                                .filter((a) => a.account.id !== acctNode.account.id)
+                                .map((a) => (
+                                  <option key={a.account.id} value={a.account.id}>
+                                    Parent: {a.full_path}
+                                  </option>
+                                ))}
+                            </select>
+                            <select value={acctCategory} onChange={(e) => setAcctCategory(e.target.value)}>
+                              <option value="Investments">Category: Investments</option>
+                              <option value="Cash">Category: Cash</option>
+                              <option value="Real Estate">Category: Real Estate</option>
+                              <option value="Crypto">Category: Crypto</option>
+                              <option value="Other">Category: Other</option>
+                            </select>
+                            <select value={acctBucket} onChange={(e) => setAcctBucket(e.target.value)}>
+                              {TAX_BUCKETS.map((b) => (
+                                <option key={b} value={b}>Bucket: {b}</option>
+                              ))}
+                            </select>
+                            <button className="btn btn-sm btn-primary" onClick={() => saveEditAccount(acctNode)}>
+                              Save Account
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* SECTION 2: Separated Security Positions (Tickers / Stocks / Mutual Funds) */}
+      <div className="card">
+        <div className="header-row" style={{ marginBottom: 10 }}>
+          <div>
+            <h2 style={{ margin: 0 }}>2. Security Positions (Stocks, Mutual Funds &amp; ETFs)</h2>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Market Value = Shares Held × Ticker DB Price. Edit any position to classify as Stock / Mutual Fund / ETF or update share count.
+            </div>
+          </div>
+          <button className="btn btn-sm btn-primary" onClick={openNewHolding}>
+            + Add Security Position
+          </button>
+        </div>
+
+        {showHoldingForm && (
+          <div style={{ padding: 12, marginBottom: 12, borderRadius: 8, background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)' }}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>
+              {editHoldingId ? `Edit Position (${hTicker})` : 'Add New Security Position'}
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
+              <label style={{ fontSize: 11 }}>
+                Investment Account
+                <select value={hAccountId} onChange={(e) => setHAccountId(e.target.value)} style={{ width: '100%' }}>
+                  <option value="">Select Account...</option>
+                  {assetAccounts.map((a) => (
+                    <option key={a.account.id} value={a.account.id}>{a.full_path}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Ticker Symbol
+                <input value={hTicker} onChange={(e) => setHTicker(e.target.value.toUpperCase())} placeholder="e.g. VTI, FXAIX, AAPL" style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Security Type
+                <select value={hAssetClass} onChange={(e) => setHAssetClass(e.target.value)} style={{ width: '100%' }}>
+                  {SECURITY_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Sector / Category
+                <input value={hSector} onChange={(e) => setHSector(e.target.value)} placeholder="e.g. US Equity" style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Shares Held
+                <input type="number" step="0.0001" value={hShares} onChange={(e) => setHShares(e.target.value)} style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Price / Share ($)
+                <input type="number" step="0.01" value={hPrice} onChange={(e) => setHPrice(e.target.value)} style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Total Cost Basis ($)
+                <input type="number" step="0.01" value={hCostBasis} onChange={(e) => setHCostBasis(e.target.value)} style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Expense Ratio (%)
+                <input type="number" step="0.01" value={hEr} onChange={(e) => setHEr(e.target.value)} style={{ width: '100%' }} />
+              </label>
+              <label style={{ fontSize: 11 }}>
+                Dividend Yield (%)
+                <input type="number" step="0.01" value={hDivYield} onChange={(e) => setHDivYield(e.target.value)} style={{ width: '100%' }} />
+              </label>
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+              <button className="btn btn-sm btn-primary" onClick={saveHolding}>Save Position</button>
+              <button className="btn btn-sm" onClick={() => { setShowHoldingForm(false); setEditHoldingId(null); }}>Cancel</button>
+            </div>
+          </div>
+        )}
+
+        <table>
+          <thead>
+            <tr>
+              <th>Ticker &amp; Type</th>
+              <th>Account</th>
+              <th>Bucket</th>
+              <th className="right">Shares Held</th>
+              <th className="right">Price (DB)</th>
+              <th className="right">Market Value</th>
+              <th className="right">Gain/Loss</th>
+              <th className="right">ER %</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {holdings.map((h) => (
+              <tr key={h.id}>
+                <td>
+                  <b>{h.ticker}</b>{' '}
+                  <span className="badge badge-hold" style={{ fontSize: 10 }}>{h.asset_class}</span>
+                </td>
+                <td>{h.account_name}</td>
+                <td><span className="badge badge-hold">{h.tax_bucket}</span></td>
+                <td className="right tabular">{parseFloat(h.shares).toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                <td className="right tabular">{fmtUsd(h.current_price)}</td>
+                <td className="right tabular"><b>{fmtUsd(h.market_value)}</b></td>
+                <td className={`right tabular ${parseFloat(h.unrealized_gain) < 0 ? 'neg' : 'pos'}`}>{fmtUsd(h.unrealized_gain)}</td>
+                <td className="right tabular">{h.expense_ratio_pct.toFixed(2)}%</td>
+                <td>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button className="btn btn-sm" onClick={() => openEditHolding(h)}>Edit</button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={async () => {
+                        try {
+                          await api.deleteHolding(h.id);
+                          await onRefresh();
+                          notify(`Deleted ${h.ticker} position.`);
+                        } catch (e) {
+                          notify(`${e}`);
+                        }
+                      }}
+                    >
+                      Del
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
