@@ -1,0 +1,5585 @@
+use crate::error::{LedgerError, Result};
+use crate::models::*;
+use chrono::{Duration, NaiveDate, Utc};
+use rusqlite::{params, Connection};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use uuid::Uuid;
+
+pub struct Database {
+    pub conn: Connection,
+}
+
+impl Database {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn ensure_column(&self, table: &str, col: &str, col_def: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let existing: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !existing.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            self.conn
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), [])?;
+        }
+        Ok(())
+    }
+
+    fn run_migrations(&self, from_version: i64) -> Result<()> {
+        if from_version > 0 && from_version < 12 {
+            self.ensure_column("accounts", "owner", "TEXT NOT NULL DEFAULT 'Joint'")?;
+            self.ensure_column("accounts", "is_liquid", "INTEGER NOT NULL DEFAULT 1")?;
+            self.ensure_column("accounts", "asset_category", "TEXT NOT NULL DEFAULT 'Cash'")?;
+            self.ensure_column("accounts", "linked_asset_id", "TEXT REFERENCES accounts(id) ON DELETE SET NULL")?;
+            self.ensure_column("accounts", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+            self.ensure_column("accounts", "closed", "INTEGER NOT NULL DEFAULT 0")?;
+            self.ensure_column("accounts", "beneficiary", "TEXT NOT NULL DEFAULT ''")?;
+            self.ensure_column("holdings", "expense_ratio_pct", "REAL NOT NULL DEFAULT 0.05")?;
+            self.ensure_column("holdings", "dividend_yield_pct", "REAL NOT NULL DEFAULT 1.50")?;
+        }
+        if from_version > 0 && from_version < 13 {
+            self.ensure_column("transactions", "needs_review", "INTEGER NOT NULL DEFAULT 0")?;
+            self.ensure_column("smart_rules", "normalized_payee", "TEXT NOT NULL DEFAULT ''")?;
+            self.ensure_column("smart_rules", "priority", "INTEGER NOT NULL DEFAULT 100")?;
+        }
+        if from_version > 0 && from_version < 14 {
+            self.ensure_column("goals", "linked_account_id", "TEXT REFERENCES accounts(id) ON DELETE SET NULL")?;
+        }
+        self.conn.execute_batch("PRAGMA user_version = 17;")?;
+        Ok(())
+    }
+
+    pub fn ensure_default_dashboard(&self) -> Result<String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM dashboards ORDER BY is_default DESC, sort_order ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let dash_id = "dash-default".to_string();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dashboards (id, name, is_default, sort_order) VALUES (?1, 'Command Center', 1, 0)",
+            params![&dash_id],
+        )?;
+        self.seed_default_widgets(&dash_id)?;
+        Ok(dash_id)
+    }
+
+    fn seed_default_widgets(&self, dashboard_id: &str) -> Result<()> {
+        let defaults: &[(&str, &str, i64, &str)] = &[
+            ("net_worth_trend", "Net Worth Trend (Total vs. Liquid)", 2, "{}"),
+            ("account_mix", "Asset & Liability Mix", 1, "{}"),
+            ("cashflow_forecast", "Cash Flow Forecast", 1, r#"{"days":90}"#),
+            ("monthly_income_expense", "Monthly Income vs. Expense", 1, r#"{"months":6}"#),
+            ("top_spending_categories", "Top Spending Categories", 1, r#"{"months":3,"limit":8}"#),
+            ("pinned_watchlists", "Pinned Spending Watchlists", 1, "{}"),
+            ("upcoming_bills", "Upcoming Recurring Bills", 1, r#"{"days":30}"#),
+            ("holdings_rollup", "Portfolio Holdings Rollup", 2, "{}"),
+        ];
+        for (idx, (wtype, title, col_span, cfg)) in defaults.iter().enumerate() {
+            let wid = format!("w-{}-{}", dashboard_id, Uuid::new_v4());
+            self.conn.execute(
+                "INSERT INTO dashboard_widgets (id, dashboard_id, widget_type, title, col_span, sort_order, config_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![wid, dashboard_id, wtype, title, col_span, idx as i64, cfg],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_dashboards(&self) -> Result<Vec<DashboardRecord>> {
+        self.ensure_default_dashboard()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, is_default, sort_order FROM dashboards ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let mut dashboards: Vec<DashboardRecord> = stmt
+            .query_map([], |r| {
+                Ok(DashboardRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    is_default: r.get::<_, i64>(2)? != 0,
+                    sort_order: r.get(3)?,
+                    widgets: Vec::new(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        for dash in &mut dashboards {
+            let mut wstmt = self.conn.prepare(
+                "SELECT id, dashboard_id, widget_type, title, col_span, sort_order, config_json
+                 FROM dashboard_widgets WHERE dashboard_id = ?1 ORDER BY sort_order ASC, id ASC",
+            )?;
+            dash.widgets = wstmt
+                .query_map(params![&dash.id], |r| {
+                    Ok(DashboardWidgetRecord {
+                        id: r.get(0)?,
+                        dashboard_id: r.get(1)?,
+                        widget_type: r.get(2)?,
+                        title: r.get(3)?,
+                        col_span: r.get(4)?,
+                        sort_order: r.get(5)?,
+                        config_json: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        Ok(dashboards)
+    }
+
+    pub fn upsert_dashboard(&self, id: Option<&str>, name: &str, is_default: bool) -> Result<String> {
+        let clean = name.trim();
+        let dash_id = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("dash-{}", Uuid::new_v4()));
+        if is_default {
+            self.conn.execute("UPDATE dashboards SET is_default = 0", [])?;
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM dashboards WHERE id = ?1",
+            params![&dash_id],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            self.conn.execute(
+                "UPDATE dashboards SET name = ?1, is_default = ?2 WHERE id = ?3",
+                params![clean, if is_default { 1 } else { 0 }, &dash_id],
+            )?;
+        } else {
+            let next_order: i64 = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM dashboards", [], |r| r.get(0))
+                .unwrap_or(0);
+            self.conn.execute(
+                "INSERT INTO dashboards (id, name, is_default, sort_order) VALUES (?1, ?2, ?3, ?4)",
+                params![&dash_id, clean, if is_default { 1 } else { 0 }, next_order],
+            )?;
+        }
+        Ok(dash_id)
+    }
+
+    pub fn delete_dashboard(&self, id: &str) -> Result<()> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM dashboards", [], |r| r.get(0))?;
+        if count <= 1 {
+            return Err(LedgerError::InvalidInput("Cannot delete the last remaining dashboard.".into()));
+        }
+        self.conn.execute("DELETE FROM dashboard_widgets WHERE dashboard_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM dashboards WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn upsert_dashboard_widget(&self, w: &DashboardWidgetRecord) -> Result<String> {
+        let wid = if w.id.trim().is_empty() {
+            format!("w-{}", Uuid::new_v4())
+        } else {
+            w.id.trim().to_string()
+        };
+        let span = w.col_span.clamp(1, 2);
+        self.conn.execute(
+            "INSERT INTO dashboard_widgets (id, dashboard_id, widget_type, title, col_span, sort_order, config_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               widget_type = excluded.widget_type,
+               title = excluded.title,
+               col_span = excluded.col_span,
+               sort_order = excluded.sort_order,
+               config_json = excluded.config_json",
+            params![&wid, &w.dashboard_id, &w.widget_type, w.title.trim(), span, w.sort_order, &w.config_json],
+        )?;
+        Ok(wid)
+    }
+
+    pub fn delete_dashboard_widget(&self, widget_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM dashboard_widgets WHERE id = ?1", params![widget_id])?;
+        Ok(())
+    }
+
+    pub fn reset_dashboard_widgets(&self, dashboard_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM dashboard_widgets WHERE dashboard_id = ?1", params![dashboard_id])?;
+        self.seed_default_widgets(dashboard_id)?;
+        Ok(())
+    }
+
+    fn ensure_parent_bucket(
+        &self,
+        existing: &[Account],
+        account_type: AccountType,
+        bucket_name: &str,
+        aliases: &[&str],
+        asset_category: &str,
+        is_liquid: bool,
+    ) -> Result<String> {
+        if let Some(found) = existing.iter().find(|a| {
+            a.account_type == account_type
+                && a.parent_id.is_none()
+                && (a.name.eq_ignore_ascii_case(bucket_name)
+                    || aliases.iter().any(|al| a.name.eq_ignore_ascii_case(al)))
+        }) {
+            return Ok(found.id.clone());
+        }
+        let pid = format!("acct-parent-{}", Uuid::new_v4());
+        let parent = Account {
+            id: pid.clone(),
+            parent_id: None,
+            name: bucket_name.to_string(),
+            account_type,
+            tax_bucket: if matches!(account_type, AccountType::Expense | AccountType::Income) {
+                TaxBucket::Exempt
+            } else {
+                TaxBucket::Taxable
+            },
+            currency: "USD".to_string(),
+            owner: "Joint".to_string(),
+            is_liquid,
+            asset_category: asset_category.to_string(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        };
+        self.upsert_account(&parent)?;
+        Ok(pid)
+    }
+
+    pub fn find_or_create_category_account(
+        &self,
+        name: &str,
+        account_type_str: &str,
+    ) -> Result<(String, bool)> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(LedgerError::InvalidInput("Category name cannot be empty.".into()));
+        }
+        let is_investment = account_type_str.eq_ignore_ascii_case("Investment")
+            || account_type_str.eq_ignore_ascii_case("Investments");
+        let (target_type, asset_cat, is_liquid, tax_bucket) = if account_type_str.eq_ignore_ascii_case("Income") {
+            (AccountType::Income, "Other", false, TaxBucket::Exempt)
+        } else if is_investment {
+            (AccountType::Asset, "Investments", true, TaxBucket::Taxable)
+        } else if account_type_str.eq_ignore_ascii_case("Asset") {
+            (AccountType::Asset, "Cash", true, TaxBucket::Taxable)
+        } else if account_type_str.eq_ignore_ascii_case("Liability") {
+            (AccountType::Liability, "Debt", false, TaxBucket::Taxable)
+        } else {
+            (AccountType::Expense, "Other", false, TaxBucket::Exempt)
+        };
+
+        let existing = self.list_accounts()?;
+        if let Some(found) = existing
+            .iter()
+            .find(|a| a.account_type == target_type && a.name.eq_ignore_ascii_case(clean))
+        {
+            return Ok((found.id.clone(), false));
+        }
+
+        let parent_id = match (target_type, is_investment) {
+            (AccountType::Expense, _) if !clean.eq_ignore_ascii_case("Expenses") && !clean.eq_ignore_ascii_case("Spending") => {
+                Some(self.ensure_parent_bucket(&existing, AccountType::Expense, "Expenses", &["Spending"], "Other", false)?)
+            }
+            (AccountType::Income, _) if !clean.eq_ignore_ascii_case("Income") => {
+                Some(self.ensure_parent_bucket(&existing, AccountType::Income, "Income", &["Earnings"], "Other", false)?)
+            }
+            (AccountType::Asset, true) if !clean.eq_ignore_ascii_case("Investments") => {
+                Some(self.ensure_parent_bucket(&existing, AccountType::Asset, "Investments", &["Brokerage"], "Investments", true)?)
+            }
+            (AccountType::Asset, false) if !clean.eq_ignore_ascii_case("Assets") && !clean.eq_ignore_ascii_case("Banking") => {
+                Some(self.ensure_parent_bucket(&existing, AccountType::Asset, "Assets", &["Banking", "Cash"], "Cash", true)?)
+            }
+            (AccountType::Liability, _) if !clean.eq_ignore_ascii_case("Liabilities") && !clean.eq_ignore_ascii_case("Debt") => {
+                Some(self.ensure_parent_bucket(&existing, AccountType::Liability, "Liabilities", &["Debt", "Credit Cards"], "Debt", false)?)
+            }
+            _ => None,
+        };
+
+        let new_id = format!("acct-{}", Uuid::new_v4());
+        let acct = Account {
+            id: new_id.clone(),
+            parent_id,
+            name: clean.to_string(),
+            account_type: target_type,
+            tax_bucket,
+            currency: "USD".to_string(),
+            owner: "Joint".to_string(),
+            is_liquid,
+            asset_category: asset_cat.to_string(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        };
+        self.upsert_account(&acct)?;
+        Ok((new_id, true))
+    }
+
+    pub fn apply_ai_categories(
+        &self,
+        context_account_id: Option<&str>,
+        items: &[AiCategoryApplyItem],
+    ) -> Result<AiCategoryApplyResult> {
+        let mut updated_transactions = 0usize;
+        let mut created_accounts = 0usize;
+        let mut created_rules = 0usize;
+
+        for item in items {
+            let resolved_acct = if let Some(ref aid) = item.target_account_id {
+                if !aid.trim().is_empty() {
+                    Some(aid.trim().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let target_id = match resolved_acct {
+                Some(id) => id,
+                None => {
+                    if let Some(ref cname) = item.create_account_name {
+                        let ctype = item.create_account_type.as_deref().unwrap_or("Expense");
+                        let (aid, created) = self.find_or_create_category_account(cname, ctype)?;
+                        if created {
+                            created_accounts += 1;
+                        }
+                        aid
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let n = self.bulk_recategorize_transactions(
+                &[item.tx_id.clone()],
+                &target_id,
+                context_account_id,
+            )?;
+            updated_transactions += n;
+
+            if let Some(ref np) = item.normalized_payee {
+                let clean_np = np.trim();
+                if !clean_np.is_empty() {
+                    self.conn.execute(
+                        "UPDATE transactions SET description = ?1 WHERE id = ?2",
+                        params![clean_np, &item.tx_id],
+                    )?;
+                }
+            }
+
+            if item.save_smart_rule {
+                if let Some(ref pat) = item.rule_pattern {
+                    let clean_pat = pat.trim();
+                    if !clean_pat.is_empty() {
+                        let norm = item.normalized_payee.as_deref().unwrap_or("").trim();
+                        let _ = self.upsert_smart_rule(None, clean_pat, norm, &target_id, 50)?;
+                        created_rules += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(AiCategoryApplyResult {
+            updated_transactions,
+            created_accounts,
+            created_rules,
+        })
+    }
+
+    pub fn get_ai_config(&self) -> Result<AiConfig> {
+        let mut stmt = self.conn.prepare(
+            "SELECT enabled, provider, base_url, model, api_key, timeout_secs, allow_auto_create_accounts
+             FROM ai_settings WHERE id = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(AiConfig {
+                enabled: row.get::<_, i64>(0)? != 0,
+                provider: row.get(1)?,
+                base_url: row.get(2)?,
+                model: row.get(3)?,
+                api_key: row.get(4)?,
+                timeout_secs: row.get::<_, i64>(5)?.max(5) as u64,
+                allow_auto_create_accounts: row.get::<_, i64>(6)? != 0,
+            })
+        } else {
+            Ok(AiConfig::default())
+        }
+    }
+
+    pub fn save_ai_config(&self, cfg: &AiConfig) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ai_settings (id, enabled, provider, base_url, model, api_key, timeout_secs, allow_auto_create_accounts, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+               enabled = excluded.enabled,
+               provider = excluded.provider,
+               base_url = excluded.base_url,
+               model = excluded.model,
+               api_key = excluded.api_key,
+               timeout_secs = excluded.timeout_secs,
+               allow_auto_create_accounts = excluded.allow_auto_create_accounts,
+               updated_at = datetime('now')",
+            params![
+                if cfg.enabled { 1 } else { 0 },
+                cfg.provider.trim(),
+                cfg.base_url.trim().trim_end_matches('/'),
+                cfg.model.trim(),
+                cfg.api_key.trim(),
+                cfg.timeout_secs.max(5) as i64,
+                if cfg.allow_auto_create_accounts { 1 } else { 0 },
+            ],
+        )?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let prior_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        self.conn.execute_batch(
+            "
+
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ai_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                provider TEXT NOT NULL DEFAULT 'ollama',
+                base_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
+                model TEXT NOT NULL DEFAULT 'qwen3:8b',
+                api_key TEXT NOT NULL DEFAULT '',
+                timeout_secs INTEGER NOT NULL DEFAULT 45,
+                allow_auto_create_accounts INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS dashboards (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS dashboard_widgets (
+                id TEXT PRIMARY KEY,
+                dashboard_id TEXT NOT NULL REFERENCES dashboards(id) ON DELETE CASCADE,
+                widget_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                col_span INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_dashboard_widgets_dash
+                ON dashboard_widgets(dashboard_id, sort_order);
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT REFERENCES accounts(id) ON DELETE RESTRICT,
+                name TEXT NOT NULL,
+                account_type TEXT NOT NULL,
+                tax_bucket TEXT NOT NULL DEFAULT 'Taxable',
+                currency TEXT NOT NULL DEFAULT 'USD',
+                owner TEXT NOT NULL DEFAULT 'Joint',
+                is_liquid INTEGER NOT NULL DEFAULT 1,
+                asset_category TEXT NOT NULL DEFAULT 'Cash',
+                linked_asset_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                closed INTEGER NOT NULL DEFAULT 0,
+                beneficiary TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS fx_rates (
+                currency TEXT PRIMARY KEY,
+                usd_rate REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                id TEXT PRIMARY KEY,
+                date TEXT NOT NULL,
+                description TEXT NOT NULL,
+                fitid TEXT UNIQUE,
+                needs_review INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS splits (
+                id TEXT PRIMARY KEY,
+                transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+                amount TEXT NOT NULL,
+                memo TEXT NOT NULL DEFAULT '',
+                reconcile_state TEXT NOT NULL DEFAULT 'N'
+            );
+            CREATE INDEX IF NOT EXISTS idx_splits_account ON splits(account_id);
+            CREATE INDEX IF NOT EXISTS idx_splits_tx ON splits(transaction_id);
+
+            CREATE TABLE IF NOT EXISTS holdings (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                ticker TEXT NOT NULL,
+                asset_class TEXT NOT NULL DEFAULT 'US Equity',
+                sector TEXT NOT NULL DEFAULT 'Broad Market',
+                shares TEXT NOT NULL,
+                cost_basis TEXT NOT NULL,
+                current_price TEXT NOT NULL,
+                expense_ratio_pct REAL NOT NULL DEFAULT 0.05,
+                dividend_yield_pct REAL NOT NULL DEFAULT 1.50
+            );
+
+            CREATE TABLE IF NOT EXISTS tax_lots (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                ticker TEXT NOT NULL,
+                acquired_date TEXT NOT NULL,
+                shares TEXT NOT NULL,
+                remaining_shares TEXT NOT NULL,
+                cost_basis_per_share TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lot_disposals (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                disposed_date TEXT NOT NULL,
+                shares TEXT NOT NULL,
+                proceeds TEXT NOT NULL,
+                cost_basis TEXT NOT NULL,
+                realized_gain TEXT NOT NULL,
+                is_long_term INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS allocation_targets (
+                asset_class TEXT PRIMARY KEY,
+                target_pct REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS market_snapshots (
+                ticker TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                sector TEXT NOT NULL,
+                price TEXT NOT NULL,
+                pe_ratio REAL NOT NULL,
+                forward_pe REAL NOT NULL,
+                fcf_yield_pct REAL NOT NULL,
+                dividend_yield_pct REAL NOT NULL,
+                payout_ratio_pct REAL NOT NULL,
+                rsi_14 REAL NOT NULL,
+                momentum_6m_pct REAL NOT NULL,
+                sma_200_ratio REAL NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS screener_results (
+                id TEXT PRIMARY KEY,
+                run_date TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                name TEXT NOT NULL,
+                sector TEXT NOT NULL,
+                price TEXT NOT NULL,
+                total_score REAL NOT NULL,
+                value_score REAL NOT NULL,
+                quality_score REAL NOT NULL,
+                momentum_score REAL NOT NULL,
+                income_score REAL NOT NULL,
+                signal TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                ai_thesis_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlist (
+                id TEXT PRIMARY KEY,
+                ticker TEXT NOT NULL UNIQUE,
+                target_buy_price TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                target_amount TEXT NOT NULL,
+                current_amount TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                linked_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS transaction_tags (
+                transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (transaction_id, tag)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tx_tags_tag ON transaction_tags(tag);
+
+            CREATE TABLE IF NOT EXISTS spending_watchlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                tag_filter TEXT NOT NULL DEFAULT '',
+                account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+                payee_pattern TEXT NOT NULL DEFAULT '',
+                monthly_cap TEXT NOT NULL DEFAULT '0',
+                pinned INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS debt_items (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                balance TEXT NOT NULL,
+                apr_pct REAL NOT NULL,
+                min_payment TEXT NOT NULL,
+                linked_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS budgets (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                monthly_limit TEXT NOT NULL,
+                rollover INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS smart_rules (
+                id TEXT PRIMARY KEY,
+                pattern TEXT NOT NULL,
+                normalized_payee TEXT NOT NULL DEFAULT '',
+                target_account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                priority INTEGER NOT NULL DEFAULT 100
+            );
+
+            CREATE TABLE IF NOT EXISTS recurring_bills (
+                id TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                cadence_days INTEGER NOT NULL DEFAULT 30,
+                next_due_date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                is_income INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS net_worth_snapshots (
+                date TEXT PRIMARY KEY,
+                total_assets TEXT NOT NULL,
+                total_liabilities TEXT NOT NULL,
+                net_worth TEXT NOT NULL,
+                liquid_net_worth TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS estate_documents (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                location TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS simplefin_mappings (
+                external_id TEXT PRIMARY KEY,
+                external_name TEXT NOT NULL,
+                external_org TEXT NOT NULL DEFAULT '',
+                local_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_categories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL DEFAULT 'Asset'
+            );
+
+            CREATE TABLE IF NOT EXISTS receipt_attachments (
+                id TEXT PRIMARY KEY,
+                transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+                file_name TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                merchant TEXT NOT NULL DEFAULT '',
+                extracted_total TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS insurance_policies (
+                id TEXT PRIMARY KEY,
+                policy_type TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                policy_number TEXT NOT NULL DEFAULT '',
+                insured_person TEXT NOT NULL DEFAULT 'Joint',
+                coverage_amount TEXT NOT NULL,
+                deductible TEXT NOT NULL DEFAULT '0',
+                annual_premium TEXT NOT NULL DEFAULT '0',
+                renewal_date TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS alert_rules (
+                id TEXT PRIMARY KEY,
+                rule_type TEXT NOT NULL,
+                threshold TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                label TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        // Default FX rates
+        let _ = self.conn.execute("INSERT OR IGNORE INTO fx_rates (currency, usd_rate) VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066)", []);
+        self.run_migrations(prior_version)?;
+        Ok(())
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let val = self
+            .conn
+            .query_row("SELECT value FROM app_settings WHERE key = ?1", params![key], |r| r.get(0))
+            .ok();
+        Ok(val)
+    }
+
+    pub fn get_fx_rate(&self, currency: &str) -> f64 {
+        self.conn
+            .query_row(
+                "SELECT usd_rate FROM fx_rates WHERE UPPER(currency) = UPPER(?1)",
+                params![currency],
+                |r| r.get::<_, f64>(0),
+            )
+            .unwrap_or(1.0)
+    }
+
+    pub fn is_credit_normal(t: &AccountType) -> bool {
+        matches!(t, AccountType::Income | AccountType::Liability | AccountType::Equity)
+    }
+
+    pub fn reparent_accounts(&self, account_ids: &[String], new_parent_id: Option<&str>) -> Result<usize> {
+        if let Some(pid) = new_parent_id {
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM accounts WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Err(LedgerError::AccountDeleteBlocked("Target parent account not found.".into()));
+            }
+            for aid in account_ids {
+                if aid == pid {
+                    return Err(LedgerError::AccountDeleteBlocked("An account cannot be moved under itself.".into()));
+                }
+                let descendants = self.get_descendant_ids(aid)?;
+                if descendants.contains(pid) {
+                    return Err(LedgerError::AccountDeleteBlocked("Cannot move an account under one of its own sub-accounts.".into()));
+                }
+            }
+        }
+        let mut moved = 0usize;
+        for aid in account_ids {
+            moved += self.conn.execute(
+                "UPDATE accounts SET parent_id = ?1 WHERE id = ?2",
+                params![new_parent_id, aid],
+            )?;
+        }
+        Ok(moved)
+    }
+
+    pub fn upsert_account(&self, acct: &Account) -> Result<()> {
+        if let Some(ref pid) = acct.parent_id {
+            if pid == &acct.id {
+                return Err(LedgerError::AccountDeleteBlocked("An account cannot be its own parent.".into()));
+            }
+            let descendants = self.get_descendant_ids(&acct.id)?;
+            if descendants.contains(pid) {
+                return Err(LedgerError::AccountDeleteBlocked("Cannot move an account under one of its own sub-accounts.".into()));
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO accounts (id, parent_id, name, account_type, tax_bucket, currency, owner, is_liquid, asset_category, linked_asset_id, hidden, closed, beneficiary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+               parent_id = excluded.parent_id,
+               name = excluded.name,
+               account_type = excluded.account_type,
+               tax_bucket = excluded.tax_bucket,
+               currency = excluded.currency,
+               owner = excluded.owner,
+               is_liquid = excluded.is_liquid,
+               asset_category = excluded.asset_category,
+               linked_asset_id = excluded.linked_asset_id,
+               hidden = excluded.hidden,
+               closed = excluded.closed,
+               beneficiary = excluded.beneficiary",
+            params![
+                acct.id,
+                acct.parent_id,
+                acct.name,
+                acct.account_type.as_str(),
+                acct.tax_bucket.as_str(),
+                acct.currency,
+                acct.owner,
+                acct.is_liquid as i32,
+                acct.asset_category,
+                acct.linked_asset_id,
+                acct.hidden as i32,
+                acct.closed as i32,
+                acct.beneficiary
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, account_type, tax_bucket, currency, owner, is_liquid, asset_category, linked_asset_id, hidden, closed, beneficiary
+             FROM accounts ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Account {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                account_type: AccountType::from_str(&r.get::<_, String>(3)?),
+                tax_bucket: TaxBucket::from_str(&r.get::<_, String>(4)?),
+                currency: r.get(5)?,
+                owner: r.get(6)?,
+                is_liquid: r.get::<_, i32>(7)? != 0,
+                asset_category: r.get(8)?,
+                linked_asset_id: r.get(9)?,
+                hidden: r.get::<_, i32>(10)? != 0,
+                closed: r.get::<_, i32>(11)? != 0,
+                beneficiary: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<()> {
+        self.delete_account_cascade(account_id, false).map(|_| ())
+    }
+
+    pub fn delete_account_cascade(&self, account_id: &str, delete_transactions: bool) -> Result<usize> {
+        let child_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM accounts WHERE parent_id = ?1",
+            params![account_id],
+            |r| r.get(0),
+        )?;
+        if child_count > 0 {
+            return Err(LedgerError::AccountDeleteBlocked(format!(
+                "Account still has {child_count} sub-account(s). Delete or reparent them first."
+            )));
+        }
+
+        let split_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM splits WHERE account_id = ?1",
+            params![account_id],
+            |r| r.get(0),
+        )?;
+        if split_count > 0 && !delete_transactions {
+            return Err(LedgerError::AccountDeleteBlocked(format!(
+                "{split_count} posted split(s) reference this account. Reassign or delete those transactions first."
+            )));
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut deleted_txs: usize = 0;
+
+        if delete_transactions && split_count > 0 {
+            let tx_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT transaction_id FROM splits WHERE account_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+                let mut ids = Vec::new();
+                for id in rows {
+                    ids.push(id?);
+                }
+                ids
+            };
+            deleted_txs = tx_ids.len();
+            for tx_id in &tx_ids {
+                tx.execute("DELETE FROM transaction_tags WHERE transaction_id = ?1", params![tx_id])?;
+                tx.execute("DELETE FROM receipt_attachments WHERE transaction_id = ?1", params![tx_id])?;
+                tx.execute("DELETE FROM splits WHERE transaction_id = ?1", params![tx_id])?;
+                tx.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id])?;
+            }
+        }
+
+        tx.execute("DELETE FROM holdings WHERE account_id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM tax_lots WHERE account_id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM budgets WHERE account_id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM smart_rules WHERE target_account_id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM simplefin_mappings WHERE local_account_id = ?1", params![account_id])?;
+        tx.execute("UPDATE goals SET linked_account_id = NULL WHERE linked_account_id = ?1", params![account_id])?;
+        tx.execute("UPDATE spending_watchlists SET account_id = NULL WHERE account_id = ?1", params![account_id])?;
+        tx.execute("UPDATE debt_items SET linked_account_id = NULL WHERE linked_account_id = ?1", params![account_id])?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.commit()?;
+        Ok(deleted_txs)
+    }
+
+    pub fn insert_transaction(&self, tx_in: &Transaction) -> Result<()> {
+        self.insert_transaction_with_review(tx_in, false)
+    }
+
+    /// Unbounded lookup of all transactions touching `account_id` (no LIMIT 300) for statement matching.
+    pub fn list_account_transactions_for_matching(&self, account_id: &str) -> Result<Vec<(String, String, String, Option<String>, Decimal, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.date, t.description, t.fitid, s.amount, s.reconcile_state
+             FROM transactions t
+             JOIN splits s ON s.transaction_id = t.id
+             WHERE s.account_id = ?1
+             ORDER BY t.date DESC, t.id DESC"
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, date, desc, fitid, amt_s, rec) = row?;
+            let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            out.push((id, date, desc, fitid, amt, rec));
+        }
+        Ok(out)
+    }
+
+    /// Returns all existing non-null FITIDs in the ledger (mapped to tx_id, date, description).
+    pub fn list_all_fitids(&self) -> Result<HashMap<String, (String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fitid, id, date, description FROM transactions WHERE fitid IS NOT NULL AND fitid != ''"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (fid, id, date, desc) = row?;
+            map.insert(fid, (id, date, desc));
+        }
+        Ok(map)
+    }
+
+    /// Batched single-transaction commit for statement import decisions (fast for 1,000+ rows).
+    pub fn commit_statement_decisions_batch(
+        &self,
+        target_account_id: &str,
+        offset_account_id: &str,
+        decisions: &[StatementImportDecision],
+    ) -> Result<StatementImportCommitResult> {
+        let mut imported = 0usize;
+        let mut matched = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut first_error: Option<String> = None;
+
+        let mut existing_fitids: HashSet<String> = self
+            .list_all_fitids()?
+            .into_keys()
+            .collect();
+
+        let mut created_category_map: HashMap<(String, String), String> = HashMap::new();
+        for d in decisions {
+            if d.action == "import"
+                && d.offset_account_id.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+            {
+                if let Some(ref cname) = d.create_account_name {
+                    let clean = cname.trim();
+                    if !clean.is_empty() {
+                        let ctype = d.create_account_type.as_deref().unwrap_or("Expense").trim();
+                        let key = (clean.to_lowercase(), ctype.to_lowercase());
+                        if !created_category_map.contains_key(&key) {
+                            if let Ok((aid, _)) = self.find_or_create_category_account(clean, ctype) {
+                                created_category_map.insert(key, aid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        for d in decisions {
+            match d.action.as_str() {
+                "skip" => {
+                    skipped += 1;
+                }
+                "match" => {
+                    if let Some(ref tx_id) = d.matched_tx_id {
+                        if let Err(e) = tx.execute(
+                            "UPDATE splits SET reconcile_state = 'C'
+                             WHERE transaction_id = ?1 AND account_id = ?2 AND reconcile_state = 'N'",
+                            params![tx_id, target_account_id],
+                        ) {
+                            failed += 1;
+                            if first_error.is_none() { first_error = Some(e.to_string()); }
+                            continue;
+                        }
+                        if let Some(fid) = d.fitid.as_deref().filter(|f| !f.trim().is_empty()) {
+                            if !existing_fitids.contains(fid) {
+                                let _ = tx.execute(
+                                    "UPDATE transactions SET fitid = COALESCE(fitid, ?1) WHERE id = ?2",
+                                    params![fid, tx_id],
+                                );
+                                existing_fitids.insert(fid.to_string());
+                            }
+                        }
+                        matched += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                "import" => {
+                    if d.amount.is_zero() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let tx_id = Uuid::new_v4().to_string();
+                    // If the user explicitly chose "Import as New" on a row whose FITID already exists,
+                    // store NULL fitid so SQLite UNIQUE(fitid) doesn't silently reject their explicit choice.
+                    let use_fitid = d
+                        .fitid
+                        .as_deref()
+                        .map(|f| f.trim())
+                        .filter(|f| !f.is_empty())
+                        .and_then(|f| {
+                            if existing_fitids.contains(f) {
+                                None
+                            } else {
+                                existing_fitids.insert(f.to_string());
+                                Some(f.to_string())
+                            }
+                        });
+
+                    let row_offset_id: String = d
+                        .offset_account_id
+                        .as_deref()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| {
+                            d.create_account_name
+                                .as_deref()
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .and_then(|cname| {
+                                    let ctype = d.create_account_type.as_deref().unwrap_or("Expense").trim();
+                                    created_category_map
+                                        .get(&(cname.to_lowercase(), ctype.to_lowercase()))
+                                        .cloned()
+                                })
+                        })
+                        .unwrap_or_else(|| offset_account_id.to_string());
+
+                    let desc = if let Some(np) = d.normalized_payee.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        np.to_string()
+                    } else if d.description.trim().is_empty() {
+                        "Statement Transaction".to_string()
+                    } else {
+                        d.description.clone()
+                    };
+
+                    let res_tx = tx.execute(
+                        "INSERT INTO transactions (id, date, description, fitid, needs_review) VALUES (?1, ?2, ?3, ?4, 1)",
+                        params![tx_id, d.date, desc, use_fitid],
+                    );
+                    if let Err(e) = res_tx {
+                        failed += 1;
+                        if first_error.is_none() { first_error = Some(e.to_string()); }
+                        continue;
+                    }
+                    let s1 = tx.execute(
+                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'C')",
+                        params![Uuid::new_v4().to_string(), tx_id, target_account_id, d.amount.to_string(), d.memo],
+                    );
+                    let s2 = tx.execute(
+                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'N')",
+                        params![Uuid::new_v4().to_string(), tx_id, row_offset_id, (-d.amount).to_string(), d.memo],
+                    );
+                    if let Err(e) = s1.and(s2) {
+                        failed += 1;
+                        if first_error.is_none() { first_error = Some(e.to_string()); }
+                        let _ = tx.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id]);
+                        continue;
+                    }
+                    imported += 1;
+                }
+                _ => {
+                    skipped += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(StatementImportCommitResult {
+            imported,
+            matched,
+            skipped,
+            failed,
+            first_error,
+        })
+    }
+
+    pub fn mark_statement_match(&self, tx_id: &str, account_id: &str, fitid: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE splits SET reconcile_state = 'C'
+             WHERE transaction_id = ?1 AND account_id = ?2 AND reconcile_state = 'N'",
+            params![tx_id, account_id],
+        )?;
+        if let Some(fid) = fitid.filter(|f| !f.trim().is_empty()) {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM transactions WHERE fitid = ?1 AND id != ?2",
+                params![fid, tx_id],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                tx.execute(
+                    "UPDATE transactions SET fitid = COALESCE(fitid, ?1) WHERE id = ?2",
+                    params![fid, tx_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_transaction_with_review(&self, tx_in: &Transaction, needs_review: bool) -> Result<()> {
+        let sum: Decimal = tx_in.splits.iter().map(|s| s.amount).sum();
+        if !sum.is_zero() {
+            return Err(LedgerError::UnbalancedTransaction(sum.to_string()));
+        }
+        if tx_in.splits.len() < 2 {
+            return Err(LedgerError::InvalidInput(
+                "A double-entry transaction requires at least 2 splits.".into(),
+            ));
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO transactions (id, date, description, fitid, needs_review) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tx_in.id, tx_in.date, tx_in.description, tx_in.fitid, needs_review as i32],
+        )?;
+        for s in &tx_in.splits {
+            tx.execute(
+                "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![s.id, tx_in.id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn parse_split_inputs(&self, tx_id: &str, inputs: &[SplitInput]) -> Result<Vec<Split>> {
+        if inputs.len() < 2 {
+            return Err(LedgerError::InvalidInput(
+                "A double-entry transaction requires at least 2 splits.".into(),
+            ));
+        }
+        let mut splits = Vec::with_capacity(inputs.len());
+        for s in inputs {
+            let acct_id = s.account_id.trim();
+            if acct_id.is_empty() {
+                return Err(LedgerError::InvalidInput("Every split must select an account.".into()));
+            }
+            let amt = Decimal::from_str(s.amount.trim()).map_err(|_| {
+                LedgerError::InvalidInput(format!("Invalid split amount: '{}'", s.amount))
+            })?;
+            let rec = match s.reconcile_state.trim().to_uppercase().as_str() {
+                "C" => "C".to_string(),
+                "R" => "R".to_string(),
+                _ => "N".to_string(),
+            };
+            let sid = s
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            splits.push(Split {
+                id: sid,
+                transaction_id: tx_id.to_string(),
+                account_id: acct_id.to_string(),
+                account_name: String::new(),
+                amount: amt,
+                memo: s.memo.trim().to_string(),
+                reconcile_state: rec,
+            });
+        }
+        let sum: Decimal = splits.iter().map(|s| s.amount).sum();
+        if !sum.is_zero() {
+            return Err(LedgerError::UnbalancedTransaction(sum.to_string()));
+        }
+        Ok(splits)
+    }
+
+    pub fn create_transaction_from_inputs(
+        &self,
+        date: &str,
+        description: &str,
+        inputs: &[SplitInput],
+    ) -> Result<String> {
+        let d = date.trim();
+        let desc = description.trim();
+        if d.is_empty() || desc.is_empty() {
+            return Err(LedgerError::InvalidInput("Date and description are required.".into()));
+        }
+        let tx_id = uuid::Uuid::new_v4().to_string();
+        let splits = self.parse_split_inputs(&tx_id, inputs)?;
+        let tx = Transaction {
+            id: tx_id.clone(),
+            date: d.to_string(),
+            description: desc.to_string(),
+            fitid: None,
+            splits,
+        };
+        self.insert_transaction(&tx)?;
+        Ok(tx_id)
+    }
+
+    pub fn update_transaction_from_inputs(
+        &self,
+        tx_id: &str,
+        date: &str,
+        description: &str,
+        fitid: Option<String>,
+        inputs: &[SplitInput],
+    ) -> Result<()> {
+        let d = date.trim();
+        let desc = description.trim();
+        if d.is_empty() || desc.is_empty() {
+            return Err(LedgerError::InvalidInput("Date and description are required.".into()));
+        }
+        let splits = self.parse_split_inputs(tx_id, inputs)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE transactions SET date = ?1, description = ?2, fitid = ?3 WHERE id = ?4",
+            params![d, desc, fitid, tx_id],
+        )?;
+        if updated == 0 {
+            return Err(LedgerError::InvalidInput(format!("Transaction '{tx_id}' not found.")));
+        }
+        tx.execute("DELETE FROM splits WHERE transaction_id = ?1", params![tx_id])?;
+        for s in &splits {
+            tx.execute(
+                "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![s.id, tx_id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+
+    pub fn reconcile_splits(&self, account_id: &str, split_ids: &[String]) -> Result<usize> {
+        if split_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        for sid in split_ids {
+            count += tx.execute(
+                "UPDATE splits SET reconcile_state = 'R' WHERE id = ?1 AND account_id = ?2",
+                params![sid, account_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn delete_transaction(&self, tx_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM splits WHERE transaction_id = ?1", params![tx_id])?;
+        let deleted = tx.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id])?;
+        if deleted == 0 {
+            return Err(LedgerError::InvalidInput(format!("Transaction '{tx_id}' not found.")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_account_register(
+        &self,
+        account_filter: Option<&str>,
+        include_subaccounts: bool,
+        search: Option<&str>,
+    ) -> Result<Vec<RegisterRow>> {
+        let filter_set: Option<HashSet<String>> = match account_filter {
+            Some(aid) if !aid.is_empty() => {
+                if include_subaccounts {
+                    Some(self.get_descendant_ids(aid)?)
+                } else {
+                    let mut s = HashSet::new();
+                    s.insert(aid.to_string());
+                    Some(s)
+                }
+            }
+            _ => None,
+        };
+
+        let mut acct_names: HashMap<String, String> = HashMap::new();
+        let mut acct_types: HashMap<String, AccountType> = HashMap::new();
+        for a in self.list_accounts()? {
+            acct_types.insert(a.id.clone(), a.account_type.clone());
+            acct_names.insert(a.id, a.name);
+        }
+        let register_sign = if account_filter
+            .and_then(|aid| acct_types.get(aid))
+            .map(Self::is_credit_normal)
+            .unwrap_or(false)
+        {
+            Decimal::NEGATIVE_ONE
+        } else {
+            Decimal::ONE
+        };
+
+        let q = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+
+        let tx_rows: Vec<(String, String, String, Option<String>, bool)> = if let Some(ref fset) = filter_set {
+            let ids: Vec<String> = fset.iter().cloned().collect();
+            if ids.is_empty() {
+                Vec::new()
+            } else {
+                let placeholders = vec!["?"; ids.len()].join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT t.id, t.date, t.description, t.fitid, t.needs_review
+                     FROM transactions t
+                     INNER JOIN splits s ON s.transaction_id = t.id
+                     WHERE s.account_id IN ({placeholders})
+                     ORDER BY t.date ASC, t.id ASC"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4).unwrap_or(0) != 0))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+        } else {
+            let sql = if q.is_some() {
+                "SELECT id, date, description, fitid, needs_review FROM transactions ORDER BY date DESC, id DESC"
+            } else {
+                "SELECT id, date, description, fitid, needs_review FROM transactions ORDER BY date DESC, id DESC LIMIT 500"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4).unwrap_or(0) != 0)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut split_stmt = self.conn.prepare(
+            "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id = ?1",
+        )?;
+        let mut tag_stmt = self.conn.prepare(
+            "SELECT tag FROM transaction_tags WHERE transaction_id = ?1 ORDER BY tag ASC",
+        )?;
+
+        let mut running = Decimal::ZERO;
+        let mut out = Vec::new();
+
+        for (id, date, description, fitid, needs_review) in tx_rows {
+            let splits: Vec<Split> = split_stmt
+                .query_map(params![&id], |r| {
+                    let acct_id: String = r.get(2)?;
+                    let amt_s: String = r.get(3)?;
+                    Ok(Split {
+                        id: r.get(0)?,
+                        transaction_id: r.get(1)?,
+                        account_name: acct_names.get(&acct_id).cloned().unwrap_or_else(|| acct_id.clone()),
+                        account_id: acct_id,
+                        amount: Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO),
+                        memo: r.get(4)?,
+                        reconcile_state: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            let (account_amount, running_balance, reconcile_state, transfer_summary) =
+                if let Some(ref fset) = filter_set {
+                    let raw_amt: Decimal = splits
+                        .iter()
+                        .filter(|s| fset.contains(&s.account_id))
+                        .map(|s| s.amount)
+                        .sum();
+                    let amt = raw_amt * register_sign;
+                    running += amt;
+                    let rec = splits
+                        .iter()
+                        .find(|s| fset.contains(&s.account_id))
+                        .map(|s| s.reconcile_state.clone())
+                        .unwrap_or_else(|| "N".to_string());
+                    let others: Vec<&Split> = splits.iter().filter(|s| !fset.contains(&s.account_id)).collect();
+                    let transfer = match others.len() {
+                        0 => splits.first().map(|s| s.account_name.clone()).unwrap_or_default(),
+                        1 => others[0].account_name.clone(),
+                        n => format!("-- Split ({n} accounts) --"),
+                    };
+                    (amt, Some(running), rec, transfer)
+                } else {
+                    let amt = splits.first().map(|s| s.amount).unwrap_or(Decimal::ZERO);
+                    let rec = splits
+                        .first()
+                        .map(|s| s.reconcile_state.clone())
+                        .unwrap_or_else(|| "N".to_string());
+                    let transfer = if splits.len() == 2 {
+                        format!("{} ↔ {}", splits[0].account_name, splits[1].account_name)
+                    } else {
+                        format!("-- Split ({} legs) --", splits.len())
+                    };
+                    (amt, None, rec, transfer)
+                };
+
+            let tags: Vec<String> = tag_stmt
+                .query_map(params![&id], |r| r.get::<_, String>(0))?
+                .flatten()
+                .collect();
+
+            if let Some(ref q_str) = q {
+                let q_tag = q_str.trim_start_matches('#');
+                let matches = description.to_lowercase().contains(q_str)
+                    || date.to_lowercase().contains(q_str)
+                    || tags.iter().any(|t| t.contains(q_tag))
+                    || splits.iter().any(|s| {
+                        s.account_name.to_lowercase().contains(q_str)
+                            || s.memo.to_lowercase().contains(q_str)
+                    });
+                if !matches {
+                    continue;
+                }
+            }
+
+            out.push(RegisterRow {
+                id,
+                date,
+                description,
+                fitid,
+                splits,
+                account_amount,
+                running_balance,
+                reconcile_state,
+                transfer_summary,
+                needs_review,
+                tags,
+            });
+        }
+
+        if filter_set.is_some() {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
+    pub fn get_account_tree(&self, include_hidden: bool, owner_filter: Option<&str>) -> Result<Vec<AccountTreeNode>> {
+        let accounts = self.list_accounts()?;
+        let mut direct_balances: HashMap<String, Decimal> = HashMap::new();
+        let mut split_counts: HashMap<String, i64> = HashMap::new();
+
+        {
+            let mut stmt = self.conn.prepare("SELECT account_id, amount FROM splits")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (acct_id, amt_str) = row?;
+                let amt = Decimal::from_str(&amt_str).unwrap_or(Decimal::ZERO);
+                *direct_balances.entry(acct_id.clone()).or_insert(Decimal::ZERO) += amt;
+                *split_counts.entry(acct_id).or_insert(0) += 1;
+            }
+        }
+
+        // Roll up live holdings market value into investment accounts (without double-counting splits)
+        let mut holdings_mv: HashMap<String, Decimal> = HashMap::new();
+        {
+            let mut hstmt = self.conn.prepare("SELECT account_id, shares, current_price FROM holdings")?;
+            let hrows = hstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            for hrow in hrows {
+                let (acct_id, sh_s, px_s) = hrow?;
+                let sh = Decimal::from_str(&sh_s).unwrap_or(Decimal::ZERO);
+                let px = Decimal::from_str(&px_s).unwrap_or(Decimal::ZERO);
+                *holdings_mv.entry(acct_id).or_insert(Decimal::ZERO) += (sh * px).round_dp(2);
+            }
+        }
+        for (acct_id, mv) in holdings_mv {
+            if mv > Decimal::ZERO {
+                direct_balances.insert(acct_id, mv);
+            }
+        }
+
+        // Map linked liabilities per asset for equity calculation
+        let mut linked_debt: HashMap<String, Decimal> = HashMap::new();
+        for a in &accounts {
+            if let Some(ref asset_id) = a.linked_asset_id {
+                let d = direct_balances.get(&a.id).copied().unwrap_or(Decimal::ZERO).abs();
+                *linked_debt.entry(asset_id.clone()).or_insert(Decimal::ZERO) += d;
+            }
+        }
+
+        let mut children_map: HashMap<Option<String>, Vec<Account>> = HashMap::new();
+        for a in accounts {
+            if !include_hidden && (a.hidden || a.closed) {
+                continue;
+            }
+            if let Some(of) = owner_filter {
+                if !of.is_empty() && of != "All" && a.owner != of && a.owner != "Joint" {
+                    continue;
+                }
+            }
+            children_map.entry(a.parent_id.clone()).or_default().push(a);
+        }
+
+        fn calc_rollup(
+            id: &str,
+            children_map: &HashMap<Option<String>, Vec<Account>>,
+            direct_balances: &HashMap<String, Decimal>,
+        ) -> Decimal {
+            let mut total = *direct_balances.get(id).unwrap_or(&Decimal::ZERO);
+            if let Some(kids) = children_map.get(&Some(id.to_string())) {
+                for k in kids {
+                    total += calc_rollup(&k.id, children_map, direct_balances);
+                }
+            }
+            total
+        }
+
+        fn dfs(
+            db: &Database,
+            parent_key: Option<String>,
+            prefix: &str,
+            depth: usize,
+            children_map: &HashMap<Option<String>, Vec<Account>>,
+            direct_balances: &HashMap<String, Decimal>,
+            split_counts: &HashMap<String, i64>,
+            linked_debt: &HashMap<String, Decimal>,
+            out: &mut Vec<AccountTreeNode>,
+        ) {
+            if let Some(list) = children_map.get(&parent_key) {
+                for acct in list {
+                    let full_path = if prefix.is_empty() {
+                        acct.name.clone()
+                    } else {
+                        format!("{prefix} › {}", acct.name)
+                    };
+                    let has_children = children_map
+                        .get(&Some(acct.id.clone()))
+                        .map(|v| !v.is_empty())
+                        .unwrap_or(false);
+                    let sign = if Database::is_credit_normal(&acct.account_type) {
+                        Decimal::NEGATIVE_ONE
+                    } else {
+                        Decimal::ONE
+                    };
+                    let direct_balance = *direct_balances.get(&acct.id).unwrap_or(&Decimal::ZERO) * sign;
+                    let rolled_up_balance = calc_rollup(&acct.id, children_map, direct_balances) * sign;
+                    let fx = db.get_fx_rate(&acct.currency);
+                    let usd_rolled = Decimal::from_str(&format!("{:.2}", rolled_up_balance.to_f64().unwrap_or(0.0) * fx))
+                        .unwrap_or(rolled_up_balance);
+                    let net_equity = linked_debt.get(&acct.id).map(|debt| (usd_rolled - *debt).round_dp(2));
+                    let split_count = *split_counts.get(&acct.id).unwrap_or(&0);
+                    out.push(AccountTreeNode {
+                        account: acct.clone(),
+                        full_path: full_path.clone(),
+                        depth,
+                        direct_balance,
+                        rolled_up_balance,
+                        usd_rolled_up_balance: usd_rolled,
+                        net_equity,
+                        has_children,
+                        split_count,
+                    });
+                    dfs(
+                        db,
+                        Some(acct.id.clone()),
+                        &full_path,
+                        depth + 1,
+                        children_map,
+                        direct_balances,
+                        split_counts,
+                        linked_debt,
+                        out,
+                    );
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        dfs(self, None, "", 0, &children_map, &direct_balances, &split_counts, &linked_debt, &mut out);
+        Ok(out)
+    }
+
+    pub fn get_descendant_ids(&self, root_id: &str) -> Result<HashSet<String>> {
+        let accounts = self.list_accounts()?;
+        let mut kids_map: HashMap<String, Vec<String>> = HashMap::new();
+        for a in accounts {
+            if let Some(pid) = a.parent_id {
+                kids_map.entry(pid).or_default().push(a.id);
+            }
+        }
+        let mut result = HashSet::new();
+        let mut stack = vec![root_id.to_string()];
+        while let Some(curr) = stack.pop() {
+            if result.insert(curr.clone()) {
+                if let Some(kids) = kids_map.get(&curr) {
+                    stack.extend(kids.iter().cloned());
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn list_transactions(
+        &self,
+        account_filter: Option<&str>,
+        include_subaccounts: bool,
+        search: Option<&str>,
+    ) -> Result<Vec<Transaction>> {
+        let filter_set: Option<HashSet<String>> = match account_filter {
+            Some(aid) if !aid.is_empty() => {
+                if include_subaccounts {
+                    Some(self.get_descendant_ids(aid)?)
+                } else {
+                    let mut s = HashSet::new();
+                    s.insert(aid.to_string());
+                    Some(s)
+                }
+            }
+            _ => None,
+        };
+
+        let mut acct_names: HashMap<String, String> = HashMap::new();
+        for a in self.list_accounts()? {
+            acct_names.insert(a.id, a.name);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, date, description, fitid FROM transactions ORDER BY date DESC, id DESC LIMIT 300")?;
+        let tx_rows: Vec<(String, String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut split_stmt = self.conn.prepare(
+            "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id = ?1",
+        )?;
+
+        let q = search.map(|s| s.to_lowercase());
+        let mut out = Vec::new();
+        for (id, date, description, fitid) in tx_rows {
+            let splits: Vec<Split> = split_stmt
+                .query_map(params![&id], |r| {
+                    let acct_id: String = r.get(2)?;
+                    let amt_s: String = r.get(3)?;
+                    Ok(Split {
+                        id: r.get(0)?,
+                        transaction_id: r.get(1)?,
+                        account_name: acct_names.get(&acct_id).cloned().unwrap_or_else(|| acct_id.clone()),
+                        account_id: acct_id,
+                        amount: Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO),
+                        memo: r.get(4)?,
+                        reconcile_state: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            if let Some(ref fset) = filter_set {
+                if !splits.iter().any(|s| fset.contains(&s.account_id)) {
+                    continue;
+                }
+            }
+            if let Some(ref q_str) = q {
+                if !q_str.is_empty() {
+                    let matches = description.to_lowercase().contains(q_str)
+                        || splits.iter().any(|s| {
+                            s.account_name.to_lowercase().contains(q_str)
+                                || s.memo.to_lowercase().contains(q_str)
+                        });
+                    if !matches {
+                        continue;
+                    }
+                }
+            }
+            out.push(Transaction { id, date, description, fitid, splits });
+        }
+        Ok(out)
+    }
+
+    pub fn list_holdings(&self) -> Result<Vec<Holding>> {
+        let _ = self.sync_investment_portfolios();
+        let mut stmt = self.conn.prepare(
+            "SELECT h.id, h.account_id, a.name, a.tax_bucket, h.ticker, h.asset_class, h.sector, h.shares, h.cost_basis, h.current_price, h.expense_ratio_pct, h.dividend_yield_pct
+             FROM holdings h JOIN accounts a ON a.id = h.account_id ORDER BY h.ticker ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let shares = Decimal::from_str(&r.get::<_, String>(7)?).unwrap_or(Decimal::ZERO);
+            let cost_basis = Decimal::from_str(&r.get::<_, String>(8)?).unwrap_or(Decimal::ZERO);
+            let current_price = Decimal::from_str(&r.get::<_, String>(9)?).unwrap_or(Decimal::ZERO);
+            let er: f64 = r.get(10)?;
+            let dy: f64 = r.get(11)?;
+            let mv = (shares * current_price).round_dp(2);
+            let mv_f = mv.to_f64().unwrap_or(0.0);
+            let est_div = Decimal::from_str(&format!("{:.2}", mv_f * (dy / 100.0))).unwrap_or(Decimal::ZERO);
+            let est_fee = Decimal::from_str(&format!("{:.2}", mv_f * (er / 100.0))).unwrap_or(Decimal::ZERO);
+            Ok(Holding {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                account_name: r.get(2)?,
+                tax_bucket: TaxBucket::from_str(&r.get::<_, String>(3)?),
+                ticker: r.get(4)?,
+                asset_class: r.get(5)?,
+                sector: r.get(6)?,
+                shares,
+                cost_basis,
+                current_price,
+                expense_ratio_pct: er,
+                dividend_yield_pct: dy,
+                market_value: mv,
+                unrealized_gain: (mv - cost_basis).round_dp(2),
+                est_annual_dividend: est_div,
+                est_annual_fee: est_fee,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_holding(
+        &self,
+        account_id: &str,
+        ticker: &str,
+        asset_class: &str,
+        sector: &str,
+        shares: Decimal,
+        cost_basis: Decimal,
+        current_price: Decimal,
+        expense_ratio_pct: f64,
+        dividend_yield_pct: f64,
+    ) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM holdings WHERE account_id = ?1 AND UPPER(ticker) = UPPER(?2)",
+                params![account_id, ticker],
+                |r| r.get(0),
+            )
+            .ok();
+        let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO holdings (id, account_id, ticker, asset_class, sector, shares, cost_basis, current_price, expense_ratio_pct, dividend_yield_pct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               asset_class = excluded.asset_class,
+               sector = excluded.sector,
+               shares = excluded.shares,
+               cost_basis = excluded.cost_basis,
+               current_price = excluded.current_price,
+               expense_ratio_pct = excluded.expense_ratio_pct,
+               dividend_yield_pct = excluded.dividend_yield_pct",
+            params![
+                id,
+                account_id,
+                ticker.to_uppercase(),
+                asset_class,
+                sector,
+                shares.to_string(),
+                cost_basis.to_string(),
+                current_price.to_string(),
+                expense_ratio_pct,
+                dividend_yield_pct
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_symbol_price(&self, ticker: &str, price: Decimal) -> Result<usize> {
+        let updated = self.conn.execute(
+            "UPDATE holdings SET current_price = ?1 WHERE UPPER(ticker) = UPPER(?2)",
+            params![price.to_string(), ticker],
+        )?;
+        let _ = self.conn.execute(
+            "UPDATE market_snapshots SET price = ?1, updated_at = ?2 WHERE UPPER(ticker) = UPPER(?3)",
+            params![price.to_string(), Utc::now().to_rfc3339(), ticker],
+        );
+        Ok(updated)
+    }
+
+    pub fn upsert_market_snapshot(&self, snap: &MarketSnapshot) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO market_snapshots
+             (ticker, name, sector, price, pe_ratio, forward_pe, fcf_yield_pct, dividend_yield_pct, payout_ratio_pct, rsi_14, momentum_6m_pct, sma_200_ratio, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(ticker) DO UPDATE SET
+               name = excluded.name, sector = excluded.sector, price = excluded.price,
+               pe_ratio = excluded.pe_ratio, forward_pe = excluded.forward_pe, fcf_yield_pct = excluded.fcf_yield_pct,
+               dividend_yield_pct = excluded.dividend_yield_pct, payout_ratio_pct = excluded.payout_ratio_pct,
+               rsi_14 = excluded.rsi_14, momentum_6m_pct = excluded.momentum_6m_pct, sma_200_ratio = excluded.sma_200_ratio,
+               updated_at = excluded.updated_at",
+            params![
+                snap.ticker.to_uppercase(), snap.name, snap.sector, snap.price.to_string(),
+                snap.pe_ratio, snap.forward_pe, snap.fcf_yield_pct, snap.dividend_yield_pct,
+                snap.payout_ratio_pct, snap.rsi_14, snap.momentum_6m_pct, snap.sma_200_ratio, snap.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_market_snapshots(&self) -> Result<Vec<MarketSnapshot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ticker, name, sector, price, pe_ratio, forward_pe, fcf_yield_pct, dividend_yield_pct, payout_ratio_pct, rsi_14, momentum_6m_pct, sma_200_ratio, updated_at
+             FROM market_snapshots ORDER BY ticker ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MarketSnapshot {
+                ticker: r.get(0)?, name: r.get(1)?, sector: r.get(2)?,
+                price: Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO),
+                pe_ratio: r.get(4)?, forward_pe: r.get(5)?, fcf_yield_pct: r.get(6)?,
+                dividend_yield_pct: r.get(7)?, payout_ratio_pct: r.get(8)?, rsi_14: r.get(9)?,
+                momentum_6m_pct: r.get(10)?, sma_200_ratio: r.get(11)?, updated_at: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn save_screener_results(&self, results: &[ScreenerResult]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM screener_results", [])?;
+        for r in results {
+            tx.execute(
+                "INSERT INTO screener_results
+                 (id, run_date, ticker, name, sector, price, total_score, value_score, quality_score, momentum_score, income_score, signal, rationale, ai_thesis_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    r.id, r.run_date, r.ticker, r.name, r.sector, r.price.to_string(),
+                    r.total_score, r.value_score, r.quality_score, r.momentum_score, r.income_score,
+                    r.signal, r.rationale, r.ai_thesis_json
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_screener_results(&self) -> Result<Vec<ScreenerResult>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_date, ticker, name, sector, price, total_score, value_score, quality_score, momentum_score, income_score, signal, rationale, ai_thesis_json
+             FROM screener_results ORDER BY total_score DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ScreenerResult {
+                id: r.get(0)?, run_date: r.get(1)?, ticker: r.get(2)?, name: r.get(3)?, sector: r.get(4)?,
+                price: Decimal::from_str(&r.get::<_, String>(5)?).unwrap_or(Decimal::ZERO),
+                total_score: r.get(6)?, value_score: r.get(7)?, quality_score: r.get(8)?,
+                momentum_score: r.get(9)?, income_score: r.get(10)?, signal: r.get(11)?,
+                rationale: r.get(12)?, ai_thesis_json: r.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn attach_ai_thesis(&self, ticker: &str, thesis_json: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE screener_results SET ai_thesis_json = ?1 WHERE UPPER(ticker) = UPPER(?2)",
+            params![thesis_json, ticker],
+        )?;
+        Ok(())
+    }
+
+    // Watchlist & Price Alerts
+    pub fn upsert_watchlist(&self, ticker: &str, target_buy_price: Decimal, notes: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO watchlist (id, ticker, target_buy_price, notes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(ticker) DO UPDATE SET target_buy_price = excluded.target_buy_price, notes = excluded.notes",
+            params![Uuid::new_v4().to_string(), ticker.to_uppercase(), target_buy_price.to_string(), notes],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_watchlist(&self) -> Result<Vec<WatchlistItem>> {
+        let snaps = self.list_market_snapshots()?;
+        let mut stmt = self.conn.prepare("SELECT id, ticker, target_buy_price, notes FROM watchlist ORDER BY ticker ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let ticker: String = r.get(1)?;
+            let target = Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO);
+            let cur = snaps.iter().find(|s| s.ticker.eq_ignore_ascii_case(&ticker)).map(|s| s.price).unwrap_or(Decimal::ZERO);
+            let triggered = !cur.is_zero() && cur <= target;
+            Ok(WatchlistItem {
+                id: r.get(0)?, ticker, target_buy_price: target, notes: r.get(3)?,
+                current_price: cur, alert_triggered: triggered,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    // Goals
+    pub fn upsert_goal(&self, name: &str, category: &str, target: Decimal, current: Decimal, target_date: &str, priority: i32) -> Result<()> {
+        let _ = self.upsert_goal_full(None, name, category, target, current, target_date, priority, None)?;
+        Ok(())
+    }
+
+    pub fn upsert_goal_full(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        category: &str,
+        target: Decimal,
+        current: Decimal,
+        target_date: &str,
+        priority: i32,
+        linked_account_id: Option<&str>,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LedgerError::InvalidInput("Goal name cannot be empty.".into()));
+        }
+        let goal_id = id.map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let linked = linked_account_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        self.conn.execute(
+            "INSERT INTO goals (id, name, category, target_amount, current_amount, target_date, priority, linked_account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               category = excluded.category,
+               target_amount = excluded.target_amount,
+               current_amount = excluded.current_amount,
+               target_date = excluded.target_date,
+               priority = excluded.priority,
+               linked_account_id = excluded.linked_account_id",
+            params![goal_id, name, category.trim(), target.round_dp(2).to_string(), current.round_dp(2).to_string(), target_date.trim(), priority.max(1), linked],
+        )?;
+        Ok(goal_id)
+    }
+
+    pub fn delete_goal(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM goals WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    pub fn list_goals(&self) -> Result<Vec<SavingsGoal>> {
+        let today = Utc::now().date_naive();
+        let tree = self.get_account_tree(true, None).unwrap_or_default();
+        let acct_bal_map: HashMap<String, (String, Decimal)> = tree
+            .into_iter()
+            .map(|n| (n.account.id, (n.account.name, n.usd_rolled_up_balance.abs())))
+            .collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, category, target_amount, current_amount, target_date, priority, linked_account_id
+             FROM goals ORDER BY priority ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let target = Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ONE);
+            let stored_current = Decimal::from_str(&r.get::<_, String>(4)?).unwrap_or(Decimal::ZERO);
+            let td_s: String = r.get(5)?;
+            let linked_id: Option<String> = r.get(7)?;
+            let (linked_name, current) = match linked_id.as_ref().and_then(|aid| acct_bal_map.get(aid)) {
+                Some((aname, bal)) => (Some(aname.clone()), bal.round_dp(2)),
+                None => (None, stored_current.round_dp(2)),
+            };
+            let pct = if target.is_zero() {
+                0.0
+            } else {
+                ((current.to_f64().unwrap_or(0.0) / target.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0
+            };
+            let months = NaiveDate::parse_from_str(&td_s, "%Y-%m-%d")
+                .map(|d| ((d - today).num_days().max(30) as f64) / 30.4)
+                .unwrap_or(12.0);
+            let rem = (target - current).max(Decimal::ZERO);
+            let monthly = Decimal::from_str(&format!("{:.2}", rem.to_f64().unwrap_or(0.0) / months.max(1.0))).unwrap_or(Decimal::ZERO);
+            Ok(SavingsGoal {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                category: r.get(2)?,
+                target_amount: target,
+                current_amount: current,
+                target_date: td_s,
+                priority: r.get(6)?,
+                progress_pct: pct.min(100.0),
+                monthly_needed: monthly,
+                linked_account_id: linked_id,
+                linked_account_name: linked_name,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    // Debt Items
+    pub fn list_debt_items(&self) -> Result<Vec<DebtItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, balance, apr_pct, min_payment, linked_account_id FROM debt_items ORDER BY apr_pct DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DebtItem {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                balance: Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                apr_pct: r.get(3)?,
+                min_payment: Decimal::from_str(&r.get::<_, String>(4)?).unwrap_or(Decimal::ZERO),
+                linked_account_id: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_debt_item(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        balance: Decimal,
+        apr_pct: f64,
+        min_payment: Decimal,
+        linked_account_id: Option<&str>,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LedgerError::InvalidInput("Debt name cannot be empty.".into()));
+        }
+        let debt_id = id.map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let linked = linked_account_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        self.conn.execute(
+            "INSERT INTO debt_items (id, name, balance, apr_pct, min_payment, linked_account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               balance = excluded.balance,
+               apr_pct = excluded.apr_pct,
+               min_payment = excluded.min_payment,
+               linked_account_id = excluded.linked_account_id",
+            params![debt_id, name, balance.abs().round_dp(2).to_string(), apr_pct.max(0.0), min_payment.abs().round_dp(2).to_string(), linked],
+        )?;
+        Ok(debt_id)
+    }
+
+    pub fn delete_debt_item(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM debt_items WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    // Budgets
+    pub fn list_budgets(&self) -> Result<Vec<BudgetStatus>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.account_id, a.name, b.monthly_limit, b.rollover
+             FROM budgets b JOIN accounts a ON a.id = b.account_id ORDER BY a.name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO),
+                r.get::<_, i32>(4)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, acct_id, name, limit, rollover) = row?;
+            let mut sstmt = self.conn.prepare("SELECT amount FROM splits WHERE account_id = ?1")?;
+            let actual: Decimal = sstmt
+                .query_map(params![&acct_id], |r| r.get::<_, String>(0))?
+                .flatten()
+                .filter_map(|s| Decimal::from_str(&s).ok())
+                .map(|d| d.abs())
+                .sum();
+            let rem = (limit - actual).round_dp(2);
+            let pct = if limit.is_zero() { 0.0 } else { ((actual.to_f64().unwrap_or(0.0) / limit.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0 };
+            out.push(BudgetStatus {
+                id, account_id: acct_id, account_name: name, monthly_limit: limit,
+                rollover, actual_spent: actual.round_dp(2), remaining: rem, pct_used: pct,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_smart_rules(&self) -> Result<Vec<SmartRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.pattern, COALESCE(r.normalized_payee, ''), r.target_account_id, a.name, COALESCE(r.priority, 100)
+             FROM smart_rules r
+             JOIN accounts a ON a.id = r.target_account_id
+             ORDER BY COALESCE(r.priority, 100) ASC, r.pattern ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SmartRule {
+                id: r.get(0)?,
+                pattern: r.get(1)?,
+                normalized_payee: r.get(2)?,
+                target_account_id: r.get(3)?,
+                target_account_name: r.get(4)?,
+                priority: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_smart_rule(
+        &self,
+        id: Option<&str>,
+        pattern: &str,
+        normalized_payee: &str,
+        target_account_id: &str,
+        priority: i32,
+    ) -> Result<String> {
+        let pat = pattern.trim();
+        if pat.is_empty() {
+            return Err(LedgerError::InvalidInput("Match pattern is required.".into()));
+        }
+        let rule_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(existing) => existing.to_string(),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        self.conn.execute(
+            "INSERT INTO smart_rules (id, pattern, normalized_payee, target_account_id, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               pattern = excluded.pattern,
+               normalized_payee = excluded.normalized_payee,
+               target_account_id = excluded.target_account_id,
+               priority = excluded.priority",
+            params![rule_id, pat, normalized_payee.trim(), target_account_id.trim(), priority],
+        )?;
+        Ok(rule_id)
+    }
+
+    pub fn delete_smart_rule(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM smart_rules WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn preview_smart_rule(
+        &self,
+        pattern: &str,
+        normalized_payee: &str,
+        target_account_id: &str,
+    ) -> Result<Vec<SmartRuleMatchPreview>> {
+        let pat = pattern.trim().to_lowercase();
+        if pat.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_name: String = self
+            .conn
+            .query_row("SELECT name FROM accounts WHERE id = ?1", params![target_account_id], |r| r.get(0))
+            .unwrap_or_else(|_| target_account_id.to_string());
+        let mut stmt = self.conn.prepare(
+            "SELECT id, date, description FROM transactions ORDER BY date DESC, id DESC LIMIT 1000",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, date, desc) = row?;
+            if desc.to_lowercase().contains(&pat) {
+                let proposed_payee = if normalized_payee.trim().is_empty() {
+                    desc.clone()
+                } else {
+                    normalized_payee.trim().to_string()
+                };
+                out.push(SmartRuleMatchPreview {
+                    id,
+                    date,
+                    description: desc,
+                    proposed_payee,
+                    target_account_name: target_name.clone(),
+                });
+                if out.len() >= 50 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn bulk_set_needs_review(&self, tx_ids: &[String], needs_review: bool) -> Result<usize> {
+        let mut updated = 0usize;
+        for tid in tx_ids {
+            updated += self.conn.execute(
+                "UPDATE transactions SET needs_review = ?1 WHERE id = ?2",
+                params![needs_review as i32, tid],
+            )?;
+        }
+        Ok(updated)
+    }
+
+    pub fn bulk_normalize_payees(&self, tx_ids: &[String], new_payee: &str) -> Result<usize> {
+        let clean = new_payee.trim();
+        if clean.is_empty() {
+            return Err(LedgerError::InvalidInput("Normalized payee name is required.".into()));
+        }
+        let mut updated = 0usize;
+        for tid in tx_ids {
+            updated += self.conn.execute(
+                "UPDATE transactions SET description = ?1 WHERE id = ?2",
+                params![clean, tid],
+            )?;
+        }
+        Ok(updated)
+    }
+
+    pub fn bulk_recategorize_transactions(
+        &self,
+        tx_ids: &[String],
+        target_account_id: &str,
+        context_account_id: Option<&str>,
+    ) -> Result<usize> {
+        let mut acct_types: HashMap<String, AccountType> = HashMap::new();
+        for a in self.list_accounts()? {
+            acct_types.insert(a.id, a.account_type);
+        }
+        let context_set = match context_account_id {
+            Some(aid) => Some(self.get_descendant_ids(aid)?),
+            None => None,
+        };
+        let mut updated = 0usize;
+        for tid in tx_ids {
+            let mut stmt = self.conn.prepare("SELECT id, account_id FROM splits WHERE transaction_id = ?1")?;
+            let legs: Vec<(String, String)> = stmt
+                .query_map(params![tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if legs.len() != 2 {
+                continue;
+            }
+            let split_to_update = if let Some(ref cset) = context_set {
+                legs.iter().find(|(_, aid)| !cset.contains(aid)).map(|(sid, _)| sid.clone())
+            } else {
+                legs.iter()
+                    .find(|(_, aid)| {
+                        matches!(
+                            acct_types.get(aid),
+                            Some(AccountType::Expense | AccountType::Income | AccountType::Equity)
+                        )
+                    })
+                    .or_else(|| legs.get(1))
+                    .map(|(sid, _)| sid.clone())
+            };
+            if let Some(sid) = split_to_update {
+                let n = self.conn.execute(
+                    "UPDATE splits SET account_id = ?1 WHERE id = ?2",
+                    params![target_account_id, sid],
+                )?;
+                if n > 0 {
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn apply_smart_rules(&self, only_needs_review: bool) -> Result<(usize, usize)> {
+        let rules = self.list_smart_rules()?;
+        if rules.is_empty() {
+            return Ok((0, 0));
+        }
+        let sql = if only_needs_review {
+            "SELECT id, description FROM transactions WHERE needs_review = 1"
+        } else {
+            "SELECT id, description FROM transactions"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let txs: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut matched_txs = 0usize;
+        let mut updated_splits = 0usize;
+        for (tid, desc) in txs {
+            let lower = desc.to_lowercase();
+            if let Some(rule) = rules.iter().find(|r| lower.contains(&r.pattern.to_lowercase())) {
+                matched_txs += 1;
+                if !rule.normalized_payee.trim().is_empty() && desc != rule.normalized_payee.trim() {
+                    let _ = self.conn.execute(
+                        "UPDATE transactions SET description = ?1 WHERE id = ?2",
+                        params![rule.normalized_payee.trim(), &tid],
+                    );
+                }
+                updated_splits += self.bulk_recategorize_transactions(&[tid], &rule.target_account_id, None)?;
+            }
+        }
+        Ok((matched_txs, updated_splits))
+    }
+
+    pub fn suggest_smart_rules_heuristic(&self) -> Result<Vec<ProposedRule>> {
+        let existing_rules = self.list_smart_rules()?;
+        let accounts = self.list_accounts()?;
+        let default_exp = accounts
+            .iter()
+            .find(|a| a.account_type == AccountType::Expense)
+            .or_else(|| accounts.first());
+        let Some(fallback_acct) = default_exp else {
+            return Ok(Vec::new());
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT description FROM transactions ORDER BY needs_review DESC, date DESC LIMIT 800",
+        )?;
+        let descs: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let noise_prefixes = [
+            "POS DEBIT ", "DEBIT CARD PURCHASE ", "CHECKCARD ", "ACH DEBIT ", "PURCHASE ", "SQ *", "TST* ", "PAYPAL *",
+        ];
+        let mut groups: HashMap<String, usize> = HashMap::new();
+        for raw in descs {
+            let mut s = raw.trim().to_uppercase();
+            for p in &noise_prefixes {
+                if let Some(rest) = s.strip_prefix(p) {
+                    s = rest.trim().to_string();
+                }
+            }
+            let tokens: Vec<&str> = s
+                .split_whitespace()
+                .filter(|t| !t.starts_with('#') && !t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '/'))
+                .take(2)
+                .collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let key = tokens.join(" ");
+            if key.len() < 3 {
+                continue;
+            }
+            if existing_rules.iter().any(|r| key.to_lowercase().contains(&r.pattern.to_lowercase())) {
+                continue;
+            }
+            *groups.entry(key).or_insert(0) += 1;
+        }
+
+        let mut ranked: Vec<(String, usize)> = groups.into_iter().filter(|(_, c)| *c >= 2).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut out = Vec::new();
+        for (pattern, count) in ranked.into_iter().take(12) {
+            let clean: String = pattern
+                .split_whitespace()
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(ProposedRule {
+                pattern,
+                normalized_payee: clean,
+                target_account_id: fallback_acct.id.clone(),
+                target_account_name: fallback_acct.name.clone(),
+                sample_count: count,
+                reason: format!("Matched {count} recurring register entries"),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_recurring_bills(&self) -> Result<Vec<RecurringBill>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, description, amount, cadence_days, next_due_date, category, is_income FROM recurring_bills ORDER BY next_due_date ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RecurringBill {
+                id: r.get(0)?, description: r.get(1)?,
+                amount: Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                cadence_days: r.get(3)?, next_due_date: r.get(4)?, category: r.get(5)?,
+                is_income: r.get::<_, i32>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_recurring_bill(
+        &self,
+        id: Option<&str>,
+        description: &str,
+        amount: Decimal,
+        cadence_days: i32,
+        next_due_date: &str,
+        category: &str,
+        is_income: bool,
+    ) -> Result<String> {
+        let desc = description.trim();
+        if desc.is_empty() {
+            return Err(LedgerError::InvalidInput("Recurring bill description cannot be empty.".into()));
+        }
+        let bill_id = id.map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO recurring_bills (id, description, amount, cadence_days, next_due_date, category, is_income)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               description = excluded.description,
+               amount = excluded.amount,
+               cadence_days = excluded.cadence_days,
+               next_due_date = excluded.next_due_date,
+               category = excluded.category,
+               is_income = excluded.is_income",
+            params![
+                bill_id,
+                desc,
+                amount.abs().round_dp(2).to_string(),
+                cadence_days.clamp(7, 366),
+                next_due_date.trim(),
+                category.trim(),
+                if is_income { 1 } else { 0 }
+            ],
+        )?;
+        Ok(bill_id)
+    }
+
+    pub fn delete_recurring_bill(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM recurring_bills WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    pub fn upsert_budget(&self, id: Option<&str>, account_id: &str, monthly_limit: Decimal, rollover: bool) -> Result<String> {
+        let acct = account_id.trim();
+        if acct.is_empty() {
+            return Err(LedgerError::InvalidInput("Budget account_id cannot be empty.".into()));
+        }
+        let existing_id: Option<String> = id
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.conn
+                    .query_row("SELECT id FROM budgets WHERE account_id = ?1 LIMIT 1", params![acct], |r| r.get(0))
+                    .ok()
+            });
+        let budget_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO budgets (id, account_id, monthly_limit, rollover)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               account_id = excluded.account_id,
+               monthly_limit = excluded.monthly_limit,
+               rollover = excluded.rollover",
+            params![budget_id, acct, monthly_limit.abs().round_dp(2).to_string(), if rollover { 1 } else { 0 }],
+        )?;
+        Ok(budget_id)
+    }
+
+    pub fn delete_budget(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM budgets WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    /// Offline scanner that detects likely recurring monthly/biweekly/annual subscriptions from register history.
+    pub fn detect_subscriptions(&self) -> Result<Vec<DetectedSubscription>> {
+        let existing_descs: HashSet<String> = self
+            .list_recurring_bills()?
+            .into_iter()
+            .map(|b| b.description.trim().to_lowercase())
+            .collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT t.date, t.description, s.amount, a.name
+             FROM transactions t
+             INNER JOIN splits s ON s.transaction_id = t.id
+             INNER JOIN accounts a ON a.id = s.account_id
+             WHERE a.account_type = 'Expense'
+             ORDER BY t.date ASC",
+        )?;
+
+        let mut grouped: HashMap<String, Vec<(NaiveDate, String, Decimal, String)>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+
+        for row in rows.flatten() {
+            let (date_s, desc, amt_s, cat_name) = row;
+            let Ok(dt) = NaiveDate::parse_from_str(&date_s, "%Y-%m-%d") else { continue };
+            let Ok(amt) = Decimal::from_str(&amt_s) else { continue };
+            if amt <= Decimal::ZERO {
+                continue;
+            }
+            let key: String = desc
+                .trim()
+                .to_lowercase()
+                .chars()
+                .take_while(|c| !c.is_ascii_digit())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let norm_key = if key.len() >= 3 { key } else { desc.trim().to_lowercase() };
+            if norm_key.is_empty() {
+                continue;
+            }
+            grouped.entry(norm_key).or_default().push((dt, desc.trim().to_string(), amt.round_dp(2), cat_name));
+        }
+
+        let mut out = Vec::new();
+        for (norm_key, mut entries) in grouped {
+            if entries.len() < 2 || existing_descs.iter().any(|e| e.contains(&norm_key) || norm_key.contains(e)) {
+                continue;
+            }
+            entries.sort_by_key(|e| e.0);
+            let mut intervals: Vec<i64> = Vec::new();
+            for w in entries.windows(2) {
+                let diff = (w[1].0 - w[0].0).num_days();
+                if diff >= 7 {
+                    intervals.push(diff);
+                }
+            }
+            if intervals.is_empty() {
+                continue;
+            }
+            intervals.sort();
+            let median_days = intervals[intervals.len() / 2];
+            let cadence_days = if (25..=35).contains(&median_days) {
+                30
+            } else if (12..=16).contains(&median_days) {
+                14
+            } else if (350..=380).contains(&median_days) {
+                365
+            } else {
+                continue;
+            };
+
+            let count = Decimal::from(entries.len() as i64);
+            let sum_amt: Decimal = entries.iter().map(|e| e.2).sum();
+            let avg_amt = (sum_amt / count).round_dp(2);
+            if avg_amt <= Decimal::ZERO {
+                continue;
+            }
+            let max_dev_ok = entries.iter().all(|e| {
+                let diff = (e.2 - avg_amt).abs();
+                diff <= (avg_amt * Decimal::new(20, 2)).max(Decimal::from(2))
+            });
+            if !max_dev_ok {
+                continue;
+            }
+
+            let last = entries.last().unwrap();
+            let next_due = last.0 + Duration::days(cadence_days as i64);
+            out.push(DetectedSubscription {
+                description: last.1.clone(),
+                estimated_amount: avg_amt,
+                cadence_days,
+                occurrences: entries.len(),
+                last_date: last.0.format("%Y-%m-%d").to_string(),
+                next_due_date: next_due.format("%Y-%m-%d").to_string(),
+                category: last.3.clone(),
+            });
+        }
+        out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then_with(|| b.estimated_amount.cmp(&a.estimated_amount)));
+        Ok(out)
+    }
+
+    // Cross-Cutting #Tags
+    fn normalize_tag(raw: &str) -> Option<String> {
+        let cleaned: String = raw
+            .trim()
+            .trim_start_matches('#')
+            .to_lowercase()
+            .chars()
+            .filter_map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { Some(c) } else if c.is_whitespace() { Some('-') } else { None })
+            .collect();
+        let trimmed = cleaned.trim_matches('-').to_string();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    }
+
+    pub fn set_transaction_tags(&self, tx_id: &str, tags: &[String]) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM transaction_tags WHERE transaction_id = ?1", params![tx_id.trim()])?;
+        let mut normalized: Vec<String> = Vec::new();
+        for raw in tags {
+            if let Some(t) = Self::normalize_tag(raw) {
+                if !normalized.contains(&t) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag) VALUES (?1, ?2)",
+                        params![tx_id.trim(), &t],
+                    )?;
+                    normalized.push(t);
+                }
+            }
+        }
+        tx.commit()?;
+        normalized.sort();
+        Ok(normalized)
+    }
+
+    pub fn bulk_add_tag(&self, tx_ids: &[String], tag: &str) -> Result<usize> {
+        let Some(norm) = Self::normalize_tag(tag) else {
+            return Err(LedgerError::InvalidInput("Tag cannot be empty.".into()));
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let mut added = 0usize;
+        for id in tx_ids {
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag) VALUES (?1, ?2)",
+                params![id.trim(), &norm],
+            )?;
+            added += n;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag, COUNT(*) as cnt FROM transaction_tags GROUP BY tag ORDER BY cnt DESC, tag ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TagSummary {
+                tag: r.get(0)?,
+                count: r.get::<_, i64>(1)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    // Custom Spending Watchlists
+    pub fn upsert_spending_watchlist(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        tag_filter: &str,
+        account_id: Option<&str>,
+        payee_pattern: &str,
+        monthly_cap: Decimal,
+        pinned: bool,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LedgerError::InvalidInput("Watchlist name cannot be empty.".into()));
+        }
+        let wid = id.map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let tag = Self::normalize_tag(tag_filter).unwrap_or_default();
+        let acct = account_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let pat = payee_pattern.trim();
+        if tag.is_empty() && acct.is_none() && pat.is_empty() {
+            return Err(LedgerError::InvalidInput("Specify at least one filter (#tag, category/account, or payee pattern).".into()));
+        }
+        self.conn.execute(
+            "INSERT INTO spending_watchlists (id, name, tag_filter, account_id, payee_pattern, monthly_cap, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               tag_filter = excluded.tag_filter,
+               account_id = excluded.account_id,
+               payee_pattern = excluded.payee_pattern,
+               monthly_cap = excluded.monthly_cap,
+               pinned = excluded.pinned",
+            params![wid, name, tag, acct, pat, monthly_cap.abs().round_dp(2).to_string(), if pinned { 1 } else { 0 }],
+        )?;
+        Ok(wid)
+    }
+
+    pub fn delete_spending_watchlist(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM spending_watchlists WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    pub fn list_spending_watchlists(&self) -> Result<Vec<SpendingWatchlistStatus>> {
+        let month_prefix = Utc::now().format("%Y-%m").to_string();
+        let acct_names: HashMap<String, String> = self
+            .list_accounts()?
+            .into_iter()
+            .map(|a| (a.id, a.name))
+            .collect();
+
+        // Preload transactions, tags, and split magnitudes once
+        let mut tx_stmt = self.conn.prepare("SELECT id, date, description FROM transactions")?;
+        let txs: Vec<(String, String, String)> = tx_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .flatten()
+            .collect();
+
+        let mut tag_map: HashMap<String, HashSet<String>> = HashMap::new();
+        {
+            let mut ts = self.conn.prepare("SELECT transaction_id, tag FROM transaction_tags")?;
+            for r in ts.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.flatten() {
+                tag_map.entry(r.0).or_default().insert(r.1);
+            }
+        }
+
+        let mut split_map: HashMap<String, Vec<(String, Decimal)>> = HashMap::new();
+        {
+            let mut ss = self.conn.prepare("SELECT transaction_id, account_id, amount FROM splits")?;
+            for r in ss.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.flatten() {
+                if let Ok(amt) = Decimal::from_str(&r.2) {
+                    split_map.entry(r.0).or_default().push((r.1, amt));
+                }
+            }
+        }
+
+        let mut wstmt = self.conn.prepare(
+            "SELECT id, name, tag_filter, account_id, payee_pattern, monthly_cap, pinned FROM spending_watchlists ORDER BY pinned DESC, name ASC",
+        )?;
+        let rows = wstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                Decimal::from_str(&r.get::<_, String>(5)?).unwrap_or(Decimal::ZERO),
+                r.get::<_, i32>(6)? != 0,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, tag_filter, account_id, payee_pattern, monthly_cap, pinned) = row?;
+            let acct_set: Option<HashSet<String>> = account_id
+                .as_deref()
+                .and_then(|aid| self.get_descendant_ids(aid).ok());
+            let pat_lc = payee_pattern.to_lowercase();
+
+            let mut spent_month = Decimal::ZERO;
+            let mut spent_all = Decimal::ZERO;
+            let mut tx_count = 0usize;
+
+            for (tx_id, date, desc) in &txs {
+                if !tag_filter.is_empty() {
+                    let has_tag = tag_map.get(tx_id).map(|s| s.contains(&tag_filter)).unwrap_or(false);
+                    if !has_tag {
+                        continue;
+                    }
+                }
+                if !pat_lc.is_empty() && !desc.to_lowercase().contains(&pat_lc) {
+                    continue;
+                }
+                let splits = split_map.get(tx_id);
+                if let Some(ref aset) = acct_set {
+                    let has_acct = splits.map(|sp| sp.iter().any(|(aid, _)| aset.contains(aid))).unwrap_or(false);
+                    if !has_acct {
+                        continue;
+                    }
+                }
+                // Transaction magnitude: sum of positive splits (balanced double-entry SUM(splits)==0)
+                let mag: Decimal = splits
+                    .map(|sp| sp.iter().filter(|(_, a)| *a > Decimal::ZERO).map(|(_, a)| *a).sum())
+                    .unwrap_or(Decimal::ZERO);
+                tx_count += 1;
+                spent_all += mag;
+                if date.starts_with(&month_prefix) {
+                    spent_month += mag;
+                }
+            }
+
+            let pct = if monthly_cap.is_zero() {
+                0.0
+            } else {
+                ((spent_month.to_f64().unwrap_or(0.0) / monthly_cap.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0
+            };
+
+            out.push(SpendingWatchlistStatus {
+                id,
+                name,
+                tag_filter,
+                account_name: account_id.as_ref().and_then(|aid| acct_names.get(aid).cloned()),
+                account_id,
+                payee_pattern,
+                monthly_cap: monthly_cap.round_dp(2),
+                pinned,
+                spent_this_month: spent_month.round_dp(2),
+                spent_all_time: spent_all.round_dp(2),
+                tx_count,
+                pct_used: pct,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn forecast_cashflow(&self, days_ahead: i64) -> Result<Vec<CashflowForecastPoint>> {
+        let summary = self.get_command_center_summary(None)?;
+        let mut bal = summary.liquid_cash;
+        let bills = self.list_recurring_bills()?;
+        let start = Utc::now().date_naive();
+        let end = start + Duration::days(days_ahead.clamp(30, 365));
+
+        let mut events: Vec<(NaiveDate, Decimal, String)> = Vec::new();
+        for b in bills {
+            let mut dt = NaiveDate::parse_from_str(&b.next_due_date, "%Y-%m-%d").unwrap_or(start);
+            let step = Duration::days(b.cadence_days.max(7) as i64);
+            while dt <= end {
+                if dt >= start {
+                    let signed = if b.is_income { b.amount } else { -b.amount };
+                    events.push((dt, signed, b.description.clone()));
+                }
+                dt += step;
+            }
+        }
+        events.sort_by_key(|e| e.0);
+
+        let mut out = vec![CashflowForecastPoint {
+            date: start.format("%Y-%m-%d").to_string(),
+            projected_balance: bal,
+            delta: Decimal::ZERO,
+            note: "Starting Liquid Cash".into(),
+        }];
+        for (dt, delta, note) in events {
+            bal = (bal + delta).round_dp(2);
+            out.push(CashflowForecastPoint {
+                date: dt.format("%Y-%m-%d").to_string(),
+                projected_balance: bal,
+                delta,
+                note,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_estate_documents(&self) -> Result<Vec<EstateDocument>> {
+        let mut stmt = self.conn.prepare("SELECT id, title, category, location, notes, verified FROM estate_documents ORDER BY category ASC, title ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(EstateDocument {
+                id: r.get(0)?, title: r.get(1)?, category: r.get(2)?,
+                location: r.get(3)?, notes: r.get(4)?, verified: r.get::<_, i32>(5)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn list_allocation_targets(&self) -> Result<HashMap<String, f64>> {
+        let mut stmt = self.conn.prepare("SELECT asset_class, target_pct FROM allocation_targets")?;
+        let mut map = HashMap::new();
+        for r in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))? {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn get_ytd_realized_gains(&self) -> Result<(Decimal, Decimal)> {
+        let mut stmt = self.conn.prepare("SELECT realized_gain, is_long_term FROM lot_disposals")?;
+        let mut st = Decimal::ZERO;
+        let mut lt = Decimal::ZERO;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))? {
+            let (g_s, is_lt) = row?;
+            let g = Decimal::from_str(&g_s).unwrap_or(Decimal::ZERO);
+            if is_lt != 0 { lt += g; } else { st += g; }
+        }
+        Ok((st, lt))
+    }
+
+    pub fn list_net_worth_history(&self) -> Result<Vec<NetWorthSnapshot>> {
+        let mut stmt = self.conn.prepare("SELECT date, total_assets, total_liabilities, net_worth, liquid_net_worth FROM net_worth_snapshots ORDER BY date ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(NetWorthSnapshot {
+                date: r.get(0)?,
+                total_assets: Decimal::from_str(&r.get::<_, String>(1)?).unwrap_or(Decimal::ZERO),
+                total_liabilities: Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                net_worth: Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO),
+                liquid_net_worth: Decimal::from_str(&r.get::<_, String>(4)?).unwrap_or(Decimal::ZERO),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn get_command_center_summary(&self, owner_filter: Option<&str>) -> Result<CommandCenterSummary> {
+        let tree = self.get_account_tree(false, owner_filter)?;
+        let balance_sheet_tree: Vec<AccountTreeNode> = tree
+            .iter()
+            .filter(|n| matches!(n.account.account_type, AccountType::Asset | AccountType::Liability))
+            .cloned()
+            .collect();
+
+        let mut cat_totals: HashMap<String, Decimal> = HashMap::new();
+        let mut total_assets = Decimal::ZERO;
+        let mut total_liabilities = Decimal::ZERO;
+        let mut liquid_assets = Decimal::ZERO;
+        let mut illiquid_assets = Decimal::ZERO;
+        let mut liquid_cash = Decimal::ZERO;
+        let mut invested_assets = Decimal::ZERO;
+
+        for n in &balance_sheet_tree {
+            if !n.has_children {
+                if n.account.account_type == AccountType::Asset {
+                    let val = n.usd_rolled_up_balance;
+                    total_assets += val;
+                    if n.account.is_liquid {
+                        liquid_assets += val;
+                    } else {
+                        illiquid_assets += val;
+                    }
+                    if n.account.asset_category == "Cash" {
+                        liquid_cash += val;
+                    } else if n.account.asset_category == "Investments" {
+                        invested_assets += val;
+                    }
+                    *cat_totals.entry(n.account.asset_category.clone()).or_insert(Decimal::ZERO) += val;
+                } else if n.account.account_type == AccountType::Liability {
+                    total_liabilities += n.usd_rolled_up_balance.abs();
+                }
+            }
+        }
+
+        let net_worth = (total_assets - total_liabilities).round_dp(2);
+        let liquid_net_worth = (liquid_assets - total_liabilities).round_dp(2);
+        let illiquid_net_worth = illiquid_assets.round_dp(2);
+
+        let total_a_f = total_assets.to_f64().unwrap_or(1.0).max(1.0);
+        let debt_to_asset_pct = ((total_liabilities.to_f64().unwrap_or(0.0) / total_a_f) * 1000.0).round() / 10.0;
+
+        let mut category_breakdown: Vec<CategoryBreakdown> = cat_totals
+            .into_iter()
+            .map(|(category, amount)| {
+                let pct = ((amount.to_f64().unwrap_or(0.0) / total_a_f) * 1000.0).round() / 10.0;
+                CategoryBreakdown { category, amount: amount.round_dp(2), pct }
+            })
+            .collect();
+        category_breakdown.sort_by(|a, b| b.amount.cmp(&a.amount));
+
+        // Savings rate & emergency runway from recurring bills
+        let bills = self.list_recurring_bills()?;
+        let monthly_income: f64 = bills.iter().filter(|b| b.is_income).map(|b| b.amount.to_f64().unwrap_or(0.0) * (30.0 / b.cadence_days.max(1) as f64)).sum();
+        let monthly_spend: f64 = bills.iter().filter(|b| !b.is_income).map(|b| b.amount.to_f64().unwrap_or(0.0) * (30.0 / b.cadence_days.max(1) as f64)).sum();
+        let savings_rate_pct = if monthly_income > 0.0 {
+            (((monthly_income - monthly_spend) / monthly_income) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let emergency_runway_months = if monthly_spend > 0.0 {
+            ((liquid_cash.to_f64().unwrap_or(0.0) / monthly_spend) * 10.0).round() / 10.0
+        } else {
+            12.0
+        };
+
+        let (ytd_st, ytd_lt) = self.get_ytd_realized_gains()?;
+        let net_worth_history = self.list_net_worth_history()?;
+
+        // Action Inbox (Screener + Watchlist Price Alerts + TLH Radar + Drift)
+        let mut action_inbox = self.evaluate_alerts().unwrap_or_default();
+        for w in self.list_watchlist()?.into_iter().filter(|w| w.alert_triggered) {
+            action_inbox.push(ActionItem {
+                severity: "alpha".into(),
+                category: "Price Alert".into(),
+                title: format!("{} hit buy target (${} ≤ ${})", w.ticker, w.current_price, w.target_buy_price),
+                detail: w.notes,
+                target_hub: "portfolio".into(),
+                target_id: Some(w.ticker),
+            });
+        }
+        for cand in self.list_screener_results()?.into_iter().filter(|c| c.signal == "Strong Buy").take(2) {
+            action_inbox.push(ActionItem {
+                severity: "alpha".into(),
+                category: "Screener".into(),
+                title: format!("{} rated Strong Buy (Score {:.1})", cand.ticker, cand.total_score),
+                detail: cand.rationale,
+                target_hub: "portfolio".into(),
+                target_id: Some(cand.ticker),
+            });
+        }
+        for h in self.list_holdings()?.into_iter().filter(|h| h.tax_bucket == TaxBucket::Taxable && h.unrealized_gain < Decimal::from(-1000)) {
+            action_inbox.push(ActionItem {
+                severity: "warning".into(),
+                category: "TLH Radar".into(),
+                title: format!("Tax-Loss Harvest opportunity in {}", h.ticker),
+                detail: format!("Unrealized loss of ${} in {}. Swap to non-identical ETF to preserve exposure.", h.unrealized_gain.abs(), h.account_name),
+                target_hub: "portfolio".into(),
+                target_id: Some(h.ticker),
+            });
+        }
+
+        Ok(CommandCenterSummary {
+            total_assets: total_assets.round_dp(2),
+            total_liabilities: total_liabilities.round_dp(2),
+            net_worth,
+            liquid_net_worth,
+            illiquid_net_worth,
+            liquid_cash: liquid_cash.round_dp(2),
+            invested_assets: invested_assets.round_dp(2),
+            savings_rate_pct,
+            debt_to_asset_pct,
+            emergency_runway_months,
+            ytd_realized_st: ytd_st.round_dp(2),
+            ytd_realized_lt: ytd_lt.round_dp(2),
+            balance_sheet_tree,
+            category_breakdown,
+            net_worth_history,
+            action_inbox,
+        })
+    }
+
+    pub fn backup_to_directory<P: AsRef<Path>>(&self, dir: P, keep_latest: usize) -> Result<PathBuf> {
+        std::fs::create_dir_all(&dir)?;
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let dest = dir.as_ref().join(format!("mimirwell_backup_{stamp}.db"));
+        let sql = format!("VACUUM INTO '{}'", dest.to_string_lossy().replace('\'', "''"));
+        self.conn.execute(&sql, [])?;
+
+        let mut backups: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("mimirwell_backup_") && n.ends_with(".db"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        backups.sort();
+        if backups.len() > keep_latest {
+            let remove_count = backups.len() - keep_latest;
+            for old in backups.into_iter().take(remove_count) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(dest)
+    }
+
+    pub fn seed_demo_data(&self) -> Result<()> {
+        if !self.list_accounts()?.is_empty() {
+            return Ok(());
+        }
+        let accts = vec![
+            ("assets", None, "Assets", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Other", None, ""),
+            ("cash", Some("assets"), "Cash & Banking", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Cash", None, ""),
+            ("main_chk", Some("cash"), "Main Checking", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Cash", None, "Spouse (POD)"),
+            ("hy_sav", Some("cash"), "High-Yield Savings", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Cash", None, "Spouse (POD)"),
+            ("invest", Some("assets"), "Investments", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Investments", None, ""),
+            ("taxable_brok", Some("invest"), "Taxable Brokerage", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Investments", None, "Spouse (TOD)"),
+            ("primary_401k", Some("invest"), "Primary Traditional 401(k)", AccountType::Asset, TaxBucket::Traditional, "USD", "Primary", true, "Investments", None, "Spouse (100%)"),
+            ("roth_ira", Some("invest"), "Roth IRA", AccountType::Asset, TaxBucket::Roth, "USD", "Spouse", true, "Investments", None, "Primary Doe (100%)"),
+            ("real_est", Some("assets"), "Real Estate & Vehicles", AccountType::Asset, TaxBucket::Exempt, "USD", "Joint", false, "Real Estate", None, ""),
+            ("primary_home", Some("real_est"), "Primary Residence", AccountType::Asset, TaxBucket::Exempt, "USD", "Joint", false, "Real Estate", None, "Joint Tenants w/ ROS"),
+            ("veh_truck", Some("real_est"), "Midsize Truck", AccountType::Asset, TaxBucket::Exempt, "USD", "Primary", false, "Vehicles", None, ""),
+            ("empty_temp", Some("cash"), "Old Unused Clearing Acct", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", true, "Cash", None, ""),
+            ("liab", None, "Liabilities", AccountType::Liability, TaxBucket::Exempt, "USD", "Joint", true, "Debt", None, ""),
+            ("cc_chase", Some("liab"), "Rewards Credit Card", AccountType::Liability, TaxBucket::Exempt, "USD", "Joint", true, "Debt", None, ""),
+            ("home_mtg", Some("liab"), "Primary Mortgage", AccountType::Liability, TaxBucket::Exempt, "USD", "Joint", false, "Debt", Some("primary_home"), ""),
+            ("inc", None, "Income", AccountType::Income, TaxBucket::Taxable, "USD", "Joint", true, "Other", None, ""),
+            ("inc_div", Some("inc"), "Dividends & Interest", AccountType::Income, TaxBucket::Taxable, "USD", "Joint", true, "Other", None, ""),
+            ("inc_parttime", Some("inc"), "Part-Time / Consulting Income", AccountType::Income, TaxBucket::Taxable, "USD", "Spouse", true, "Other", None, ""),
+            ("exp", None, "Expenses", AccountType::Expense, TaxBucket::Exempt, "USD", "Joint", true, "Other", None, ""),
+            ("exp_groc", Some("exp"), "Groceries & Dining", AccountType::Expense, TaxBucket::Exempt, "USD", "Joint", true, "Other", None, ""),
+            ("exp_util", Some("exp"), "Utilities & Fiber", AccountType::Expense, TaxBucket::Exempt, "USD", "Joint", true, "Other", None, ""),
+            ("eq_open", None, "Opening Balances", AccountType::Equity, TaxBucket::Exempt, "USD", "Joint", true, "Other", None, ""),
+        ];
+
+        for (id, pid, name, atype, bucket, cur, owner, liq, cat, linked, ben) in accts {
+            self.upsert_account(&Account {
+                id: id.into(), parent_id: pid.map(String::from), name: name.into(),
+                account_type: atype, tax_bucket: bucket, currency: cur.into(), owner: owner.into(),
+                is_liquid: liq, asset_category: cat.into(), linked_asset_id: linked.map(String::from),
+                hidden: false, closed: false, beneficiary: ben.into(),
+            })?;
+        }
+
+        let seed_txs = vec![
+            ("2026-09-01", "Opening Wealth & Property Balances", vec![
+                ("main_chk", "24500.00"), ("hy_sav", "62000.00"),
+                ("taxable_brok", "248500.00"), ("primary_401k", "685000.00"), ("roth_ira", "195000.00"),
+                ("primary_home", "540000.00"), ("veh_truck", "52000.00"),
+                ("cc_chase", "-2850.00"), ("home_mtg", "-185000.00"),
+                ("eq_open", "-1619150.00"),
+            ]),
+            ("2026-10-15", "Quarterly ETF Dividends (SCHD / VTI)", vec![("taxable_brok", "2140.00"), ("inc_div", "-2140.00")]),
+            ("2026-10-20", "Local Grocery & Local Dining", vec![("exp_groc", "845.50"), ("cc_chase", "-845.50")]),
+            ("2026-11-01", "Fiber Internet & Electric", vec![("exp_util", "312.40"), ("main_chk", "-312.40")]),
+            ("2026-11-18", "Spouse Consulting Deposit", vec![("main_chk", "3200.00"), ("inc_parttime", "-3200.00")]),
+            ("2026-12-02", "Costco & Household", vec![("exp_groc", "618.25"), ("cc_chase", "-618.25")]),
+        ];
+
+        for (date, desc, entries) in seed_txs {
+            let tx_id = Uuid::new_v4().to_string();
+            let splits = entries.into_iter().map(|(aid, amt)| Split {
+                id: Uuid::new_v4().to_string(), transaction_id: tx_id.clone(), account_id: aid.into(),
+                account_name: String::new(), amount: Decimal::from_str(amt).unwrap(),
+                memo: String::new(), reconcile_state: "C".into(),
+            }).collect();
+            self.insert_transaction(&Transaction { id: tx_id, date: date.into(), description: desc.into(), fitid: None, splits })?;
+        }
+
+        // Holdings with Expense Ratios & Dividend Yields
+        self.upsert_holding("taxable_brok", "VTI", "US Equity", "Broad Market", Decimal::from(450), Decimal::from(118000), Decimal::from(296), 0.03, 1.35)?;
+        self.upsert_holding("taxable_brok", "SCHD", "Dividend Equity", "Value / Dividend", Decimal::from(900), Decimal::from(69500), Decimal::from(84), 0.06, 3.55)?;
+        self.upsert_holding("taxable_brok", "INTC", "US Equity", "Semiconductors", Decimal::from(400), Decimal::from(16400), Decimal::from(24), 0.00, 0.00)?;
+        self.upsert_holding("primary_401k", "FXAIX", "US Equity", "S&P 500", Decimal::from(2400), Decimal::from(410000), Decimal::from(208), 0.015, 1.30)?;
+        self.upsert_holding("primary_401k", "BND", "Fixed Income", "Bonds", Decimal::from(2500), Decimal::from(188000), Decimal::from(74), 0.03, 4.10)?;
+        self.upsert_holding("roth_ira", "QQQM", "US Growth", "Technology", Decimal::from(650), Decimal::from(115000), Decimal::from(218), 0.15, 0.60)?;
+        self.upsert_holding("roth_ira", "VXUS", "Intl Equity", "International", Decimal::from(820), Decimal::from(48000), Decimal::from(65), 0.07, 3.10)?;
+
+        // Target Allocation
+        for (ac, pct) in [("US Equity", 45.0), ("Dividend Equity", 15.0), ("US Growth", 15.0), ("Fixed Income", 15.0), ("Intl Equity", 10.0)] {
+            self.conn.execute("INSERT OR IGNORE INTO allocation_targets (asset_class, target_pct) VALUES (?1, ?2)", params![ac, pct])?;
+        }
+
+        // Market Universe
+        let now = Utc::now().to_rfc3339();
+        let snaps = vec![
+            ("MSFT", "Microsoft Corp.", "Technology", "448.50", 32.1, 28.4, 3.4, 0.75, 25.0, 52.0, 14.2, 1.07),
+            ("SCHD", "Schwab US Dividend Equity ETF", "Dividend ETF", "84.20", 15.8, 14.9, 5.8, 3.55, 48.0, 46.0, 9.5, 1.04),
+            ("JNJ", "Johnson & Johnson", "Healthcare", "158.40", 15.4, 14.2, 5.1, 3.15, 47.0, 41.0, 6.2, 1.02),
+            ("AVGO", "Broadcom Inc.", "Semiconductors", "184.00", 29.5, 24.8, 4.1, 1.25, 42.0, 58.0, 22.8, 1.14),
+            ("XOM", "Exxon Mobil Corp.", "Energy", "118.60", 13.6, 12.9, 6.8, 3.30, 44.0, 49.0, 8.4, 1.03),
+            ("O", "Realty Income Corp.", "Real Estate", "58.90", 14.5, 13.8, 6.2, 5.45, 74.0, 44.0, 5.1, 1.01),
+            ("COST", "Costco Wholesale", "Consumer Staples", "925.00", 52.0, 48.0, 1.9, 0.50, 28.0, 68.0, 19.5, 1.12),
+            ("V", "Visa Inc.", "Financials", "312.40", 27.2, 23.9, 4.3, 0.78, 22.0, 54.0, 15.6, 1.08),
+            ("ABBV", "AbbVie Inc.", "Healthcare", "186.50", 16.2, 14.6, 5.9, 3.45, 52.0, 47.0, 11.8, 1.05),
+        ];
+        for (t, n, sec, p, pe, fpe, fcf, dy, pr, rsi, m6, sma) in snaps {
+            self.upsert_market_snapshot(&MarketSnapshot {
+                ticker: t.into(), name: n.into(), sector: sec.into(), price: Decimal::from_str(p).unwrap(),
+                pe_ratio: pe, forward_pe: fpe, fcf_yield_pct: fcf, dividend_yield_pct: dy,
+                payout_ratio_pct: pr, rsi_14: rsi, momentum_6m_pct: m6, sma_200_ratio: sma, updated_at: now.clone(),
+            })?;
+        }
+
+        // Watchlist, Goals, Budgets, Smart Rules, Recurring Bills, Net Worth History, Estate Docs
+        self.upsert_watchlist("SCHD", Decimal::from_str("85.00").unwrap(), "Add 100 shares in Taxable on dips below $85")?;
+        self.upsert_watchlist("MSFT", Decimal::from_str("420.00").unwrap(), "Core growth add in Roth IRA")?;
+
+        self.upsert_goal("12-Month Cash Reserve", "Emergency Fund", Decimal::from(90000), Decimal::from(86500), "2027-06-01", 1)?;
+        self.upsert_goal("Home Renovation Fund", "Home", Decimal::from(25000), Decimal::from(14500), "2027-04-01", 2)?;
+        self.upsert_goal("Travel & Vacation Fund", "Travel", Decimal::from(30000), Decimal::from(11000), "2027-10-01", 3)?;
+
+        self.conn.execute("INSERT INTO budgets (id, account_id, monthly_limit, rollover) VALUES (?1, 'exp_groc', '1600.00', 1)", params![Uuid::new_v4().to_string()])?;
+        self.conn.execute("INSERT INTO budgets (id, account_id, monthly_limit, rollover) VALUES (?1, 'exp_util', '450.00', 0)", params![Uuid::new_v4().to_string()])?;
+
+        self.conn.execute("INSERT INTO smart_rules (id, pattern, target_account_id) VALUES (?1, 'GROCERY MARKET', 'exp_groc')", params![Uuid::new_v4().to_string()])?;
+        self.conn.execute("INSERT INTO smart_rules (id, pattern, target_account_id) VALUES (?1, 'FIBER INTERNET', 'exp_util')", params![Uuid::new_v4().to_string()])?;
+
+        let bills = vec![
+            ("Part-Time Consulting Income", "3200.00", 30, "2026-12-18", "Income", 1),
+            ("Quarterly Portfolio Dividends", "6500.00", 90, "2026-12-28", "Income", 1),
+            ("Mortgage Payment", "1450.00", 30, "2027-01-01", "Housing", 0),
+            ("Fiber Internet & Electric", "320.00", 30, "2027-01-03", "Utilities", 0),
+            ("Groceries & Dining", "1450.00", 30, "2027-01-05", "Living", 0),
+            ("HOA & Property Insurance", "480.00", 30, "2027-01-10", "Housing", 0),
+        ];
+        for (d, a, c, nd, cat, inc) in bills {
+            self.conn.execute(
+                "INSERT INTO recurring_bills (id, description, amount, cadence_days, next_due_date, category, is_income) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![Uuid::new_v4().to_string(), d, a, c, nd, cat, inc],
+            )?;
+        }
+
+        let hist = vec![
+            ("2026-07", "1740000", "192000", "1548000", "1052000"),
+            ("2026-08", "1758000", "190500", "1567500", "1071000"),
+            ("2026-09", "1772000", "189200", "1582800", "1086000"),
+            ("2026-10", "1788000", "188500", "1599500", "1101500"),
+            ("2026-11", "1798000", "188000", "1610000", "1112000"),
+            ("2026-12", "1812000", "187850", "1624150", "1125000"),
+        ];
+        for (dt, a, l, nw, lnw) in hist {
+            self.conn.execute(
+                "INSERT INTO net_worth_snapshots (date, total_assets, total_liabilities, net_worth, liquid_net_worth) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![dt, a, l, nw, lnw],
+            )?;
+        }
+
+        let docs = vec![
+            ("Joint Revocable Living Trust & Wills", "Will/Trust", "Fireproof Safe + Attorney Copy", "Updated 2026", 1),
+            ("Homeowners & Umbrella Liability Policy", "Insurance", "Online Bank Portal / PDF Vault", "Check $2M umbrella renewal in March", 1),
+            ("Brokerage & 401(k) TOD / Beneficiary Audit", "Beneficiary", "Brokerage Online", "Primary: Spouse (100%)", 1),
+            ("Long-Term Care / Pre-Medicare ACA Plan", "Insurance", "Pending 2027 Review", "Review Jan 2027 post-retirement", 0),
+        ];
+        for (t, c, loc, notes, v) in docs {
+            self.conn.execute(
+                "INSERT INTO estate_documents (id, title, category, location, notes, verified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), t, c, loc, notes, v],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn clear_all_data(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let tables: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for table in tables {
+            let safe = table.replace('"', "");
+            let sql = format!(r#"DELETE FROM "{}""#, safe);
+            self.conn.execute(&sql, [])?;
+        }
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        self.set_auto_seed_disabled(true)?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        Ok(())
+    }
+
+    pub fn create_starter_accounts(&self) -> Result<usize> {
+        let starters: [(&str, Option<&str>, &str, AccountType, TaxBucket, &str, &str, i32, &str, Option<&str>, &str); 4] = [
+            ("starter_chk", None, "Checking", AccountType::Asset, TaxBucket::Taxable, "USD", "Joint", 1i32, "Cash", None, ""),
+            ("starter_cc", None, "Credit Card", AccountType::Liability, TaxBucket::Exempt, "USD", "Joint", 1i32, "Debt", None, ""),
+            ("starter_exp_uncat", None, "Uncategorized Expenses", AccountType::Expense, TaxBucket::Exempt, "USD", "Joint", 0i32, "Other", None, ""),
+            ("starter_inc_dep", None, "Deposits & Income", AccountType::Income, TaxBucket::Taxable, "USD", "Joint", 0i32, "Other", None, ""),
+        ];
+        let mut inserted = 0usize;
+        for (id, parent, name, atype, bucket, curr, owner, liq, cat, linked, bene) in starters {
+            let n = self.conn.execute(
+                "INSERT OR IGNORE INTO accounts (id, parent_id, name, account_type, tax_bucket, currency, owner, is_liquid, asset_category, linked_asset_id, beneficiary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, parent, name, atype.as_str(), bucket.as_str(), curr, owner, liq, cat, linked, bene],
+            )?;
+            inserted += n;
+        }
+        Ok(inserted)
+    }
+
+    pub fn is_auto_seed_disabled(&self) -> bool {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = 'auto_seed_disabled'", [], |r| r.get::<_, String>(0))
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    }
+
+    pub fn set_auto_seed_disabled(&self, disabled: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('auto_seed_disabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if disabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // v1.2.0 — Daily Net Worth Snapshots, Tax Lots, Sankey, Period Compare, Envelopes
+    // =========================================================================
+
+    pub fn record_daily_net_worth_snapshot(&self) -> Result<bool> {
+        let acct_count: i64 = self.conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        if acct_count == 0 {
+            return Ok(false);
+        }
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let summary = self.get_command_center_summary(None)?;
+        self.conn.execute(
+            "INSERT INTO net_worth_snapshots (date, total_assets, total_liabilities, net_worth, liquid_net_worth)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(date) DO UPDATE SET
+               total_assets = excluded.total_assets,
+               total_liabilities = excluded.total_liabilities,
+               net_worth = excluded.net_worth,
+               liquid_net_worth = excluded.liquid_net_worth",
+            params![
+                today,
+                summary.total_assets.round_dp(2).to_string(),
+                summary.total_liabilities.round_dp(2).to_string(),
+                summary.net_worth.round_dp(2).to_string(),
+                summary.liquid_net_worth.round_dp(2).to_string(),
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn add_tax_lot(
+        &self,
+        account_id: &str,
+        ticker: &str,
+        acquired_date: &str,
+        shares: Decimal,
+        cost_basis_per_share: Decimal,
+    ) -> Result<String> {
+        if shares <= Decimal::ZERO || cost_basis_per_share < Decimal::ZERO {
+            return Err(LedgerError::InvalidInput("Shares must be positive and cost basis non-negative.".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let sym = ticker.trim().to_ascii_uppercase();
+        self.conn.execute(
+            "INSERT INTO tax_lots (id, account_id, ticker, acquired_date, shares, remaining_shares, cost_basis_per_share)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                account_id.trim(),
+                sym,
+                acquired_date.trim(),
+                shares.to_string(),
+                shares.to_string(),
+                cost_basis_per_share.to_string(),
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_tax_lot(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM tax_lots WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    pub fn list_tax_lots(&self) -> Result<Vec<TaxLot>> {
+        let today = chrono::Utc::now().date_naive();
+        let mut price_map = std::collections::HashMap::<String, Decimal>::new();
+        for h in self.list_holdings()? {
+            price_map.insert(h.ticker.to_ascii_uppercase(), h.current_price);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT l.id, l.account_id, COALESCE(a.name, l.account_id), l.ticker,
+                    l.acquired_date, l.shares, l.remaining_shares, l.cost_basis_per_share
+             FROM tax_lots l
+             LEFT JOIN accounts a ON a.id = l.account_id
+             WHERE CAST(l.remaining_shares AS REAL) > 0.0000001
+             ORDER BY l.ticker ASC, l.acquired_date ASC"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, account_id, account_name, ticker, acquired_date, shares_s, rem_s, cb_s) = row?;
+            let shares = Decimal::from_str(&shares_s).unwrap_or(Decimal::ZERO);
+            let remaining_shares = Decimal::from_str(&rem_s).unwrap_or(Decimal::ZERO);
+            let cost_basis_per_share = Decimal::from_str(&cb_s).unwrap_or(Decimal::ZERO);
+            let total_cost_basis = (remaining_shares * cost_basis_per_share).round_dp(2);
+            let current_price = price_map
+                .get(&ticker.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(cost_basis_per_share);
+            let market_value = (remaining_shares * current_price).round_dp(2);
+            let unrealized_gain = (market_value - total_cost_basis).round_dp(2);
+            let holding_days = chrono::NaiveDate::parse_from_str(&acquired_date, "%Y-%m-%d")
+                .map(|d| (today - d).num_days().max(0))
+                .unwrap_or(0);
+            out.push(TaxLot {
+                id,
+                account_id,
+                account_name,
+                ticker,
+                acquired_date,
+                shares,
+                remaining_shares,
+                cost_basis_per_share,
+                total_cost_basis,
+                current_price,
+                market_value,
+                unrealized_gain,
+                holding_days,
+                is_long_term: holding_days > 365,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn dispose_tax_lots(
+        &self,
+        account_id: &str,
+        ticker: &str,
+        disposed_date: &str,
+        shares_to_sell: Decimal,
+        sale_price: Decimal,
+        method: &str,
+        specific_lot_id: Option<&str>,
+    ) -> Result<Vec<LotDisposalRecord>> {
+        if shares_to_sell <= Decimal::ZERO || sale_price < Decimal::ZERO {
+            return Err(LedgerError::InvalidInput("Shares to sell must be > 0 and sale price >= 0.".into()));
+        }
+        let sym = ticker.trim().to_ascii_uppercase();
+        let disp_date = chrono::NaiveDate::parse_from_str(disposed_date.trim(), "%Y-%m-%d")
+            .unwrap_or_else(|_| chrono::Utc::now().date_naive());
+
+        let mut lots: Vec<(String, String, Decimal, Decimal)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, acquired_date, remaining_shares, cost_basis_per_share
+                 FROM tax_lots
+                 WHERE account_id = ?1 AND UPPER(ticker) = ?2 AND CAST(remaining_shares AS REAL) > 0.0000001
+                 ORDER BY acquired_date ASC"
+            )?;
+            let rows = stmt.query_map(params![account_id.trim(), sym], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, acq, rem_s, cb_s) = row?;
+                let rem = Decimal::from_str(&rem_s).unwrap_or(Decimal::ZERO);
+                let cb = Decimal::from_str(&cb_s).unwrap_or(Decimal::ZERO);
+                if rem > Decimal::ZERO {
+                    lots.push((id, acq, rem, cb));
+                }
+            }
+        }
+
+        if method.eq_ignore_ascii_case("specific_id") {
+            if let Some(target_id) = specific_lot_id {
+                lots.retain(|(id, _, _, _)| id == target_id);
+            }
+        } else if method.eq_ignore_ascii_case("lifo") {
+            lots.reverse();
+        }
+
+        let total_avail: Decimal = lots.iter().map(|(_, _, r, _)| *r).sum();
+        if total_avail < shares_to_sell {
+            return Err(LedgerError::InvalidInput(format!(
+                "Insufficient tax-lot shares for {sym}: requested {shares_to_sell}, available {total_avail}."
+            )));
+        }
+
+        let acct_name: String = self
+            .conn
+            .query_row("SELECT name FROM accounts WHERE id = ?1", params![account_id.trim()], |r| r.get(0))
+            .unwrap_or_else(|_| account_id.to_string());
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut remaining_to_sell = shares_to_sell;
+        let mut created = Vec::new();
+
+        for (lot_id, acq_date, lot_rem, cb_per_share) in lots {
+            if remaining_to_sell <= Decimal::ZERO {
+                break;
+            }
+            let take = remaining_to_sell.min(lot_rem);
+            let new_rem = (lot_rem - take).round_dp(6);
+            tx.execute(
+                "UPDATE tax_lots SET remaining_shares = ?1 WHERE id = ?2",
+                params![new_rem.to_string(), lot_id],
+            )?;
+
+            let proceeds = (take * sale_price).round_dp(2);
+            let cost_basis = (take * cb_per_share).round_dp(2);
+            let realized_gain = (proceeds - cost_basis).round_dp(2);
+            let is_long_term = chrono::NaiveDate::parse_from_str(&acq_date, "%Y-%m-%d")
+                .map(|d| (disp_date - d).num_days() > 365)
+                .unwrap_or(false);
+
+            let disp_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO lot_disposals (id, account_id, ticker, disposed_date, shares, proceeds, cost_basis, realized_gain, is_long_term)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    disp_id,
+                    account_id.trim(),
+                    sym,
+                    disposed_date.trim(),
+                    take.to_string(),
+                    proceeds.to_string(),
+                    cost_basis.to_string(),
+                    realized_gain.to_string(),
+                    is_long_term as i32,
+                ],
+            )?;
+            created.push(LotDisposalRecord {
+                id: disp_id,
+                account_id: account_id.trim().to_string(),
+                account_name: acct_name.clone(),
+                ticker: sym.clone(),
+                disposed_date: disposed_date.trim().to_string(),
+                shares: take,
+                proceeds,
+                cost_basis,
+                realized_gain,
+                is_long_term,
+            });
+            remaining_to_sell -= take;
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
+    pub fn list_lot_disposals(&self, year: Option<i32>) -> Result<Vec<LotDisposalRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id, d.account_id, COALESCE(a.name, d.account_id), d.ticker,
+                    d.disposed_date, d.shares, d.proceeds, d.cost_basis, d.realized_gain, d.is_long_term
+             FROM lot_disposals d
+             LEFT JOIN accounts a ON a.id = d.account_id
+             ORDER BY d.disposed_date DESC"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i32>(9)? != 0,
+            ))
+        })?;
+        let prefix = year.map(|y| format!("{y:04}-"));
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, account_id, account_name, ticker, disposed_date, sh_s, pr_s, cb_s, rg_s, is_lt) = row?;
+            if let Some(ref p) = prefix {
+                if !disposed_date.starts_with(p) {
+                    continue;
+                }
+            }
+            out.push(LotDisposalRecord {
+                id,
+                account_id,
+                account_name,
+                ticker,
+                disposed_date,
+                shares: Decimal::from_str(&sh_s).unwrap_or(Decimal::ZERO),
+                proceeds: Decimal::from_str(&pr_s).unwrap_or(Decimal::ZERO),
+                cost_basis: Decimal::from_str(&cb_s).unwrap_or(Decimal::ZERO),
+                realized_gain: Decimal::from_str(&rg_s).unwrap_or(Decimal::ZERO),
+                is_long_term: is_lt,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_annual_tax_summary(&self, year: i32) -> Result<AnnualTaxSummary> {
+        let year_prefix = format!("{year:04}-");
+        let mut dividend_income = Decimal::ZERO;
+        let mut interest_income = Decimal::ZERO;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT a.name, t.description, s.amount
+             FROM splits s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE a.account_type = 'Income' AND t.date LIKE ?1"
+        )?;
+        let rows = stmt.query_map(params![format!("{year_prefix}%")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for row in rows {
+            let (acct_name, desc, amt_s) = row?;
+            let amt = -Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            if amt <= Decimal::ZERO {
+                continue;
+            }
+            let lc = format!("{} {}", acct_name, desc).to_ascii_lowercase();
+            if lc.contains("dividend") || lc.contains("div ") {
+                dividend_income += amt;
+            } else if lc.contains("interest") || lc.contains("int ") || lc.contains("apy") {
+                interest_income += amt;
+            }
+        }
+
+        let disposals = self.list_lot_disposals(Some(year))?;
+        let mut st = Decimal::ZERO;
+        let mut lt = Decimal::ZERO;
+        for d in &disposals {
+            if d.is_long_term {
+                lt += d.realized_gain;
+            } else {
+                st += d.realized_gain;
+            }
+        }
+        Ok(AnnualTaxSummary {
+            year,
+            dividend_income: dividend_income.round_dp(2),
+            interest_income: interest_income.round_dp(2),
+            short_term_realized_gain: st.round_dp(2),
+            long_term_realized_gain: lt.round_dp(2),
+            total_realized_gain: (st + lt).round_dp(2),
+            disposals,
+        })
+    }
+
+    pub fn get_cash_flow_sankey(&self, months: i64) -> Result<CashFlowSankey> {
+        let months = months.clamp(1, 36);
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(months * 30))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let mut inc_map: std::collections::HashMap<String, (String, Decimal)> = std::collections::HashMap::new();
+        let mut exp_map: std::collections::HashMap<String, (String, Decimal)> = std::collections::HashMap::new();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.name, a.account_type, s.amount
+             FROM splits s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE t.date >= ?1 AND a.account_type IN ('Income', 'Expense')"
+        )?;
+        let rows = stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (aid, name, atype, amt_s) = row?;
+            let raw = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            if atype == "Income" {
+                let val = -raw;
+                if val > Decimal::ZERO {
+                    let e = inc_map.entry(aid).or_insert_with(|| (name, Decimal::ZERO));
+                    e.1 += val;
+                }
+            } else if raw > Decimal::ZERO {
+                let e = exp_map.entry(aid).or_insert_with(|| (name, Decimal::ZERO));
+                e.1 += raw;
+            }
+        }
+
+        let mut inc_vec: Vec<(String, String, Decimal)> = inc_map.into_iter().map(|(id, (n, v))| (id, n, v.round_dp(2))).collect();
+        inc_vec.sort_by(|a, b| b.2.cmp(&a.2));
+        let mut exp_vec: Vec<(String, String, Decimal)> = exp_map.into_iter().map(|(id, (n, v))| (id, n, v.round_dp(2))).collect();
+        exp_vec.sort_by(|a, b| b.2.cmp(&a.2));
+
+        let total_income: Decimal = inc_vec.iter().map(|x| x.2).sum();
+        let total_expenses: Decimal = exp_vec.iter().map(|x| x.2).sum();
+        let net_savings = (total_income - total_expenses).round_dp(2);
+
+        let mut nodes = Vec::new();
+        let mut links = Vec::new();
+
+        for (aid, name, amt) in inc_vec.into_iter().take(6) {
+            let nid = format!("inc:{aid}");
+            nodes.push(SankeyNode {
+                id: nid.clone(),
+                label: name,
+                group: "income".into(),
+                amount: amt,
+                account_id: Some(aid),
+            });
+            links.push(SankeyLink {
+                source: nid,
+                target: "hub:cashflow".into(),
+                amount: amt,
+            });
+        }
+
+        nodes.push(SankeyNode {
+            id: "hub:cashflow".into(),
+            label: "Total Cash Flow".into(),
+            group: "hub".into(),
+            amount: total_income.max(total_expenses),
+            account_id: None,
+        });
+
+        let mut other_exp = Decimal::ZERO;
+        for (i, (aid, name, amt)) in exp_vec.into_iter().enumerate() {
+            if i < 8 {
+                let nid = format!("exp:{aid}");
+                nodes.push(SankeyNode {
+                    id: nid.clone(),
+                    label: name,
+                    group: "expense".into(),
+                    amount: amt,
+                    account_id: Some(aid),
+                });
+                links.push(SankeyLink {
+                    source: "hub:cashflow".into(),
+                    target: nid,
+                    amount: amt,
+                });
+            } else {
+                other_exp += amt;
+            }
+        }
+        if other_exp > Decimal::ZERO {
+            nodes.push(SankeyNode {
+                id: "exp:other".into(),
+                label: "Other Expenses".into(),
+                group: "expense".into(),
+                amount: other_exp.round_dp(2),
+                account_id: None,
+            });
+            links.push(SankeyLink {
+                source: "hub:cashflow".into(),
+                target: "exp:other".into(),
+                amount: other_exp.round_dp(2),
+            });
+        }
+        if net_savings > Decimal::ZERO {
+            nodes.push(SankeyNode {
+                id: "sav:net".into(),
+                label: "Net Savings".into(),
+                group: "savings".into(),
+                amount: net_savings,
+                account_id: None,
+            });
+            links.push(SankeyLink {
+                source: "hub:cashflow".into(),
+                target: "sav:net".into(),
+                amount: net_savings,
+            });
+        }
+
+        Ok(CashFlowSankey {
+            months,
+            total_income: total_income.round_dp(2),
+            total_expenses: total_expenses.round_dp(2),
+            net_savings,
+            nodes,
+            links,
+        })
+    }
+
+    pub fn get_period_comparison(&self, mode: &str) -> Result<PeriodComparisonReport> {
+        let today = chrono::Utc::now().date_naive();
+        let cur_year = chrono::Datelike::year(&today);
+        let cur_month = chrono::Datelike::month(&today);
+
+        let (cur_prefix, prior_prefix, cur_label, prior_label, norm_mode) = if mode.eq_ignore_ascii_case("yoy") {
+            let py = cur_year - 1;
+            (
+                format!("{cur_year:04}-"),
+                format!("{py:04}-"),
+                format!("{cur_year} YTD"),
+                format!("{py} Full/Prior"),
+                "yoy".to_string(),
+            )
+        } else {
+            let (py, pm) = if cur_month == 1 { (cur_year - 1, 12) } else { (cur_year, cur_month - 1) };
+            (
+                format!("{cur_year:04}-{cur_month:02}-"),
+                format!("{py:04}-{pm:02}-"),
+                format!("{cur_year:04}-{cur_month:02}"),
+                format!("{py:04}-{pm:02}"),
+                "mom".to_string(),
+            )
+        };
+
+        let mut map: std::collections::HashMap<String, (String, Decimal, Decimal)> = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.name, t.date, s.amount
+             FROM splits s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE a.account_type = 'Expense' AND (t.date LIKE ?1 OR t.date LIKE ?2)"
+        )?;
+        let rows = stmt.query_map(
+            params![format!("{cur_prefix}%"), format!("{prior_prefix}%")],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+        )?;
+        for row in rows {
+            let (aid, name, dt, amt_s) = row?;
+            let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            if amt <= Decimal::ZERO {
+                continue;
+            }
+            let entry = map.entry(aid).or_insert_with(|| (name, Decimal::ZERO, Decimal::ZERO));
+            if dt.starts_with(&cur_prefix) {
+                entry.1 += amt;
+            } else if dt.starts_with(&prior_prefix) {
+                entry.2 += amt;
+            }
+        }
+
+        let mut out_rows = Vec::new();
+        let mut total_cur = Decimal::ZERO;
+        let mut total_pri = Decimal::ZERO;
+        for (aid, (cat, cur, pri)) in map {
+            let cur = cur.round_dp(2);
+            let pri = pri.round_dp(2);
+            let delta = (cur - pri).round_dp(2);
+            let delta_pct = if pri.is_zero() {
+                if cur.is_zero() { 0.0 } else { 100.0 }
+            } else {
+                let c_f = cur.to_f64().unwrap_or(0.0);
+                let p_f = pri.to_f64().unwrap_or(1.0);
+                (((c_f - p_f) / p_f) * 1000.0).round() / 10.0
+            };
+            total_cur += cur;
+            total_pri += pri;
+            out_rows.push(PeriodCompareRow {
+                account_id: aid,
+                category: cat,
+                current_amount: cur,
+                prior_amount: pri,
+                delta_amount: delta,
+                delta_pct,
+            });
+        }
+        out_rows.sort_by(|a, b| b.delta_amount.abs().cmp(&a.delta_amount.abs()));
+
+        Ok(PeriodComparisonReport {
+            mode: norm_mode,
+            current_label: cur_label,
+            prior_label: prior_label,
+            total_current: total_cur.round_dp(2),
+            total_prior: total_pri.round_dp(2),
+            total_delta: (total_cur - total_pri).round_dp(2),
+            rows: out_rows,
+        })
+    }
+
+    pub fn set_budget_mode(&self, mode: &str) -> Result<String> {
+        let norm = if mode.eq_ignore_ascii_case("envelope") { "envelope" } else { "flexible" };
+        self.set_setting("budget_mode", norm)?;
+        Ok(norm.to_string())
+    }
+
+    pub fn get_envelope_budget_summary(&self, month: Option<&str>) -> Result<EnvelopeBudgetSummary> {
+        let today = chrono::Utc::now().date_naive();
+        let ym = month
+            .map(|m| m.trim().to_string())
+            .filter(|m| m.len() == 7)
+            .unwrap_or_else(|| today.format("%Y-%m").to_string());
+        let mode = self
+            .get_setting("budget_mode")?
+            .unwrap_or_else(|| "flexible".to_string());
+
+        let ym_prefix = format!("{ym}-");
+        let mut monthly_income = Decimal::ZERO;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.amount
+                 FROM splits s
+                 JOIN transactions t ON t.id = s.transaction_id
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE a.account_type = 'Income' AND t.date LIKE ?1"
+            )?;
+            let rows = stmt.query_map(params![format!("{ym_prefix}%")], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = Decimal::from_str(&row?).unwrap_or(Decimal::ZERO);
+                if raw < Decimal::ZERO {
+                    monthly_income += -raw;
+                }
+            }
+        }
+
+        // Prior month prefix for optional rollover carry-forward
+        let parts: Vec<&str> = ym.split('-').collect();
+        let (py, pm) = if parts.len() == 2 {
+            let y: i32 = parts[0].parse().unwrap_or(2026);
+            let m: u32 = parts[1].parse().unwrap_or(1);
+            if m == 1 { (y - 1, 12) } else { (y, m - 1) }
+        } else {
+            (2026, 1)
+        };
+        let prior_prefix = format!("{py:04}-{pm:02}-");
+
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.account_id, COALESCE(a.name, b.account_id), b.monthly_limit, b.rollover
+             FROM budgets b
+             LEFT JOIN accounts a ON a.id = b.account_id
+             ORDER BY a.name ASC"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i32>(4)? != 0,
+            ))
+        })?;
+
+        let mut envelopes = Vec::new();
+        let mut total_assigned = Decimal::ZERO;
+        let mut total_spent = Decimal::ZERO;
+        let mut total_available = Decimal::ZERO;
+
+        for row in rows {
+            let (bid, aid, aname, lim_s, rollover) = row?;
+            let assigned = Decimal::from_str(&lim_s).unwrap_or(Decimal::ZERO).round_dp(2);
+
+            let spent_str: String = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
+                     FROM splits s
+                     JOIN transactions t ON t.id = s.transaction_id
+                     WHERE s.account_id = ?1 AND t.date LIKE ?2",
+                    params![aid, format!("{ym_prefix}%")],
+                    |r| r.get::<_, f64>(0).map(|v| format!("{v:.2}")),
+                )
+                .unwrap_or_else(|_| "0.00".into());
+            let spent = Decimal::from_str(&spent_str).unwrap_or(Decimal::ZERO).max(Decimal::ZERO).round_dp(2);
+
+            let rollover_in = if rollover {
+                let prior_spent_str: String = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
+                         FROM splits s
+                         JOIN transactions t ON t.id = s.transaction_id
+                         WHERE s.account_id = ?1 AND t.date LIKE ?2",
+                        params![aid, format!("{prior_prefix}%")],
+                        |r| r.get::<_, f64>(0).map(|v| format!("{v:.2}")),
+                    )
+                    .unwrap_or_else(|_| "0.00".into());
+                let prior_spent = Decimal::from_str(&prior_spent_str).unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+                (assigned - prior_spent).max(Decimal::ZERO).round_dp(2)
+            } else {
+                Decimal::ZERO
+            };
+
+            let available = (assigned + rollover_in - spent).round_dp(2);
+            total_assigned += assigned;
+            total_spent += spent;
+            total_available += available;
+
+            envelopes.push(EnvelopeRow {
+                budget_id: bid,
+                account_id: aid,
+                account_name: aname,
+                assigned,
+                spent,
+                rollover_in,
+                available,
+                rollover,
+            });
+        }
+
+        let ready_to_assign = (monthly_income - total_assigned).round_dp(2);
+        Ok(EnvelopeBudgetSummary {
+            mode,
+            month: ym,
+            monthly_income: monthly_income.round_dp(2),
+            total_assigned: total_assigned.round_dp(2),
+            ready_to_assign,
+            total_spent: total_spent.round_dp(2),
+            total_available: total_available.round_dp(2),
+            envelopes,
+        })
+    }
+
+
+    pub fn set_account_ending_balance(
+        &self,
+        account_id: &str,
+        target_balance: Decimal,
+        as_of_date: Option<&str>,
+        is_raw_ofx_sign: bool,
+    ) -> Result<Option<String>> {
+        let acct = self
+            .list_accounts()?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| LedgerError::InvalidInput(format!("Account not found: {account_id}")))?;
+
+        let mut current_raw = Decimal::ZERO;
+        {
+            let mut stmt = self.conn.prepare("SELECT amount FROM splits WHERE account_id = ?1")?;
+            let rows = stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                current_raw += Decimal::from_str(&row?).unwrap_or(Decimal::ZERO);
+            }
+        }
+
+        let target_raw = if Self::is_credit_normal(&acct.account_type) {
+            if is_raw_ofx_sign && target_balance <= Decimal::ZERO {
+                target_balance
+            } else {
+                -target_balance.abs()
+            }
+        } else {
+            target_balance
+        };
+
+        let delta = (target_raw - current_raw).round_dp(2);
+        if delta.is_zero() {
+            return Ok(None);
+        }
+
+        let equity_id = "opening_balances";
+        let eq_exists: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = ?1", params![equity_id], |r| r.get(0))
+            .unwrap_or(0);
+        if eq_exists == 0 {
+            self.upsert_account(&Account {
+                id: equity_id.to_string(),
+                parent_id: None,
+                name: "Opening Balances".into(),
+                account_type: AccountType::Equity,
+                tax_bucket: TaxBucket::Exempt,
+                currency: acct.currency.clone(),
+                owner: "Joint".into(),
+                is_liquid: false,
+                asset_category: "Other".into(),
+                linked_asset_id: None,
+                hidden: false,
+                closed: false,
+                beneficiary: String::new(),
+            })?;
+        }
+
+        let date = as_of_date
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| d.trim().to_string())
+            .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+
+        let tx_id = Uuid::new_v4().to_string();
+        let tx = Transaction {
+            id: tx_id.clone(),
+            date,
+            description: format!("Opening / Statement Balance Adjustment ({})", acct.name),
+            fitid: None,
+            splits: vec![
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: account_id.to_string(),
+                    account_name: acct.name.clone(),
+                    amount: delta,
+                    memo: "Balance alignment".into(),
+                    reconcile_state: "C".into(),
+                },
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: equity_id.to_string(),
+                    account_name: "Opening Balances".into(),
+                    amount: -delta,
+                    memo: "Opening equity offset".into(),
+                    reconcile_state: "C".into(),
+                },
+            ],
+        };
+        self.insert_transaction(&tx)?;
+        Ok(Some(tx_id))
+    }
+
+    pub fn sync_investment_portfolios(&self) -> Result<usize> {
+        let accounts = self.list_accounts()?;
+        let mut parent_ids_with_children: HashSet<String> = HashSet::new();
+        let mut acct_by_id: HashMap<String, Account> = HashMap::new();
+        for a in &accounts {
+            if let Some(ref pid) = a.parent_id {
+                parent_ids_with_children.insert(pid.clone());
+            }
+            acct_by_id.insert(a.id.clone(), a.clone());
+        }
+
+        let is_investment_acct = |a: &Account| -> bool {
+            if a.account_type != AccountType::Asset || a.hidden || a.closed {
+                return false;
+            }
+            if a.asset_category.eq_ignore_ascii_case("Investments")
+                || matches!(a.tax_bucket, TaxBucket::Traditional | TaxBucket::Roth | TaxBucket::Hsa)
+            {
+                return true;
+            }
+            let mut cur = a.parent_id.as_deref();
+            let mut guard = 0;
+            while let Some(pid) = cur {
+                guard += 1;
+                if guard > 16 {
+                    break;
+                }
+                if let Some(p) = acct_by_id.get(pid) {
+                    if p.asset_category.eq_ignore_ascii_case("Investments")
+                        || matches!(p.tax_bucket, TaxBucket::Traditional | TaxBucket::Roth | TaxBucket::Hsa)
+                    {
+                        return true;
+                    }
+                    cur = p.parent_id.as_deref();
+                } else {
+                    break;
+                }
+            }
+            false
+        };
+
+        let mut existing_holding_accts: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT account_id FROM holdings")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                existing_holding_accts.insert(r?);
+            }
+        }
+
+        let mut split_balances: HashMap<String, Decimal> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT account_id, amount FROM splits")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (aid, amt_s) = r?;
+                *split_balances.entry(aid).or_insert(Decimal::ZERO) +=
+                    Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            }
+        }
+
+        let mut created = 0usize;
+        for a in &accounts {
+            if !is_investment_acct(a) || parent_ids_with_children.contains(&a.id) {
+                continue;
+            }
+            if existing_holding_accts.contains(&a.id) {
+                continue;
+            }
+            let bal = split_balances.get(&a.id).copied().unwrap_or(Decimal::ZERO).round_dp(2);
+            if bal <= Decimal::ZERO {
+                continue;
+            }
+            let candidate_sym = a
+                .name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .last()
+                .unwrap_or("CASH");
+            let is_ticker = candidate_sym.len() >= 2
+                && candidate_sym.len() <= 5
+                && candidate_sym.chars().all(|c| c.is_ascii_uppercase());
+            let (ticker, asset_class, sector) = if is_ticker {
+                (candidate_sym.to_string(), "US Equity", "Broad Market")
+            } else {
+                ("CASH".to_string(), "Cash / Core", "Money Market")
+            };
+            self.upsert_holding(
+                &a.id,
+                &ticker,
+                asset_class,
+                sector,
+                bal,
+                bal,
+                Decimal::ONE,
+                0.03,
+                1.50,
+            )?;
+            created += 1;
+        }
+        Ok(created)
+    }
+
+    pub fn get_investment_rollups(&self) -> Result<Vec<AccountInvestmentRollup>> {
+        let holdings = self.list_holdings()?;
+        let tree = self.get_account_tree(false, None)?;
+
+        let mut direct_mv: HashMap<String, Decimal> = HashMap::new();
+        let mut direct_cb: HashMap<String, Decimal> = HashMap::new();
+        let mut direct_div: HashMap<String, Decimal> = HashMap::new();
+        let mut direct_fee: HashMap<String, Decimal> = HashMap::new();
+        let mut direct_cnt: HashMap<String, usize> = HashMap::new();
+
+        for h in &holdings {
+            *direct_mv.entry(h.account_id.clone()).or_insert(Decimal::ZERO) += h.market_value;
+            *direct_cb.entry(h.account_id.clone()).or_insert(Decimal::ZERO) += h.cost_basis;
+            *direct_div.entry(h.account_id.clone()).or_insert(Decimal::ZERO) += h.est_annual_dividend;
+            *direct_fee.entry(h.account_id.clone()).or_insert(Decimal::ZERO) += h.est_annual_fee;
+            *direct_cnt.entry(h.account_id.clone()).or_insert(0) += 1;
+        }
+
+        let mut out = Vec::new();
+        for node in &tree {
+            let desc = self.get_descendant_ids(&node.account.id)?;
+            let mut mv = Decimal::ZERO;
+            let mut cb = Decimal::ZERO;
+            let mut div = Decimal::ZERO;
+            let mut fee = Decimal::ZERO;
+            let mut cnt = 0usize;
+            for id in desc {
+                mv += direct_mv.get(&id).copied().unwrap_or(Decimal::ZERO);
+                cb += direct_cb.get(&id).copied().unwrap_or(Decimal::ZERO);
+                div += direct_div.get(&id).copied().unwrap_or(Decimal::ZERO);
+                fee += direct_fee.get(&id).copied().unwrap_or(Decimal::ZERO);
+                cnt += direct_cnt.get(&id).copied().unwrap_or(0);
+            }
+            if cnt == 0 && mv.is_zero() {
+                continue;
+            }
+            let mv_f = mv.to_f64().unwrap_or(0.0);
+            let fee_f = fee.to_f64().unwrap_or(0.0);
+            let er_pct = if mv_f > 0.0 { ((fee_f / mv_f) * 10000.0).round() / 100.0 } else { 0.0 };
+            out.push(AccountInvestmentRollup {
+                account_id: node.account.id.clone(),
+                parent_id: node.account.parent_id.clone(),
+                account_name: node.account.name.clone(),
+                full_path: node.full_path.clone(),
+                depth: node.depth,
+                market_value: mv.round_dp(2),
+                cost_basis: cb.round_dp(2),
+                unrealized_gain: (mv - cb).round_dp(2),
+                est_annual_dividend: div.round_dp(2),
+                est_annual_fee: fee.round_dp(2),
+                weighted_expense_ratio_pct: er_pct,
+                holding_count: cnt,
+            });
+        }
+        Ok(out)
+    }
+
+
+    // --- Tier 3: SimpleFIN Account Mappings ---
+    pub fn list_simplefin_mappings(&self) -> Result<Vec<SimpleFinMapping>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id, external_name, external_org, local_account_id, updated_at
+             FROM simplefin_mappings ORDER BY external_name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SimpleFinMapping {
+                external_id: r.get(0)?,
+                external_name: r.get(1)?,
+                external_org: r.get(2)?,
+                local_account_id: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_simplefin_mapping(
+        &self,
+        external_id: &str,
+        external_name: &str,
+        external_org: &str,
+        local_account_id: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+        self.conn.execute(
+            "INSERT INTO simplefin_mappings (external_id, external_name, external_org, local_account_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(external_id) DO UPDATE SET
+               external_name = excluded.external_name,
+               external_org = excluded.external_org,
+               local_account_id = excluded.local_account_id,
+               updated_at = excluded.updated_at",
+            params![external_id, external_name, external_org, local_account_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_simplefin_mapping(&self, external_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM simplefin_mappings WHERE external_id = ?1", params![external_id])?;
+        Ok(())
+    }
+
+    // --- Tier 3: Custom Asset / Liability Categories ---
+    pub fn list_custom_categories(&self) -> Result<Vec<CustomCategory>> {
+        let mut stmt = self.conn.prepare("SELECT id, name, kind FROM custom_categories ORDER BY kind ASC, name ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomCategory { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)? })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_custom_category(&self, name: &str, kind: &str) -> Result<CustomCategory> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(LedgerError::InvalidInput("Category name cannot be empty.".into()));
+        }
+        let norm_kind = if kind.eq_ignore_ascii_case("Liability") { "Liability" } else { "Asset" };
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT id FROM custom_categories WHERE LOWER(name) = LOWER(?1)", params![clean], |r| r.get(0))
+            .ok();
+        let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO custom_categories (id, name, kind) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind",
+            params![id, clean, norm_kind],
+        )?;
+        Ok(CustomCategory { id, name: clean.to_string(), kind: norm_kind.to_string() })
+    }
+
+    pub fn delete_custom_category(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM custom_categories WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- Tier 3: Local Receipt Attachments ---
+    pub fn attach_receipt(
+        &self,
+        transaction_id: &str,
+        source_path: &Path,
+        receipts_dir: &Path,
+        merchant: &str,
+        extracted_total: &str,
+        notes: &str,
+    ) -> Result<ReceiptAttachment> {
+        std::fs::create_dir_all(receipts_dir)?;
+        let orig_name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("receipt.bin")
+            .to_string();
+        let id = Uuid::new_v4().to_string();
+        let ext = source_path.extension().and_then(|e| e.to_str()).unwrap_or("bin").to_ascii_lowercase();
+        let mime_type = match ext.as_str() {
+            "pdf" => "application/pdf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "txt" => "text/plain",
+            _ => "application/octet-stream",
+        }.to_string();
+        let dest = receipts_dir.join(format!("{id}_{orig_name}"));
+        std::fs::copy(source_path, &dest)?;
+        let stored_path = dest.to_string_lossy().to_string();
+        let created_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+        self.conn.execute(
+            "INSERT INTO receipt_attachments (id, transaction_id, file_name, stored_path, mime_type, merchant, extracted_total, notes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, transaction_id, orig_name, stored_path, mime_type, merchant, extracted_total, notes, created_at],
+        )?;
+        Ok(ReceiptAttachment {
+            id,
+            transaction_id: transaction_id.to_string(),
+            file_name: orig_name,
+            stored_path,
+            mime_type,
+            merchant: merchant.to_string(),
+            extracted_total: extracted_total.to_string(),
+            notes: notes.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn list_receipts(&self, transaction_id: Option<&str>) -> Result<Vec<ReceiptAttachment>> {
+        let mut out = Vec::new();
+        if let Some(tid) = transaction_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, transaction_id, file_name, stored_path, mime_type, merchant, extracted_total, notes, created_at
+                 FROM receipt_attachments WHERE transaction_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![tid], |r| {
+                Ok(ReceiptAttachment {
+                    id: r.get(0)?, transaction_id: r.get(1)?, file_name: r.get(2)?,
+                    stored_path: r.get(3)?, mime_type: r.get(4)?, merchant: r.get(5)?,
+                    extracted_total: r.get(6)?, notes: r.get(7)?, created_at: r.get(8)?,
+                })
+            })?;
+            for r in rows { out.push(r?); }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, transaction_id, file_name, stored_path, mime_type, merchant, extracted_total, notes, created_at
+                 FROM receipt_attachments ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ReceiptAttachment {
+                    id: r.get(0)?, transaction_id: r.get(1)?, file_name: r.get(2)?,
+                    stored_path: r.get(3)?, mime_type: r.get(4)?, merchant: r.get(5)?,
+                    extracted_total: r.get(6)?, notes: r.get(7)?, created_at: r.get(8)?,
+                })
+            })?;
+            for r in rows { out.push(r?); }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_receipt(&self, id: &str) -> Result<()> {
+        if let Ok(path) = self.conn.query_row("SELECT stored_path FROM receipt_attachments WHERE id = ?1", params![id], |r| r.get::<_, String>(0)) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.conn.execute("DELETE FROM receipt_attachments WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- Tier 3: Insurance Policies & Coverage Gap Checks ---
+    pub fn list_insurance_policies(&self) -> Result<Vec<InsurancePolicy>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, policy_type, provider, policy_number, insured_person, coverage_amount, deductible, annual_premium, renewal_date, notes
+             FROM insurance_policies ORDER BY policy_type ASC, provider ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(InsurancePolicy {
+                id: r.get(0)?,
+                policy_type: r.get(1)?,
+                provider: r.get(2)?,
+                policy_number: r.get(3)?,
+                insured_person: r.get(4)?,
+                coverage_amount: Decimal::from_str(&r.get::<_, String>(5)?).unwrap_or(Decimal::ZERO),
+                deductible: Decimal::from_str(&r.get::<_, String>(6)?).unwrap_or(Decimal::ZERO),
+                annual_premium: Decimal::from_str(&r.get::<_, String>(7)?).unwrap_or(Decimal::ZERO),
+                renewal_date: r.get(8)?,
+                notes: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_insurance_policy(&self, p: &InsurancePolicy) -> Result<String> {
+        let id = if p.id.trim().is_empty() { Uuid::new_v4().to_string() } else { p.id.clone() };
+        self.conn.execute(
+            "INSERT INTO insurance_policies (id, policy_type, provider, policy_number, insured_person, coverage_amount, deductible, annual_premium, renewal_date, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               policy_type = excluded.policy_type,
+               provider = excluded.provider,
+               policy_number = excluded.policy_number,
+               insured_person = excluded.insured_person,
+               coverage_amount = excluded.coverage_amount,
+               deductible = excluded.deductible,
+               annual_premium = excluded.annual_premium,
+               renewal_date = excluded.renewal_date,
+               notes = excluded.notes",
+            params![
+                id, p.policy_type, p.provider, p.policy_number, p.insured_person,
+                p.coverage_amount.to_string(), p.deductible.to_string(), p.annual_premium.to_string(),
+                p.renewal_date, p.notes
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_insurance_policy(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM insurance_policies WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn check_insurance_coverage_gaps(&self) -> Result<Vec<CoverageGapWarning>> {
+        let policies = self.list_insurance_policies()?;
+        let tree = self.get_account_tree(false, None)?;
+        let mut net_worth = Decimal::ZERO;
+        let mut has_home = false;
+        let mut has_vehicle = false;
+        for n in &tree {
+            if !n.has_children {
+                if n.account.account_type == AccountType::Asset {
+                    net_worth += n.usd_rolled_up_balance;
+                    let cat = n.account.asset_category.to_ascii_lowercase();
+                    if cat.contains("real estate") || cat.contains("home") { has_home = true; }
+                    if cat.contains("vehicle") || cat.contains("auto") { has_vehicle = true; }
+                } else if n.account.account_type == AccountType::Liability {
+                    net_worth -= n.usd_rolled_up_balance.abs();
+                }
+            }
+        }
+        let has_type = |needle: &str| {
+            policies.iter().any(|p| p.policy_type.to_ascii_lowercase().contains(needle))
+        };
+        let mut warnings = Vec::new();
+        if has_home && !has_type("home") {
+            warnings.push(CoverageGapWarning {
+                severity: "warn".into(),
+                category: "Homeowners".into(),
+                message: "Real estate asset detected with no Homeowners policy recorded.".into(),
+            });
+        }
+        if has_vehicle && !has_type("auto") {
+            warnings.push(CoverageGapWarning {
+                severity: "warn".into(),
+                category: "Auto".into(),
+                message: "Vehicle asset detected with no Auto insurance policy recorded.".into(),
+            });
+        }
+        if net_worth >= Decimal::from(500_000) && !has_type("umbrella") {
+            warnings.push(CoverageGapWarning {
+                severity: "warn".into(),
+                category: "Umbrella".into(),
+                message: format!("Net worth (${}) exceeds $500k — consider adding a Personal Umbrella liability policy.", net_worth.round_dp(0)),
+            });
+        }
+        if !has_type("life") && !has_type("ltc") {
+            warnings.push(CoverageGapWarning {
+                severity: "info".into(),
+                category: "Life / LTC".into(),
+                message: "No Term Life or Long-Term Care (LTC) policy recorded in the binder.".into(),
+            });
+        }
+        let today = Utc::now().date_naive();
+        for p in &policies {
+            if let Ok(rd) = NaiveDate::parse_from_str(p.renewal_date.trim(), "%Y-%m-%d") {
+                let days = (rd - today).num_days();
+                if days <= 60 {
+                    warnings.push(CoverageGapWarning {
+                        severity: if days <= 14 { "alert".into() } else { "info".into() },
+                        category: "Renewal".into(),
+                        message: format!("{} ({}) renews in {} day(s) on {}.", p.policy_type, p.provider, days, p.renewal_date),
+                    });
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    // --- Tier 3: Configurable Alerts & FX Rates ---
+    pub fn list_alert_rules(&self) -> Result<Vec<AlertRule>> {
+        let mut stmt = self.conn.prepare("SELECT id, rule_type, threshold, enabled, label FROM alert_rules ORDER BY rule_type ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AlertRule {
+                id: r.get(0)?,
+                rule_type: r.get(1)?,
+                threshold: Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                enabled: r.get::<_, i32>(3)? != 0,
+                label: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_alert_rule(&self, id: Option<&str>, rule_type: &str, threshold: Decimal, enabled: bool, label: &str) -> Result<String> {
+        let rid = id.filter(|s| !s.trim().is_empty()).map(|s| s.to_string()).unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.conn.execute(
+            "INSERT INTO alert_rules (id, rule_type, threshold, enabled, label) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET rule_type = excluded.rule_type, threshold = excluded.threshold, enabled = excluded.enabled, label = excluded.label",
+            params![rid, rule_type, threshold.to_string(), if enabled { 1 } else { 0 }, label],
+        )?;
+        Ok(rid)
+    }
+
+    pub fn delete_alert_rule(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM alert_rules WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn evaluate_alerts(&self) -> Result<Vec<ActionItem>> {
+        let rules = self.list_alert_rules()?;
+        let mut items = Vec::new();
+        let today = Utc::now().date_naive();
+        for rule in rules.into_iter().filter(|r| r.enabled) {
+            match rule.rule_type.as_str() {
+                "low_checking" => {
+                    let tree = self.get_account_tree(false, None)?;
+                    for n in tree.into_iter().filter(|n| !n.has_children && n.account.account_type == AccountType::Asset && n.account.asset_category == "Cash") {
+                        if n.usd_rolled_up_balance < rule.threshold {
+                            items.push(ActionItem {
+                                severity: "warn".into(),
+                                category: "Cash Alert".into(),
+                                title: format!("{} below ${} (${})", n.account.name, rule.threshold.round_dp(2), n.usd_rolled_up_balance.round_dp(2)),
+                                detail: if rule.label.is_empty() { "Low cash balance threshold triggered.".into() } else { rule.label.clone() },
+                                target_hub: "cashflow".into(),
+                                target_id: Some(n.account.id),
+                            });
+                        }
+                    }
+                }
+                "bill_due_days" => {
+                    let horizon = rule.threshold.to_i64().unwrap_or(7).max(1);
+                    for b in self.list_recurring_bills()?.into_iter().filter(|b| !b.is_income) {
+                        if let Ok(due) = NaiveDate::parse_from_str(b.next_due_date.trim(), "%Y-%m-%d") {
+                            let diff = (due - today).num_days();
+                            if diff >= 0 && diff <= horizon {
+                                items.push(ActionItem {
+                                    severity: "info".into(),
+                                    category: "Bill Due".into(),
+                                    title: format!("{} (${}) due in {} day(s)", b.description, b.amount.round_dp(2), diff),
+                                    detail: format!("Next due date: {}", b.next_due_date),
+                                    target_hub: "cashflow".into(),
+                                    target_id: Some(b.id),
+                                });
+                            }
+                        }
+                    }
+                }
+                "spending_spike" => {
+                    if let Ok(cmp) = self.get_period_comparison("mom") {
+                        let pct_limit = rule.threshold.to_f64().unwrap_or(25.0);
+                        for row in cmp.rows {
+                            if row.delta_pct >= pct_limit && row.current_amount > Decimal::from(50) {
+                                items.push(ActionItem {
+                                    severity: "warn".into(),
+                                    category: "Spending Spike".into(),
+                                    title: format!("{} up +{:.1}% MoM (${})", row.category, row.delta_pct, row.current_amount.round_dp(2)),
+                                    detail: format!("Prior period: ${}", row.prior_amount.round_dp(2)),
+                                    target_hub: "cashflow".into(),
+                                    target_id: Some(row.account_id),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn list_fx_rates(&self) -> Result<Vec<FxRateRow>> {
+        let mut stmt = self.conn.prepare("SELECT currency, usd_rate FROM fx_rates ORDER BY currency ASC")?;
+        let rows = stmt.query_map([], |r| Ok(FxRateRow { currency: r.get(0)?, usd_rate: r.get(1)? }))?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_fx_rate(&self, currency: &str, usd_rate: f64) -> Result<()> {
+        let code = currency.trim().to_ascii_uppercase();
+        if code.len() != 3 || usd_rate <= 0.0 {
+            return Err(LedgerError::InvalidInput("Currency must be a 3-letter ISO code with a positive USD rate.".into()));
+        }
+        self.conn.execute(
+            "INSERT INTO fx_rates (currency, usd_rate) VALUES (?1, ?2)
+             ON CONFLICT(currency) DO UPDATE SET usd_rate = excluded.usd_rate",
+            params![code, usd_rate],
+        )?;
+        Ok(())
+    }
+
+    pub fn refresh_fx_rates_online(&self) -> Result<usize> {
+        let resp = ureq::get("https://open.er-api.com/v6/latest/USD")
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+            .map_err(|e| LedgerError::InvalidInput(format!("FX feed unreachable (offline-safe): {e}")))?;
+        let val: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| LedgerError::InvalidInput(format!("Invalid FX JSON: {e}")))?;
+        let mut updated = 0usize;
+        if let Some(rates) = val["rates"].as_object() {
+            for code in ["EUR", "GBP", "CAD", "JPY", "CHF", "AUD", "MXN"] {
+                if let Some(per_usd) = rates.get(code).and_then(|v| v.as_f64()) {
+                    if per_usd > 0.0 {
+                        let usd_rate = (1.0 / per_usd * 10000.0).round() / 10000.0;
+                        self.upsert_fx_rate(code, usd_rate)?;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    // --- Tier 3: Optional Passphrase Lock (Salted Iterated SHA-256, Pure Rust) ---
+    fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+            0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 { msg.push(0); }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([chunk[4*i], chunk[4*i+1], chunk[4*i+2], chunk[4*i+3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+                let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+                w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[4*i..4*i+4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn hash_passphrase(salt: &str, passphrase: &str) -> String {
+        let mut buf = format!("{salt}:{passphrase}").into_bytes();
+        for _ in 0..2048 {
+            buf = Self::sha256_bytes(&buf).to_vec();
+        }
+        buf.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn is_vault_locked(&self) -> bool {
+        self.get_setting("vault_passphrase_hash")
+            .ok()
+            .flatten()
+            .map(|h| !h.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn set_vault_passphrase(&self, passphrase: &str) -> Result<()> {
+        let trimmed = passphrase.trim();
+        if trimmed.len() < 4 {
+            return Err(LedgerError::InvalidInput("Passphrase must be at least 4 characters.".into()));
+        }
+        let salt = Uuid::new_v4().to_string();
+        let hash = Self::hash_passphrase(&salt, trimmed);
+        self.set_setting("vault_passphrase_salt", &salt)?;
+        self.set_setting("vault_passphrase_hash", &hash)?;
+        Ok(())
+    }
+
+    pub fn verify_vault_passphrase(&self, passphrase: &str) -> bool {
+        let Some(salt) = self.get_setting("vault_passphrase_salt").ok().flatten() else {
+            return true;
+        };
+        let Some(expected) = self.get_setting("vault_passphrase_hash").ok().flatten() else {
+            return true;
+        };
+        if expected.is_empty() {
+            return true;
+        }
+        Self::hash_passphrase(&salt, passphrase.trim()) == expected
+    }
+
+    pub fn clear_vault_passphrase(&self) -> Result<()> {
+        self.set_setting("vault_passphrase_salt", "")?;
+        self.set_setting("vault_passphrase_hash", "")?;
+        Ok(())
+    }
+
+}
+
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+
+    #[test]
+    fn test_register_running_balance_update_and_delete() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        db.create_starter_accounts().expect("starter accounts");
+        let accts = db.list_accounts().expect("list accounts");
+        let checking = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let expense = accts.iter().find(|a| a.name == "Uncategorized Expenses").unwrap().id.clone();
+        let income = accts.iter().find(|a| a.name == "Deposits & Income").unwrap().id.clone();
+
+        let tx1 = db
+            .create_transaction_from_inputs(
+                "2026-01-05",
+                "Paycheck",
+                &[
+                    SplitInput { id: None, account_id: checking.clone(), amount: "2000.00".into(), memo: "".into(), reconcile_state: "C".into() },
+                    SplitInput { id: None, account_id: income.clone(), amount: "-2000.00".into(), memo: "".into(), reconcile_state: "N".into() },
+                ],
+            )
+            .expect("create tx1");
+
+        let tx2 = db
+            .create_transaction_from_inputs(
+                "2026-01-10",
+                "Groceries",
+                &[
+                    SplitInput { id: None, account_id: checking.clone(), amount: "-125.50".into(), memo: "Market".into(), reconcile_state: "N".into() },
+                    SplitInput { id: None, account_id: expense.clone(), amount: "125.50".into(), memo: "".into(), reconcile_state: "N".into() },
+                ],
+            )
+            .expect("create tx2");
+
+        let rows = db.get_account_register(Some(&checking), false, None).expect("register");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, tx2);
+        assert_eq!(rows[0].account_amount, Decimal::from_str("-125.50").unwrap());
+        assert_eq!(rows[0].running_balance, Some(Decimal::from_str("1874.50").unwrap()));
+        assert_eq!(rows[1].id, tx1);
+        assert_eq!(rows[1].running_balance, Some(Decimal::from_str("2000.00").unwrap()));
+
+        // Reject unbalanced update
+        let bad = db.update_transaction_from_inputs(
+            &tx2,
+            "2026-01-10",
+            "Bad Edit",
+            None,
+            &[
+                SplitInput { id: None, account_id: checking.clone(), amount: "-100.00".into(), memo: "".into(), reconcile_state: "N".into() },
+                SplitInput { id: None, account_id: expense.clone(), amount: "90.00".into(), memo: "".into(), reconcile_state: "N".into() },
+            ],
+        );
+        assert!(bad.is_err());
+
+        // Balanced update
+        db.update_transaction_from_inputs(
+            &tx2,
+            "2026-01-10",
+            "Groceries Updated",
+            None,
+            &[
+                SplitInput { id: None, account_id: checking.clone(), amount: "-150.00".into(), memo: "Edited".into(), reconcile_state: "R".into() },
+                SplitInput { id: None, account_id: expense.clone(), amount: "150.00".into(), memo: "".into(), reconcile_state: "N".into() },
+            ],
+        )
+        .expect("update tx2");
+
+        let rows2 = db.get_account_register(Some(&checking), false, None).expect("register after update");
+        assert_eq!(rows2[0].description, "Groceries Updated");
+        assert_eq!(rows2[0].reconcile_state, "R");
+        assert_eq!(rows2[0].running_balance, Some(Decimal::from_str("1850.00").unwrap()));
+
+        // Delete tx2
+        db.delete_transaction(&tx2).expect("delete tx2");
+        let rows3 = db.get_account_register(Some(&checking), false, None).expect("register after delete");
+        assert_eq!(rows3.len(), 1);
+        assert_eq!(rows3[0].running_balance, Some(Decimal::from_str("2000.00").unwrap()));
+    }
+}
+
+
+#[cfg(test)]
+mod v116_tests {
+    use super::*;
+
+    #[test]
+    fn test_reconcile_splits_and_migration_runner() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let ver: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(ver >= 12);
+
+        db.create_starter_accounts().unwrap();
+        let accts = db.list_accounts().unwrap();
+        let checking = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let income = accts.iter().find(|a| a.name == "Deposits & Income").unwrap().id.clone();
+
+        db.create_transaction_from_inputs(
+            "2026-02-01",
+            "Deposit",
+            &[
+                SplitInput { id: None, account_id: checking.clone(), amount: "500.00".into(), memo: "".into(), reconcile_state: "N".into() },
+                SplitInput { id: None, account_id: income.clone(), amount: "-500.00".into(), memo: "".into(), reconcile_state: "N".into() },
+            ],
+        )
+        .unwrap();
+
+        let rows = db.get_account_register(Some(&checking), false, None).unwrap();
+        let sid = rows[0].splits.iter().find(|s| s.account_id == checking).unwrap().id.clone();
+        let locked = db.reconcile_splits(&checking, &[sid]).unwrap();
+        assert_eq!(locked, 1);
+
+        let rows2 = db.get_account_register(Some(&checking), false, None).unwrap();
+        assert_eq!(rows2[0].reconcile_state, "R");
+    }
+}
+
+#[cfg(test)]
+mod v117_tests {
+    use super::*;
+
+    fn mk_acct(id: &str, parent_id: Option<&str>, name: &str, account_type: AccountType) -> Account {
+        Account {
+            id: id.into(),
+            parent_id: parent_id.map(|s| s.into()),
+            name: name.into(),
+            account_type,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Joint".into(),
+            is_liquid: true,
+            asset_category: "Other".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        }
+    }
+
+    #[test]
+    fn credit_normal_display_signs_and_reparenting() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account(&mk_acct("chk", None, "Checking", AccountType::Asset)).unwrap();
+        db.upsert_account(&mk_acct("inc", None, "Income", AccountType::Income)).unwrap();
+        db.upsert_account(&mk_acct("cc", None, "Credit Card", AccountType::Liability)).unwrap();
+        db.upsert_account(&mk_acct("grp", None, "Banking", AccountType::Asset)).unwrap();
+
+        db.create_transaction_from_inputs(
+            "2026-12-01",
+            "Paycheck",
+            &[
+                SplitInput { id: None, account_id: "chk".into(), amount: "500.00".into(), memo: "".into(), reconcile_state: "N".into() },
+                SplitInput { id: None, account_id: "inc".into(), amount: "-500.00".into(), memo: "".into(), reconcile_state: "N".into() },
+            ],
+        ).unwrap();
+
+        let tree = db.get_account_tree(true, None).unwrap();
+        let inc_node = tree.iter().find(|n| n.account.id == "inc").unwrap();
+        assert_eq!(inc_node.direct_balance, Decimal::from_str("500.00").unwrap());
+        assert_eq!(inc_node.rolled_up_balance, Decimal::from_str("500.00").unwrap());
+
+        let reg = db.get_account_register(Some("inc"), true, None).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].account_amount, Decimal::from_str("500.00").unwrap());
+        assert_eq!(reg[0].running_balance, Some(Decimal::from_str("500.00").unwrap()));
+
+        let moved = db.reparent_accounts(&["chk".into()], Some("grp")).unwrap();
+        assert_eq!(moved, 1);
+        let tree2 = db.get_account_tree(true, None).unwrap();
+        let grp_node = tree2.iter().find(|n| n.account.id == "grp").unwrap();
+        assert_eq!(grp_node.rolled_up_balance, Decimal::from_str("500.00").unwrap());
+
+        assert!(db.reparent_accounts(&["grp".into()], Some("chk")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v118_tests {
+    use super::*;
+
+    fn mk_acct(id: &str, name: &str, account_type: AccountType) -> Account {
+        Account {
+            id: id.into(),
+            parent_id: None,
+            name: name.into(),
+            account_type,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Joint".into(),
+            is_liquid: true,
+            asset_category: "Cash".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        }
+    }
+
+    #[test]
+    fn smart_rules_and_bulk_triage_preserve_double_entry() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account(&mk_acct("chk", "Checking", AccountType::Asset)).unwrap();
+        db.upsert_account(&mk_acct("uncat", "Uncategorized", AccountType::Expense)).unwrap();
+        db.upsert_account(&mk_acct("groc", "Groceries", AccountType::Expense)).unwrap();
+
+        let tx = Transaction {
+            id: "tx1".into(),
+            date: "2026-12-10".into(),
+            description: "POS DEBIT 4821 CORNER MARKET #12".into(),
+            fitid: Some("fit1".into()),
+            splits: vec![
+                Split {
+                    id: "s1".into(),
+                    transaction_id: "tx1".into(),
+                    account_id: "chk".into(),
+                    account_name: String::new(),
+                    amount: Decimal::from_str("-42.50").unwrap(),
+                    memo: String::new(),
+                    reconcile_state: "N".into(),
+                },
+                Split {
+                    id: "s2".into(),
+                    transaction_id: "tx1".into(),
+                    account_id: "uncat".into(),
+                    account_name: String::new(),
+                    amount: Decimal::from_str("42.50").unwrap(),
+                    memo: String::new(),
+                    reconcile_state: "N".into(),
+                },
+            ],
+        };
+        db.insert_transaction_with_review(&tx, true).unwrap();
+
+        let reg = db.get_account_register(Some("chk"), true, None).unwrap();
+        assert_eq!(reg.len(), 1);
+        assert!(reg[0].needs_review);
+
+        let rule_id = db.upsert_smart_rule(None, "CORNER MARKET", "Corner Market", "groc", 10).unwrap();
+        let preview = db.preview_smart_rule("CORNER MARKET", "Corner Market", "groc").unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].proposed_payee, "Corner Market");
+
+        let (matched, recat) = db.apply_smart_rules(true).unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(recat, 1);
+
+        assert_eq!(db.bulk_set_needs_review(&["tx1".into()], false).unwrap(), 1);
+        let reg2 = db.get_account_register(Some("chk"), true, None).unwrap();
+        assert!(!reg2[0].needs_review);
+        assert_eq!(reg2[0].description, "Corner Market");
+        let sum: Decimal = reg2[0].splits.iter().map(|s| s.amount).sum();
+        assert!(sum.is_zero());
+        assert!(reg2[0].splits.iter().any(|s| s.account_id == "groc"));
+
+        db.delete_smart_rule(&rule_id).unwrap();
+        assert!(db.list_smart_rules().unwrap().is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod v119_tests {
+    use super::*;
+
+    #[test]
+    fn bills_budgets_tags_watchlists_goals_and_debts_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        let ver: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(ver >= 14);
+
+        db.create_starter_accounts().unwrap();
+        let accts = db.list_accounts().unwrap();
+        let chk = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let exp = accts.iter().find(|a| a.name == "Uncategorized Expenses").unwrap().id.clone();
+
+        // Insert 3 monthly subscription charges (exact double-entry SUM(splits) == 0)
+        let mut tx_ids = Vec::new();
+        for dt in ["2026-10-05", "2026-11-05", "2026-12-05"] {
+            let tid = Uuid::new_v4().to_string();
+            let tx = Transaction {
+                id: tid.clone(),
+                date: dt.to_string(),
+                description: "STREAMING PLUS #442".to_string(),
+                fitid: None,
+                splits: vec![
+                    Split {
+                        id: Uuid::new_v4().to_string(),
+                        transaction_id: tid.clone(),
+                        account_id: exp.clone(),
+                        account_name: String::new(),
+                        amount: Decimal::new(1999, 2),
+                        memo: "Monthly plan".into(),
+                        reconcile_state: "N".into(),
+                    },
+                    Split {
+                        id: Uuid::new_v4().to_string(),
+                        transaction_id: tid.clone(),
+                        account_id: chk.clone(),
+                        account_name: String::new(),
+                        amount: Decimal::new(-1999, 2),
+                        memo: String::new(),
+                        reconcile_state: "N".into(),
+                    },
+                ],
+            };
+            db.insert_transaction(&tx).unwrap();
+            tx_ids.push(tid);
+        }
+
+        // Subscription detector finds the monthly charge
+        let detected = db.detect_subscriptions().unwrap();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].cadence_days, 30);
+        assert_eq!(detected[0].estimated_amount, Decimal::new(1999, 2));
+
+        // Recurring bill & budget CRUD
+        let bid = db.upsert_recurring_bill(None, "Streaming Plus", Decimal::new(1999, 2), 30, "2027-01-05", "Subscriptions", false).unwrap();
+        assert_eq!(db.list_recurring_bills().unwrap().len(), 1);
+        db.delete_recurring_bill(&bid).unwrap();
+        assert!(db.list_recurring_bills().unwrap().is_empty());
+
+        let bud_id = db.upsert_budget(None, &exp, Decimal::from(500), true).unwrap();
+        assert_eq!(db.list_budgets().unwrap().len(), 1);
+        db.delete_budget(&bud_id).unwrap();
+        assert!(db.list_budgets().unwrap().is_empty());
+
+        // Cross-cutting #tags & Spending Watchlists
+        let added = db.bulk_add_tag(&tx_ids, "#Streaming-Sub").unwrap();
+        assert_eq!(added, 3);
+        let tags = db.list_tags().unwrap();
+        assert_eq!(tags[0].tag, "streaming-sub");
+        assert_eq!(tags[0].count, 3);
+
+        let reg = db.get_account_register(Some(&chk), true, Some("#streaming-sub")).unwrap();
+        assert_eq!(reg.len(), 3);
+        assert!(reg[0].tags.contains(&"streaming-sub".to_string()));
+
+        let wid = db.upsert_spending_watchlist(None, "Streaming Watch", "#streaming-sub", None, "", Decimal::from(50), true).unwrap();
+        let wl = db.list_spending_watchlists().unwrap();
+        assert_eq!(wl.len(), 1);
+        assert_eq!(wl[0].tx_count, 3);
+        assert_eq!(wl[0].spent_all_time, Decimal::new(5997, 2));
+        db.delete_spending_watchlist(&wid).unwrap();
+
+        // Goals (with linked account) & Debt Items CRUD
+        let gid = db.upsert_goal_full(None, "Emergency Fund", "Safety", Decimal::from(10000), Decimal::from(2500), "2027-12-31", 1, Some(&chk)).unwrap();
+        let goals = db.list_goals().unwrap();
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].linked_account_id.as_deref(), Some(chk.as_str()));
+        db.delete_goal(&gid).unwrap();
+
+        let did = db.upsert_debt_item(None, "Auto Loan", Decimal::from(18000), 5.9, Decimal::from(350), None).unwrap();
+        assert_eq!(db.list_debt_items().unwrap().len(), 1);
+        db.delete_debt_item(&did).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod v120_tests {
+    use super::*;
+
+    #[test]
+    fn tax_lots_snapshots_sankey_and_envelopes_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        let ver: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(ver >= 15);
+
+        db.create_starter_accounts().unwrap();
+        let accts = db.list_accounts().unwrap();
+        let chk = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let exp = accts.iter().find(|a| a.name == "Uncategorized Expenses").unwrap().id.clone();
+        let inc = accts.iter().find(|a| a.name == "Deposits & Income").unwrap().id.clone();
+
+        // 1. Daily net worth snapshot is idempotent
+        assert!(db.record_daily_net_worth_snapshot().unwrap());
+        assert!(db.record_daily_net_worth_snapshot().unwrap());
+
+        // 2. Tax lots + FIFO disposal (long-term vs short-term)
+        let _lot1 = db.add_tax_lot(&chk, "VTI", "2024-01-15", Decimal::from(10), Decimal::from(220)).unwrap();
+        let _lot2 = db.add_tax_lot(&chk, "VTI", "2026-09-01", Decimal::from(5), Decimal::from(280)).unwrap();
+        let lots = db.list_tax_lots().unwrap();
+        assert_eq!(lots.len(), 2);
+
+        let disps = db.dispose_tax_lots(&chk, "VTI", "2026-12-01", Decimal::from(12), Decimal::from(300), "fifo", None).unwrap();
+        assert_eq!(disps.len(), 2);
+        assert!(disps[0].is_long_term);
+        assert_eq!(disps[0].realized_gain, Decimal::from(800));
+        assert!(!disps[1].is_long_term);
+        assert_eq!(disps[1].realized_gain, Decimal::from(40));
+
+        let tax_sum = db.get_annual_tax_summary(2026).unwrap();
+        assert_eq!(tax_sum.long_term_realized_gain, Decimal::from(800));
+        assert_eq!(tax_sum.short_term_realized_gain, Decimal::from(40));
+
+        // 3. Cash flow Sankey & Envelope budget mode
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let ym = today[..7].to_string();
+        let tx1_id = Uuid::new_v4().to_string();
+        db.insert_transaction_with_review(&Transaction {
+            id: tx1_id.clone(),
+            date: today.clone(),
+            description: "Salary".into(),
+            fitid: None,
+            splits: vec![
+                Split { id: Uuid::new_v4().to_string(), transaction_id: tx1_id.clone(), account_id: chk.clone(), account_name: String::new(), amount: Decimal::from(5000), memo: String::new(), reconcile_state: "C".into() },
+                Split { id: Uuid::new_v4().to_string(), transaction_id: tx1_id.clone(), account_id: inc.clone(), account_name: String::new(), amount: Decimal::from(-5000), memo: String::new(), reconcile_state: "C".into() },
+            ],
+        }, false).unwrap();
+
+        let tx2_id = Uuid::new_v4().to_string();
+        db.insert_transaction_with_review(&Transaction {
+            id: tx2_id.clone(),
+            date: today,
+            description: "Groceries".into(),
+            fitid: None,
+            splits: vec![
+                Split { id: Uuid::new_v4().to_string(), transaction_id: tx2_id.clone(), account_id: exp.clone(), account_name: String::new(), amount: Decimal::from(600), memo: String::new(), reconcile_state: "C".into() },
+                Split { id: Uuid::new_v4().to_string(), transaction_id: tx2_id.clone(), account_id: chk.clone(), account_name: String::new(), amount: Decimal::from(-600), memo: String::new(), reconcile_state: "C".into() },
+            ],
+        }, false).unwrap();
+
+        let sankey = db.get_cash_flow_sankey(3).unwrap();
+        assert_eq!(sankey.total_income, Decimal::from(5000));
+        assert_eq!(sankey.total_expenses, Decimal::from(600));
+        assert_eq!(sankey.net_savings, Decimal::from(4400));
+
+        db.upsert_budget(None, &exp, Decimal::from(1000), false).unwrap();
+        db.set_budget_mode("envelope").unwrap();
+        let env = db.get_envelope_budget_summary(Some(&ym)).unwrap();
+        assert_eq!(env.mode, "envelope");
+        assert_eq!(env.ready_to_assign, Decimal::from(4000));
+        assert_eq!(env.envelopes[0].available, Decimal::from(400));
+    }
+}
+
+
+#[cfg(test)]
+mod v122_bugfix_tests {
+    use super::*;
+    use crate::io_ofx_csv::inspect_statement_metadata;
+
+    #[test]
+    fn qfx_metadata_balance_and_investment_rollup_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        let tmp = std::env::temp_dir().join(format!("mimirwell_v122_{}.qfx", Uuid::new_v4()));
+        std::fs::write(&tmp, "<OFX><SIGNONMSGSRSV1><FI><ORG>Example Bank</ORG></FI></SIGNONMSGSRSV1><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD</CURDEF><BANKACCTFROM><ACCTID>99887766</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM><LEDGERBAL><BALAMT>2450.75</BALAMT><DTASOF>20261201120000</DTASOF></LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>").unwrap();
+        let meta = inspect_statement_metadata(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(meta.suggested_name, "Example Bank Checking (****7766)");
+        assert_eq!(meta.ledger_balance, Some(Decimal::from_str("2450.75").unwrap()));
+
+        db.upsert_account(&Account {
+            id: "chk_new".into(),
+            parent_id: None,
+            name: meta.suggested_name.clone(),
+            account_type: AccountType::Asset,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Joint".into(),
+            is_liquid: true,
+            asset_category: "Cash".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        }).unwrap();
+        let adj = db.set_account_ending_balance("chk_new", meta.ledger_balance.unwrap(), meta.balance_as_of.as_deref(), true).unwrap();
+        assert!(adj.is_some());
+        let tree = db.get_account_tree(false, None).unwrap();
+        let chk_node = tree.iter().find(|n| n.account.id == "chk_new").unwrap();
+        assert_eq!(chk_node.direct_balance, Decimal::from_str("2450.75").unwrap());
+
+        // Investment parent rollup + auto portfolio creation
+        db.upsert_account(&Account {
+            id: "inv_parent".into(),
+            parent_id: None,
+            name: "Investments".into(),
+            account_type: AccountType::Asset,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Joint".into(),
+            is_liquid: true,
+            asset_category: "Investments".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        }).unwrap();
+        db.upsert_account(&Account {
+            id: "inv_child".into(),
+            parent_id: Some("inv_parent".into()),
+            name: "Brokerage VTI".into(),
+            account_type: AccountType::Asset,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Joint".into(),
+            is_liquid: true,
+            asset_category: "Investments".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        }).unwrap();
+        db.set_account_ending_balance("inv_child", Decimal::from(15000), Some("2026-12-01"), false).unwrap();
+
+        let holdings = db.list_holdings().unwrap();
+        assert!(holdings.iter().any(|h| h.account_id == "inv_child" && h.ticker == "VTI" && h.market_value == Decimal::from(15000)));
+        let rollups = db.get_investment_rollups().unwrap();
+        let parent_rollup = rollups.iter().find(|r| r.account_id == "inv_parent").unwrap();
+        assert_eq!(parent_rollup.market_value, Decimal::from(15000));
+    }
+}
+
+#[cfg(test)]
+mod v122_tier3_tests {
+    use super::*;
+
+    #[test]
+    fn tier3_mappings_categories_insurance_alerts_and_passphrase_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        db.seed_demo_data().unwrap();
+
+        // SimpleFIN mapping
+        db.upsert_simplefin_mapping("ext_1", "External Checking", "Example Bank", Some("main_chk")).unwrap();
+        let maps = db.list_simplefin_mappings().unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].local_account_id.as_deref(), Some("main_chk"));
+
+        // Custom category
+        let cat = db.upsert_custom_category("Collectibles", "Asset").unwrap();
+        assert_eq!(cat.name, "Collectibles");
+        assert!(db.list_custom_categories().unwrap().iter().any(|c| c.name == "Collectibles"));
+
+        // Insurance policy & gap check
+        db.upsert_insurance_policy(&InsurancePolicy {
+            id: String::new(),
+            policy_type: "Homeowners".into(),
+            provider: "Mutual Insurer".into(),
+            policy_number: "POL-100".into(),
+            insured_person: "Joint".into(),
+            coverage_amount: Decimal::from(500_000),
+            deductible: Decimal::from(2_500),
+            annual_premium: Decimal::from(2_400),
+            renewal_date: "2026-12-25".into(),
+            notes: "Annual policy".into(),
+        }).unwrap();
+        let gaps = db.check_insurance_coverage_gaps().unwrap();
+        assert!(!gaps.is_empty());
+
+        // Configurable alert
+        db.upsert_alert_rule(None, "low_checking", Decimal::from(999_999), true, "Keep buffer").unwrap();
+        let alerts = db.evaluate_alerts().unwrap();
+        assert!(alerts.iter().any(|a| a.category == "Cash Alert"));
+
+        // Passphrase lock
+        assert!(!db.is_vault_locked());
+        db.set_vault_passphrase("vault-pass-2026").unwrap();
+        assert!(db.is_vault_locked());
+        assert!(db.verify_vault_passphrase("vault-pass-2026"));
+        assert!(!db.verify_vault_passphrase("wrong-pass"));
+        db.clear_vault_passphrase().unwrap();
+        assert!(!db.is_vault_locked());
+    }
+}
+
+
+#[cfg(test)]
+mod v123_tests {
+    use super::*;
+
+    #[test]
+    fn delete_account_cascade_removes_transactions_and_preserves_balance() {
+        let db = Database::open_in_memory().unwrap();
+        db.seed_demo_data().unwrap();
+
+        // Safe delete still blocks when splits exist
+        assert!(db.delete_account_cascade("main_chk", false).is_err());
+
+        // Parent with sub-accounts is still blocked even with cascade = true
+        assert!(db.delete_account_cascade("cash", true).is_err());
+
+        // Cascade delete removes the account and all touching transactions
+        let removed = db.delete_account_cascade("main_chk", true).unwrap();
+        assert!(removed > 0);
+
+        let remaining_splits: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM splits WHERE account_id = 'main_chk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_splits, 0);
+
+        // Verify double-entry invariant SUM(splits) == 0 across all remaining transactions
+        let mut stmt = db
+            .conn
+            .prepare("SELECT transaction_id, amount FROM splits")
+            .unwrap();
+        let mut sums: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        for row in rows {
+            let (tx_id, amt_str) = row.unwrap();
+            let amt = amt_str.parse::<Decimal>().unwrap();
+            *sums.entry(tx_id).or_insert(Decimal::ZERO) += amt;
+        }
+        for (tx_id, total) in sums {
+            assert_eq!(total, Decimal::ZERO, "Transaction {tx_id} became unbalanced");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod v124_tests {
+    use super::*;
+
+    #[test]
+    fn ai_config_auto_category_and_dashboards_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        let ver: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(ver >= 17);
+
+        // 1) AI Config persistence
+        let mut cfg = db.get_ai_config().unwrap();
+        assert!(!cfg.enabled);
+        cfg.enabled = true;
+        cfg.provider = "openai".into();
+        cfg.base_url = "https://api.example.invalid/".into();
+        cfg.model = "gpt-test".into();
+        cfg.allow_auto_create_accounts = true;
+        db.save_ai_config(&cfg).unwrap();
+        let loaded = db.get_ai_config().unwrap();
+        assert!(loaded.enabled);
+        assert_eq!(loaded.provider, "openai");
+        assert_eq!(loaded.base_url, "https://api.example.invalid");
+        assert!(loaded.allow_auto_create_accounts);
+
+        // 2) Auto-create category + recategorize preserving SUM(splits) == 0
+        db.create_starter_accounts().unwrap();
+        let accts = db.list_accounts().unwrap();
+        let chk = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let uncat = accts.iter().find(|a| a.name == "Uncategorized Expenses").unwrap().id.clone();
+
+        let tx_id = "tx-v124-test".to_string();
+        db.insert_transaction(&Transaction {
+            id: tx_id.clone(),
+            date: "2026-12-10".into(),
+            description: "LOCAL MARKET #12".into(),
+            fitid: None,
+            splits: vec![
+                Split {
+                    id: "sp-v124-1".into(),
+                    transaction_id: tx_id.clone(),
+                    account_id: chk.clone(),
+                    account_name: String::new(),
+                    amount: Decimal::from(-42),
+                    memo: String::new(),
+                    reconcile_state: "N".into(),
+                },
+                Split {
+                    id: "sp-v124-2".into(),
+                    transaction_id: tx_id.clone(),
+                    account_id: uncat.clone(),
+                    account_name: String::new(),
+                    amount: Decimal::from(42),
+                    memo: String::new(),
+                    reconcile_state: "N".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+        let res = db
+            .apply_ai_categories(
+                Some(&chk),
+                &[AiCategoryApplyItem {
+                    tx_id: tx_id.clone(),
+                    target_account_id: None,
+                    create_account_name: Some("Groceries".into()),
+                    create_account_type: Some("Expense".into()),
+                    normalized_payee: Some("Local Market".into()),
+                    save_smart_rule: true,
+                    rule_pattern: Some("LOCAL MARKET".into()),
+                }],
+            )
+            .unwrap();
+        assert_eq!(res.updated_transactions, 1);
+        assert_eq!(res.created_accounts, 1);
+        assert_eq!(res.created_rules, 1);
+
+        // 3) Default + Custom Dashboards
+        let dashes = db.list_dashboards().unwrap();
+        assert_eq!(dashes.len(), 1);
+        assert_eq!(dashes[0].widgets.len(), 8);
+        let custom_id = db.upsert_dashboard(None, "Cash & Bills", false).unwrap();
+        let wid = db
+            .upsert_dashboard_widget(&DashboardWidgetRecord {
+                id: String::new(),
+                dashboard_id: custom_id.clone(),
+                widget_type: "upcoming_bills".into(),
+                title: "Bills 14d".into(),
+                col_span: 2,
+                sort_order: 0,
+                config_json: r#"{"days":14}"#.into(),
+            })
+            .unwrap();
+        assert!(!wid.is_empty());
+        db.delete_dashboard(&custom_id).unwrap();
+        assert_eq!(db.list_dashboards().unwrap().len(), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod v125_tests {
+    use super::*;
+
+    #[test]
+    fn auto_bucket_parent_rollups_and_transfer_creation_preserve_balance() {
+        let db = Database::open_in_memory().unwrap();
+        db.create_starter_accounts().unwrap();
+        let accts = db.list_accounts().unwrap();
+        let chk = accts.iter().find(|a| a.name == "Checking").unwrap().id.clone();
+        let uncat = accts.iter().find(|a| a.name == "Uncategorized Expenses").unwrap().id.clone();
+
+        // 1) Auto-bucketed Expense, Income, and Investment categories
+        let (groc_id, groc_new) = db.find_or_create_category_account("Groceries", "Expense").unwrap();
+        assert!(groc_new);
+        let (sal_id, sal_new) = db.find_or_create_category_account("Salary & Wages", "Income").unwrap();
+        assert!(sal_new);
+        let (inv_id, inv_new) = db.find_or_create_category_account("Brokerage Contributions", "Investment").unwrap();
+        assert!(inv_new);
+
+        let all = db.list_accounts().unwrap();
+        let groc = all.iter().find(|a| a.id == groc_id).unwrap();
+        let exp_parent = all.iter().find(|a| Some(&a.id) == groc.parent_id.as_ref()).unwrap();
+        assert_eq!(exp_parent.name, "Expenses");
+
+        let sal = all.iter().find(|a| a.id == sal_id).unwrap();
+        let inc_parent = all.iter().find(|a| Some(&a.id) == sal.parent_id.as_ref()).unwrap();
+        assert_eq!(inc_parent.name, "Income");
+
+        let inv = all.iter().find(|a| a.id == inv_id).unwrap();
+        let inv_parent = all.iter().find(|a| Some(&a.id) == inv.parent_id.as_ref()).unwrap();
+        assert_eq!(inv_parent.name, "Investments");
+        assert_eq!(inv.asset_category, "Investments");
+
+        // 2) QFX batch commit creating a new Liability transfer account preserves SUM(splits) == 0
+        let decisions = vec![StatementImportDecision {
+            date: "2026-12-12".into(),
+            description: "CARD AUTOPAY".into(),
+            amount: Decimal::from(-250),
+            memo: "Transfer".into(),
+            fitid: Some("FIT-V125-XFER".into()),
+            action: "import".into(),
+            matched_tx_id: None,
+            offset_account_id: None,
+            create_account_name: Some("Travel Card".into()),
+            create_account_type: Some("Liability".into()),
+            normalized_payee: Some("Travel Card Payment".into()),
+        }];
+        let res = db.commit_statement_decisions_batch(&chk, &uncat, &decisions).unwrap();
+        assert_eq!(res.imported, 1);
+        assert_eq!(res.failed, 0);
+
+        let all2 = db.list_accounts().unwrap();
+        let card = all2.iter().find(|a| a.name == "Travel Card").unwrap();
+        assert_eq!(card.account_type, AccountType::Liability);
+        let liab_parent = all2.iter().find(|a| Some(&a.id) == card.parent_id.as_ref()).unwrap();
+        assert_eq!(liab_parent.name, "Liabilities");
+
+        let sum: Decimal = db
+            .conn
+            .prepare("SELECT amount FROM splits")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap().parse::<Decimal>().unwrap())
+            .sum();
+        assert!(sum.is_zero());
+    }
+}
