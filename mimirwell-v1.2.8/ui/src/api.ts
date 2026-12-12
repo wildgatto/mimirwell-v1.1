@@ -177,6 +177,9 @@ export interface DetectedSubscription {
   last_date: string;
   next_due_date: string;
   category: string;
+  previous_amount?: string | null;
+  price_change_pct?: number | null;
+  price_hike_detected?: boolean;
 }
 
 export interface TagSummary {
@@ -665,6 +668,107 @@ export interface AccountIssue {
   reason: string;
 }
 
+
+
+// ===== v1.2.8 Types =====
+export interface SubscriptionTracker {
+  id: string;
+  name: string;
+  amount: string;
+  cadence_days: number;
+  next_renewal_date: string;
+  status: string;
+  cancel_url: string;
+  notes: string;
+  last_price?: string | null;
+}
+
+export interface SinkingFund {
+  id: string;
+  name: string;
+  target_amount: string;
+  current_saved: string;
+  target_date: string;
+  monthly_set_aside: string;
+  months_remaining: number;
+  category: string;
+  linked_account_id?: string | null;
+}
+
+export interface SafeToSpendSummary {
+  base_currency: string;
+  liquid_cash: string;
+  monthly_income: string;
+  upcoming_bills_30d: string;
+  sinking_fund_monthly: string;
+  committed_budgets: string;
+  spent_this_month: string;
+  safe_to_spend_monthly: string;
+  safe_to_spend_daily: string;
+  days_remaining_in_month: number;
+  age_of_money_days: number;
+  cash_runway_months: number;
+}
+
+export interface CalendarEvent {
+  title: string;
+  amount: string;
+  is_income: boolean;
+  category: string;
+  source: string;
+}
+
+export interface CalendarDay {
+  date: string;
+  day: number;
+  events: CalendarEvent[];
+  net_change: string;
+  projected_balance: string;
+}
+
+export interface MerchantAnalytics {
+  merchant: string;
+  total_spent: string;
+  visit_count: number;
+  avg_ticket: string;
+  top_category: string;
+  last_date: string;
+  monthly_trend: [string, string][];
+}
+
+export interface HouseholdOwnerSummary {
+  owner: string;
+  assets: string;
+  liabilities: string;
+  net_worth: string;
+  monthly_income: string;
+  monthly_spend: string;
+  account_count: number;
+}
+
+export interface HouseholdSummary {
+  owners: HouseholdOwnerSummary[];
+  total_net_worth: string;
+  shared_goals: SavingsGoal[];
+}
+
+export interface LedgerAccountCandidate {
+  tx_id: string;
+  date: string;
+  description: string;
+  amount: string;
+  reconcile_state: string;
+}
+
+export interface BudgetHealthAudit {
+  score: number;
+  headline: string;
+  strengths: string[];
+  warnings: string[];
+  recommendations: string[];
+  used_ai: boolean;
+}
+
 export const api = {
   getCommandCenter: (ownerFilter: string) => invoke<CommandCenterSummary>('get_command_center', { ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
   getAccountTree: (includeHidden = false, ownerFilter = 'All') => invoke<AccountTreeNode[]>('get_account_tree', { includeHidden, ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
@@ -892,10 +996,42 @@ export const api = {
     invoke<string>('upsert_dashboard_widget', { widget }),
   deleteDashboardWidget: (widgetId: string) => invoke<void>('delete_dashboard_widget', { widgetId }),
   resetDashboardWidgets: (dashboardId: string) => invoke<void>('reset_dashboard_widgets', { dashboardId }),
+
+  upsertBudgetWithPeriod: (id: string | null, accountId: string, monthlyLimit: string, rollover: boolean, period: string) =>
+    invoke<string>('upsert_budget_with_period', { id, accountId, monthlyLimit, rollover, period }),
+  listSubscriptionTrackers: () => invoke<SubscriptionTracker[]>('list_subscription_trackers'),
+  upsertSubscriptionTracker: (
+    id: string | null, name: string, amount: string, cadenceDays: number,
+    nextRenewalDate: string, status: string, cancelUrl: string, notes: string, lastPrice?: string | null
+  ) => invoke<string>('upsert_subscription_tracker', {
+    id, name, amount, cadenceDays, nextRenewalDate, status, cancelUrl, notes, lastPrice: lastPrice ?? null
+  }),
+  deleteSubscriptionTracker: (id: string) => invoke<void>('delete_subscription_tracker', { id }),
+  listSinkingFunds: () => invoke<SinkingFund[]>('list_sinking_funds'),
+  upsertSinkingFund: (
+    id: string | null, name: string, targetAmount: string, currentSaved: string,
+    targetDate: string, category: string, linkedAccountId?: string | null
+  ) => invoke<string>('upsert_sinking_fund', {
+    id, name, targetAmount, currentSaved, targetDate, category, linkedAccountId: linkedAccountId ?? null
+  }),
+  deleteSinkingFund: (id: string) => invoke<void>('delete_sinking_fund', { id }),
+  getSafeToSpend: () => invoke<SafeToSpendSummary>('get_safe_to_spend'),
+  getCashFlowCalendar: (year: number, month: number) => invoke<CalendarDay[]>('get_cash_flow_calendar', { year, month }),
+  getMerchantAnalytics: (months?: number) => invoke<MerchantAnalytics[]>('get_merchant_analytics', { months: months ?? 12 }),
+  getHouseholdSummary: () => invoke<HouseholdSummary>('get_household_summary'),
+  listAccountMatchCandidates: (accountId: string, limit?: number) =>
+    invoke<LedgerAccountCandidate[]>('list_account_match_candidates', { accountId, limit: limit ?? 150 }),
+  importReceiptToLedger: (
+    sourcePath: string, accountId: string, categoryAccountId: string,
+    date: string, merchant: string, amount: string, notes: string
+  ) => invoke<ReceiptAttachment>('import_receipt_to_ledger', {
+    sourcePath, accountId, categoryAccountId, date, merchant, amount, notes
+  }),
+  runBudgetHealthAudit: () => invoke<BudgetHealthAudit>('run_budget_health_audit'),
 };
 
-export function fmtUsd(v: string | number): string {
-  const n = typeof v === 'string' ? parseFloat(v) : v;
-  if (Number.isNaN(n)) return '$0.00';
+export function fmtUsd(v: string | number | null | undefined): string {
+  const n = Number(v ?? 0);
+  if (!Number.isFinite(n)) return '$0.00';
   return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 }

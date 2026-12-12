@@ -4,6 +4,8 @@ import { TickerQuotesPanel } from './components/TickerQuotesPanel';
 import { HoldingsManagerPanel } from './components/HoldingsManagerPanel';
 import { ScreenerDossierPanel } from './components/ScreenerDossierPanel';
 import { AccountOrganizerModal } from './components/AccountOrganizerModal';
+import { ReceiptsPanel } from './components/ReceiptsPanel';
+import { SpendingInsightsPanel } from './components/SpendingInsightsPanel';
 import { AiCategorizeModal } from './components/AiCategorizeModal';
 import { CustomDashboardPanel } from './components/CustomDashboardPanel';
 import {
@@ -11,7 +13,7 @@ import {
   CommandCenterSummary, DebtPayoffComparison, EstateDocument, Holding, PortfolioAnalytics,
   PreTradeSimulation, RetirementInput, RetirementResult, SavingsGoal, ScreenerResult,
   Account, RegisterRow, SplitInput, CsvPreview, CsvColumnMapping, WatchlistItem, SmartRule, SmartRuleMatchPreview, ProposedRule
-, StatementImportPreview, StatementImportDecision, AiCategorySuggestion, TaxLot, LotDisposalRecord, CashFlowSankey, PeriodComparisonReport, EnvelopeBudgetSummary, BacktestOptions, ScenarioComparison, OfxAccountMetadata, AccountInvestmentRollup,
+, StatementImportPreview, StatementImportDecision, AiCategorySuggestion, TaxLot, LotDisposalRecord, CashFlowSankey, PeriodComparisonReport, EnvelopeBudgetSummary, BacktestOptions, ScenarioComparison, OfxAccountMetadata, AccountInvestmentRollup, LedgerAccountCandidate,
   SimpleFinMapping, CustomCategory, ReceiptAttachment, InsurancePolicy, CoverageGapWarning,
   AlertRule, FxRateRow, MortgageRefiInput, MortgageRefiResult, RentVsBuyInput, RentVsBuyResult } from './api';
 
@@ -27,7 +29,7 @@ export default function App() {
   const [aiQuestion, setAiQuestion] = useState('');
   const [aiAnswer, setAiAnswer] = useState<string | null>(null);
 
-  const [cashTab, setCashTab] = useState<'register' | 'rules' | 'budgets' | 'watchlists' | 'forecast' | 'sankey' | 'receipts'>('register');
+  const [cashTab, setCashTab] = useState<'register' | 'rules' | 'budgets' | 'watchlists' | 'forecast' | 'sankey' | 'receipts' | 'insights'>('register');
   const [reviewOnly, setReviewOnly] = useState(false);
   const [aiCatModalOpen, setAiCatModalOpen] = useState(false);
   const [stmtAiSuggestions, setStmtAiSuggestions] = useState<Record<number, AiCategorySuggestion>>({});
@@ -213,6 +215,8 @@ export default function App() {
   const [stmtTargetAcct, setStmtTargetAcct] = useState('');
   const [stmtOffsetAcct, setStmtOffsetAcct] = useState('');
   const [stmtImportPreview, setStmtImportPreview] = useState<StatementImportPreview | null>(null);
+  const [stmtManualMatches, setStmtManualMatches] = useState<Record<number, string>>({});
+  const [stmtMatchCandidates, setStmtMatchCandidates] = useState<LedgerAccountCandidate[]>([]);
   const [stmtImportActions, setStmtImportActions] = useState<Record<number, 'import' | 'match' | 'skip'>>({});
   const [stmtImportBusy, setStmtImportBusy] = useState(false);
   const [stmtImportNote, setStmtImportNote] = useState<string | null>(null);
@@ -631,7 +635,7 @@ export default function App() {
 
         <button className={`nav-btn ${hub === 'command' ? 'active' : ''}`} onClick={() => setHub('command')}>1. Command Center</button>
         <button className={`nav-btn ${hub === 'cash' ? 'active' : ''}`} onClick={() => setHub('cash')}>2. Cash &amp; Flow</button>
-        <button className={`nav-btn ${hub === 'portfolio' ? 'active' : ''}`} onClick={() => setHub('portfolio')}>3. Portfolio &amp; Alpha</button>
+        <button className={`nav-btn ${hub === 'portfolio' ? 'active' : ''}`} onClick={() => setHub('portfolio')}>3. Investment Portfolio</button>
         <button className={`nav-btn ${hub === 'goals' ? 'active' : ''}`} onClick={() => setHub('goals')}>4. Goals &amp; Debt Lab</button>
         <button className={`nav-btn ${hub === 'retirement' ? 'active' : ''}`} onClick={() => setHub('retirement')}>5. Retirement &amp; Tax</button>
         <button className={`nav-btn ${hub === 'vault' ? 'active' : ''}`} onClick={() => setHub('vault')}>6. Vault &amp; Data Hub</button>
@@ -843,6 +847,7 @@ export default function App() {
                 <button className={`btn ${cashTab === 'watchlists' ? 'btn-primary' : ''}`} onClick={() => setCashTab('watchlists')}>Watchlists &amp; #Tags ({spendingWatchlists.length})</button>
                 <button className={`btn ${cashTab === 'forecast' ? 'btn-primary' : ''}`} onClick={() => setCashTab('forecast')}>Cash Forecast</button>
                 <button className={`btn ${cashTab === 'receipts' ? 'btn-primary' : ''}`} onClick={() => setCashTab('receipts')}>Receipts</button>
+                <button className={`btn ${cashTab === 'insights' ? 'btn-primary' : ''}`} onClick={() => setCashTab('insights')}>Safe-to-Spend &amp; Insights</button>
                 <button className={`btn ${cashTab === 'sankey' ? 'btn-primary' : ''}`} onClick={async () => {
                   setCashTab('sankey');
                   api.getCashFlowSankey(sankeyMonths).then(setSankeyData).catch(() => {});
@@ -891,7 +896,7 @@ export default function App() {
                       </div>
                     </div>
                   )}
-                  {visibleTreeRows(tree).map((n) => (
+                  {visibleTreeRows(tree.filter((n) => n.account.asset_category !== 'Investments')).map((n) => (
                     <div key={n.account.id} className={`tree-row ${selectedAcctId === n.account.id ? 'selected' : ''}`}
                       style={{ paddingLeft: `${6 + n.depth * 14}px`, fontSize: 13 }}
                       onClick={() => {
@@ -1982,6 +1987,28 @@ export default function App() {
                 </table>
               </div>
             )}
+            {cashTab === 'insights' && (
+              <SpendingInsightsPanel
+                onFilterMerchant={(merchant) => {
+                  setSearch(merchant);
+                  setCashTab('register');
+                }}
+                onToast={notify}
+              />
+            )}
+
+            {cashTab === 'receipts' && (
+              <ReceiptsPanel
+                accounts={tree.map((n) => n.account)}
+                receipts={receipts}
+                onRefresh={async () => {
+                  await refreshAll();
+                  api.listReceipts(null).then(setReceipts).catch(() => {});
+                }}
+                onToast={notify}
+              />
+            )}
+
             {cashTab === 'sankey' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div className="card">
@@ -2114,7 +2141,7 @@ export default function App() {
         {hub === 'portfolio' && (
           <>
             <div className="header-row">
-              <h1>Portfolio &amp; Alpha</h1>
+              <h1>Investment Portfolio</h1>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button className="btn" onClick={() => api.updateQuotes('auto').then((m) => { notify(m); refreshAll(); }).catch((e) => notify(`${e}`))}>Sync Live Quotes</button>
                 <button className="btn btn-primary" onClick={async () => { setScreener(await api.runScreener()); notify('Screener refreshed.'); }}>Run Screener</button>
@@ -3017,7 +3044,7 @@ export default function App() {
                                 {(() => {
                                   const runCategorize = async (forceOffline: boolean) => {
                                     const toCategorize = stmtImportPreview.candidates.filter(
-                                      (c) => (stmtImportActions[c.row_index] ?? 'import') === 'import'
+                                      (c) => (stmtImportActions[c.row_index] ?? 'import') === 'import' && !c.matched_tx_id && !stmtManualMatches[c.row_index]
                                     );
                                     if (toCategorize.length === 0) {
                                       setStmtImportNote('No rows marked "Import as New" to categorize.');
@@ -3292,12 +3319,32 @@ export default function App() {
                                           <td>
                                             <select
                                               value={act}
-                                              onChange={(e) => setStmtImportActions({ ...stmtImportActions, [c.row_index]: e.target.value as 'import' | 'match' | 'skip' })}
+                                              onChange={(e) => {
+                                                const v = e.target.value as 'import' | 'match' | 'skip';
+                                                setStmtImportActions({ ...stmtImportActions, [c.row_index]: v });
+                                                if (v === 'match' && stmtMatchCandidates.length === 0 && stmtTargetAcct) {
+                                                  api.listAccountMatchCandidates(stmtTargetAcct, 150).then(setStmtMatchCandidates).catch(() => {});
+                                                }
+                                              }}
                                             >
                                               <option value="import">Import as New</option>
-                                              {c.matched_tx_id && <option value="match">Accept Match &amp; Clear (C)</option>}
+                                              <option value="match">{c.matched_tx_id ? 'Accept Match & Clear (C)' : 'Manual Match & Clear (C)'}</option>
                                               <option value="skip">Skip</option>
                                             </select>
+                                            {act === 'match' && !c.matched_tx_id && (
+                                              <select
+                                                style={{ marginTop: 4, width: '100%', fontSize: 11 }}
+                                                value={stmtManualMatches[c.row_index] ?? ''}
+                                                onChange={(e) => setStmtManualMatches({ ...stmtManualMatches, [c.row_index]: e.target.value })}
+                                              >
+                                                <option value="">-- Pick Ledger Entry --</option>
+                                                {stmtMatchCandidates.map((mc) => (
+                                                  <option key={mc.tx_id} value={mc.tx_id}>
+                                                    {mc.date} | {mc.description.slice(0, 28)} | ${mc.amount}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            )}
                                           </td>
                                         </tr>
                                       );
@@ -3337,7 +3384,7 @@ export default function App() {
                                           memo: c.memo,
                                           fitid: c.fitid,
                                           action: stmtImportActions[c.row_index] ?? 'import',
-                                          matched_tx_id: c.matched_tx_id,
+                                          matched_tx_id: stmtManualMatches[c.row_index] || c.matched_tx_id,
                                           offset_account_id: offsetId,
                                           create_account_name: createName,
                                           create_account_type: createType,

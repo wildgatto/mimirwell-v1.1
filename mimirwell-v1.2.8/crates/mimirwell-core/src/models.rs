@@ -222,6 +222,10 @@ pub struct SavingsGoal {
     pub linked_account_name: Option<String>,
 }
 
+fn default_budget_period() -> String {
+    "Monthly".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetStatus {
     pub id: String,
@@ -229,6 +233,8 @@ pub struct BudgetStatus {
     pub account_name: String,
     pub monthly_limit: Decimal,
     pub rollover: bool,
+    #[serde(default = "default_budget_period")]
+    pub period: String,
     pub actual_spent: Decimal,
     pub remaining: Decimal,
     pub pct_used: f64,
@@ -392,6 +398,12 @@ pub struct DetectedSubscription {
     pub last_date: String,
     pub next_due_date: String,
     pub category: String,
+    #[serde(default)]
+    pub previous_amount: Option<Decimal>,
+    #[serde(default)]
+    pub price_change_pct: Option<f64>,
+    #[serde(default)]
+    pub price_hike_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -883,4 +895,121 @@ pub struct AccountIssue {
     pub suggested_target_id: Option<String>,
     pub suggested_target_name: Option<String>,
     pub reason: String,
+}
+
+
+// ===== v1.2.8 Models =====
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionTracker {
+    pub id: String,
+    pub name: String,
+    pub amount: Decimal,
+    pub cadence_days: i32,
+    pub next_renewal_date: String,
+    pub status: String, // "Active", "To Cancel", "Canceled"
+    pub cancel_url: String,
+    pub notes: String,
+    pub last_price: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SinkingFund {
+    pub id: String,
+    pub name: String,
+    pub target_amount: Decimal,
+    pub current_saved: Decimal,
+    pub target_date: String,
+    pub monthly_set_aside: Decimal,
+    pub months_remaining: i32,
+    pub category: String,
+    pub linked_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafeToSpendSummary {
+    pub base_currency: String,
+    pub liquid_cash: Decimal,
+    pub monthly_income: Decimal,
+    pub upcoming_bills_30d: Decimal,
+    pub sinking_fund_monthly: Decimal,
+    pub committed_budgets: Decimal,
+    pub spent_this_month: Decimal,
+    pub safe_to_spend_monthly: Decimal,
+    pub safe_to_spend_daily: Decimal,
+    pub days_remaining_in_month: i32,
+    pub age_of_money_days: i32,
+    pub cash_runway_months: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub title: String,
+    pub amount: Decimal,
+    pub is_income: bool,
+    pub category: String,
+    pub source: String, // "bill" | "income" | "sinking_fund"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarDay {
+    pub date: String,
+    pub day: u32,
+    pub events: Vec<CalendarEvent>,
+    pub net_change: Decimal,
+    pub projected_balance: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MerchantAnalytics {
+    pub merchant: String,
+    pub total_spent: Decimal,
+    pub visit_count: usize,
+    pub avg_ticket: Decimal,
+    pub top_category: String,
+    pub last_date: String,
+    pub monthly_trend: Vec<(String, Decimal)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HouseholdOwnerSummary {
+    pub owner: String,
+    pub assets: Decimal,
+    pub liabilities: Decimal,
+    pub net_worth: Decimal,
+    pub monthly_income: Decimal,
+    pub monthly_spend: Decimal,
+    pub account_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HouseholdSummary {
+    pub owners: Vec<HouseholdOwnerSummary>,
+    pub total_net_worth: Decimal,
+    pub shared_goals: Vec<SavingsGoal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxRateEntry {
+    pub currency: String,
+    pub usd_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerAccountCandidate {
+    pub tx_id: String,
+    pub date: String,
+    pub description: String,
+    pub amount: Decimal,
+    pub reconcile_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetHealthAudit {
+    pub score: i32,
+    pub headline: String,
+    pub strengths: Vec<String>,
+    pub warnings: Vec<String>,
+    pub recommendations: Vec<String>,
+    pub used_ai: bool,
 }

@@ -1520,6 +1520,178 @@ fn calculate_rent_vs_buy(input: mimirwell_planner::RentVsBuyInput) -> Result<mim
     Ok(mimirwell_planner::calculate_rent_vs_buy(&input))
 }
 
+
+
+// ===== v1.2.8 Tauri Commands =====
+
+#[tauri::command]
+fn upsert_budget_with_period(
+    state: State<AppState>,
+    id: Option<String>,
+    account_id: String,
+    monthly_limit: String,
+    rollover: bool,
+    period: String,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let lim = Decimal::from_str(monthly_limit.trim()).map_err(|e| format!("Invalid limit: {e}"))?;
+    db.upsert_budget_with_period(id.as_deref(), &account_id, lim, rollover, &period)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_subscription_trackers(state: State<AppState>) -> Result<Vec<mimirwell_core::models::SubscriptionTracker>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_subscription_trackers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_subscription_tracker(
+    state: State<AppState>,
+    id: Option<String>,
+    name: String,
+    amount: String,
+    cadence_days: i32,
+    next_renewal_date: String,
+    status: String,
+    cancel_url: String,
+    notes: String,
+    last_price: Option<String>,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let amt = Decimal::from_str(amount.trim()).map_err(|e| format!("Invalid amount: {e}"))?;
+    let lp = last_price.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| Decimal::from_str(s).ok());
+    db.upsert_subscription_tracker(id.as_deref(), &name, amt, cadence_days, &next_renewal_date, &status, &cancel_url, &notes, lp)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_subscription_tracker(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_subscription_tracker(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_sinking_funds(state: State<AppState>) -> Result<Vec<mimirwell_core::models::SinkingFund>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_sinking_funds().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_sinking_fund(
+    state: State<AppState>,
+    id: Option<String>,
+    name: String,
+    target_amount: String,
+    current_saved: String,
+    target_date: String,
+    category: String,
+    linked_account_id: Option<String>,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let target = Decimal::from_str(target_amount.trim()).map_err(|e| format!("Invalid target: {e}"))?;
+    let saved = Decimal::from_str(current_saved.trim()).unwrap_or(Decimal::ZERO);
+    db.upsert_sinking_fund(id.as_deref(), &name, target, saved, &target_date, &category, linked_account_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_sinking_fund(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_sinking_fund(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_safe_to_spend(state: State<AppState>) -> Result<mimirwell_core::models::SafeToSpendSummary, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_safe_to_spend().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_cash_flow_calendar(state: State<AppState>, year: i32, month: u32) -> Result<Vec<mimirwell_core::models::CalendarDay>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_cash_flow_calendar(year, month).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_merchant_analytics(state: State<AppState>, months: Option<i64>) -> Result<Vec<mimirwell_core::models::MerchantAnalytics>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_merchant_analytics(months.unwrap_or(12)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_household_summary(state: State<AppState>) -> Result<mimirwell_core::models::HouseholdSummary, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_household_summary().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_account_match_candidates(
+    state: State<AppState>,
+    account_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<mimirwell_core::models::LedgerAccountCandidate>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_account_match_candidates(&account_id, limit.unwrap_or(150))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_receipt_to_ledger(
+    state: State<AppState>,
+    source_path: String,
+    account_id: String,
+    category_account_id: String,
+    date: String,
+    merchant: String,
+    amount: String,
+    notes: String,
+) -> Result<mimirwell_core::models::ReceiptAttachment, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let amt = Decimal::from_str(amount.trim()).map_err(|e| format!("Invalid amount: {e}"))?;
+    let receipts_dir = default_db_path()
+        .parent()
+        .map(|p| p.join("receipts"))
+        .unwrap_or_else(|| std::path::PathBuf::from("receipts"));
+    db.import_receipt_to_ledger(
+        std::path::Path::new(source_path.trim()),
+        &receipts_dir,
+        &account_id,
+        &category_account_id,
+        &date,
+        &merchant,
+        amt,
+        &notes,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_budget_health_audit(state: State<'_, AppState>) -> Result<mimirwell_core::models::BudgetHealthAudit, String> {
+    let (base, cfg, ctx) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let base = db.compute_budget_health_audit().map_err(|e| e.to_string())?;
+        let cfg = db.get_ai_config().unwrap_or_default();
+        let sts = db.get_safe_to_spend().ok();
+        let merchants = db.get_merchant_analytics(3).unwrap_or_default();
+        let top_m: Vec<String> = merchants.iter().take(5).map(|m| format!("{} (${})", m.merchant, m.total_spent)).collect();
+        let ctx = format!(
+            "Safe-to-Spend: ${} (${}/day), Liquid Cash: ${}, Upcoming Bills: ${}, Top 3M Merchants: {}",
+            sts.as_ref().map(|s| s.safe_to_spend_monthly.to_string()).unwrap_or_default(),
+            sts.as_ref().map(|s| s.safe_to_spend_daily.to_string()).unwrap_or_default(),
+            sts.as_ref().map(|s| s.liquid_cash.to_string()).unwrap_or_default(),
+            sts.as_ref().map(|s| s.upcoming_bills_30d.to_string()).unwrap_or_default(),
+            top_m.join(", ")
+        );
+        (base, cfg, ctx)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        mimirwell_ai::run_budget_health_audit_with_config(&base, &ctx, &cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let db = Database::open(default_db_path()).expect("Failed to open MimirWell SQLite database");
     let _ = db.record_daily_net_worth_snapshot();
@@ -1558,6 +1730,10 @@ pub fn run() {
             export_advisor_html_snapshot, calculate_mortgage_refi, calculate_rent_vs_buy,
             list_tickers, upsert_ticker, set_ticker_manual_price, delete_ticker, list_ticker_price_history,
             get_quote_settings, save_quote_settings, test_single_quote, refresh_quotes_report,
+            upsert_budget_with_period, list_subscription_trackers, upsert_subscription_tracker, delete_subscription_tracker,
+            list_sinking_funds, upsert_sinking_fund, delete_sinking_fund,
+            get_safe_to_spend, get_cash_flow_calendar, get_merchant_analytics, get_household_summary,
+            list_account_match_candidates, import_receipt_to_ledger, run_budget_health_audit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MimirWell Tauri application");

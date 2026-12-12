@@ -216,3 +216,37 @@ pub fn extract_receipt_details(
     };
     extract_receipt_details_with_config(file_name, raw_text_hint, &cfg)
 }
+
+
+pub fn run_budget_health_audit_with_config(
+    base: &mimirwell_core::models::BudgetHealthAudit,
+    context_summary: &str,
+    cfg: &AiConfig,
+) -> mimirwell_core::models::BudgetHealthAudit {
+    let mut out = base.clone();
+    if !cfg.enabled || cfg.model.trim().is_empty() {
+        return out;
+    }
+    let sys = "You are MimirWell's personal budget optimizer. Return ONLY a JSON object with keys: headline (string), recommendations (array of 3 concise actionable strings).";
+    let usr = format!(
+        "Current Score: {}/100\nStrengths: {:?}\nWarnings: {:?}\nLedger Snapshot:\n{}",
+        base.score, base.strengths, base.warnings, context_summary
+    );
+    if let Ok(client) = AiClient::new(cfg.clone()) {
+        if let Ok(raw) = client.complete_json(sys, &usr) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(h) = val.get("headline").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    out.headline = h.to_string();
+                }
+                if let Some(arr) = val.get("recommendations").and_then(|v| v.as_array()) {
+                    let recs: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
+                    if !recs.is_empty() {
+                        out.recommendations = recs;
+                    }
+                }
+                out.used_ai = true;
+            }
+        }
+    }
+    out
+}

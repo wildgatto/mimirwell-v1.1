@@ -1,3 +1,4 @@
+use chrono::Datelike;
 use crate::error::{LedgerError, Result};
 use crate::models::*;
 use chrono::{Duration, NaiveDate, Utc};
@@ -67,7 +68,10 @@ impl Database {
         if from_version > 0 && from_version < 14 {
             self.ensure_column("goals", "linked_account_id", "TEXT REFERENCES accounts(id) ON DELETE SET NULL")?;
         }
-        self.conn.execute_batch("PRAGMA user_version = 18;")?;
+        if from_version > 0 && from_version < 19 {
+            self.ensure_column("budgets", "period", "TEXT NOT NULL DEFAULT 'Monthly'")?;
+        }
+        self.conn.execute_batch("PRAGMA user_version = 19;")?;
         Ok(())
     }
 
@@ -783,6 +787,26 @@ impl Database {
                 enable_scraping INTEGER NOT NULL DEFAULT 1,
                 timeout_secs INTEGER NOT NULL DEFAULT 12,
                 updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS subscription_trackers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                cadence_days INTEGER NOT NULL DEFAULT 30,
+                next_renewal_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Active',
+                cancel_url TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                last_price TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sinking_funds (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                target_amount TEXT NOT NULL,
+                current_saved TEXT NOT NULL DEFAULT '0',
+                target_date TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'General',
+                linked_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL
             );
             ",
         )?;
@@ -2758,8 +2782,9 @@ impl Database {
 
     // Budgets
     pub fn list_budgets(&self) -> Result<Vec<BudgetStatus>> {
+        let _ = self.ensure_column("budgets", "period", "TEXT NOT NULL DEFAULT 'Monthly'");
         let mut stmt = self.conn.prepare(
-            "SELECT b.id, b.account_id, a.name, b.monthly_limit, b.rollover
+            "SELECT b.id, b.account_id, a.name, b.monthly_limit, b.rollover, COALESCE(b.period, 'Monthly')
              FROM budgets b JOIN accounts a ON a.id = b.account_id ORDER BY a.name ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2769,11 +2794,12 @@ impl Database {
                 r.get::<_, String>(2)?,
                 Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO),
                 r.get::<_, i32>(4)? != 0,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, acct_id, name, limit, rollover) = row?;
+            let (id, acct_id, name, limit, rollover, period) = row?;
             let mut sstmt = self.conn.prepare("SELECT amount FROM splits WHERE account_id = ?1")?;
             let actual: Decimal = sstmt
                 .query_map(params![&acct_id], |r| r.get::<_, String>(0))?
@@ -2785,7 +2811,7 @@ impl Database {
             let pct = if limit.is_zero() { 0.0 } else { ((actual.to_f64().unwrap_or(0.0) / limit.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0 };
             out.push(BudgetStatus {
                 id, account_id: acct_id, account_name: name, monthly_limit: limit,
-                rollover, actual_spent: actual.round_dp(2), remaining: rem, pct_used: pct,
+                rollover, period, actual_spent: actual.round_dp(2), remaining: rem, pct_used: pct,
             });
         }
         Ok(out)
@@ -3251,22 +3277,39 @@ impl Database {
             }
             let max_dev_ok = entries.iter().all(|e| {
                 let diff = (e.2 - avg_amt).abs();
-                diff <= (avg_amt * Decimal::new(20, 2)).max(Decimal::from(2))
+                diff <= (avg_amt * Decimal::new(45, 2)).max(Decimal::from(5))
             });
             if !max_dev_ok {
                 continue;
             }
 
             let last = entries.last().unwrap();
+            let prev_amt = if entries.len() >= 2 { Some(entries[entries.len() - 2].2) } else { None };
+            let (price_change_pct, price_hike_detected) = if let Some(prev) = prev_amt {
+                if prev > Decimal::ZERO {
+                    let pct = (((last.2 - prev) / prev) * Decimal::from(100))
+                        .round_dp(1)
+                        .to_f64()
+                        .unwrap_or(0.0);
+                    (Some(pct), last.2 > prev && pct >= 2.0)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
             let next_due = last.0 + Duration::days(cadence_days as i64);
             out.push(DetectedSubscription {
                 description: last.1.clone(),
-                estimated_amount: avg_amt,
+                estimated_amount: last.2,
                 cadence_days,
                 occurrences: entries.len(),
                 last_date: last.0.format("%Y-%m-%d").to_string(),
                 next_due_date: next_due.format("%Y-%m-%d").to_string(),
                 category: last.3.clone(),
+                previous_amount: prev_amt,
+                price_change_pct,
+                price_hike_detected,
             });
         }
         out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then_with(|| b.estimated_amount.cmp(&a.estimated_amount)));
@@ -5433,6 +5476,681 @@ impl Database {
         Ok(())
     }
 
+
+
+    // ===== v1.2.8 Core Methods =====
+
+    pub fn upsert_budget_with_period(
+        &self,
+        id: Option<&str>,
+        account_id: &str,
+        monthly_limit: Decimal,
+        rollover: bool,
+        period: &str,
+    ) -> Result<String> {
+        let _ = self.ensure_column("budgets", "period", "TEXT NOT NULL DEFAULT 'Monthly'");
+        let budget_id = self.upsert_budget(id, account_id, monthly_limit, rollover)?;
+        let clean_period = match period.trim() {
+            "Biweekly" | "Semimonthly" | "Monthly" => period.trim(),
+            _ => "Monthly",
+        };
+        self.conn.execute(
+            "UPDATE budgets SET period = ?1 WHERE id = ?2",
+            params![clean_period, &budget_id],
+        )?;
+        Ok(budget_id)
+    }
+
+    pub fn list_subscription_trackers(&self) -> Result<Vec<SubscriptionTracker>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, amount, cadence_days, next_renewal_date, status, cancel_url, notes, last_price
+             FROM subscription_trackers ORDER BY next_renewal_date ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let last_p: Option<String> = r.get(8)?;
+            Ok(SubscriptionTracker {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                amount: Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                cadence_days: r.get(3)?,
+                next_renewal_date: r.get(4)?,
+                status: r.get(5)?,
+                cancel_url: r.get(6)?,
+                notes: r.get(7)?,
+                last_price: last_p.and_then(|s| Decimal::from_str(&s).ok()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn upsert_subscription_tracker(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        amount: Decimal,
+        cadence_days: i32,
+        next_renewal_date: &str,
+        status: &str,
+        cancel_url: &str,
+        notes: &str,
+        last_price: Option<Decimal>,
+    ) -> Result<String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(LedgerError::InvalidInput("Subscription name cannot be empty.".into()));
+        }
+        let sid = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let clean_status = match status.trim() {
+            "Active" | "To Cancel" | "Canceled" => status.trim(),
+            _ => "Active",
+        };
+        let lp = last_price.map(|d| d.abs().round_dp(2).to_string());
+        self.conn.execute(
+            "INSERT INTO subscription_trackers (id, name, amount, cadence_days, next_renewal_date, status, cancel_url, notes, last_price)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               amount = excluded.amount,
+               cadence_days = excluded.cadence_days,
+               next_renewal_date = excluded.next_renewal_date,
+               status = excluded.status,
+               cancel_url = excluded.cancel_url,
+               notes = excluded.notes,
+               last_price = COALESCE(excluded.last_price, subscription_trackers.last_price)",
+            params![
+                sid, clean_name, amount.abs().round_dp(2).to_string(),
+                cadence_days.max(1), next_renewal_date.trim(), clean_status,
+                cancel_url.trim(), notes.trim(), lp
+            ],
+        )?;
+        Ok(sid)
+    }
+
+    pub fn delete_subscription_tracker(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM subscription_trackers WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    pub fn list_sinking_funds(&self) -> Result<Vec<SinkingFund>> {
+        let today = Utc::now().date_naive();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, target_amount, current_saved, target_date, category, linked_account_id
+             FROM sinking_funds ORDER BY target_date ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                Decimal::from_str(&r.get::<_, String>(2)?).unwrap_or(Decimal::ZERO),
+                Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO),
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, target, saved, target_date, category, linked_account_id) = row?;
+            let months_remaining = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d")
+                .map(|dt| (((dt - today).num_days().max(1) as f64) / 30.4375).ceil() as i32)
+                .unwrap_or(1)
+                .max(1);
+            let remaining = (target - saved).max(Decimal::ZERO);
+            let monthly_set_aside = (remaining / Decimal::from(months_remaining)).round_dp(2);
+            out.push(SinkingFund {
+                id, name, target_amount: target.round_dp(2), current_saved: saved.round_dp(2),
+                target_date, monthly_set_aside, months_remaining, category, linked_account_id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_sinking_fund(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        target_amount: Decimal,
+        current_saved: Decimal,
+        target_date: &str,
+        category: &str,
+        linked_account_id: Option<&str>,
+    ) -> Result<String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(LedgerError::InvalidInput("Sinking fund name cannot be empty.".into()));
+        }
+        let fid = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let linked = linked_account_id.map(str::trim).filter(|s| !s.is_empty());
+        self.conn.execute(
+            "INSERT INTO sinking_funds (id, name, target_amount, current_saved, target_date, category, linked_account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               target_amount = excluded.target_amount,
+               current_saved = excluded.current_saved,
+               target_date = excluded.target_date,
+               category = excluded.category,
+               linked_account_id = excluded.linked_account_id",
+            params![
+                fid, clean_name, target_amount.abs().round_dp(2).to_string(),
+                current_saved.max(Decimal::ZERO).round_dp(2).to_string(),
+                target_date.trim(), category.trim(), linked
+            ],
+        )?;
+        Ok(fid)
+    }
+
+    pub fn delete_sinking_fund(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM sinking_funds WHERE id = ?1", params![id.trim()])?;
+        Ok(())
+    }
+
+    fn account_direct_balance(&self, account_id: &str) -> Decimal {
+        let Ok(mut stmt) = self.conn.prepare("SELECT amount FROM splits WHERE account_id = ?1") else {
+            return Decimal::ZERO;
+        };
+        let Ok(rows) = stmt.query_map(params![account_id], |r| r.get::<_, String>(0)) else {
+            return Decimal::ZERO;
+        };
+        rows.flatten()
+            .filter_map(|s| Decimal::from_str(&s).ok())
+            .sum::<Decimal>()
+            .round_dp(2)
+    }
+
+    pub fn convert_to_base_currency(&self, amount: Decimal, currency: &str) -> Decimal {
+        let cur = currency.trim().to_uppercase();
+        if cur.is_empty() || cur == "USD" {
+            return amount.round_dp(2);
+        }
+        let rate: f64 = self.conn
+            .query_row("SELECT usd_rate FROM fx_rates WHERE UPPER(currency) = ?1", params![cur], |r| r.get(0))
+            .unwrap_or(1.0);
+        let rate_dec = Decimal::from_f64_retain(rate).unwrap_or(Decimal::ONE);
+        (amount * rate_dec).round_dp(2)
+    }
+
+    pub fn list_account_match_candidates(&self, account_id: &str, limit: usize) -> Result<Vec<LedgerAccountCandidate>> {
+        let lim = limit.clamp(10, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.date, t.description, s.amount, s.reconcile_state
+             FROM transactions t
+             INNER JOIN splits s ON s.transaction_id = t.id
+             WHERE s.account_id = ?1
+             ORDER BY t.date DESC, t.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id.trim(), lim], |r| {
+            Ok(LedgerAccountCandidate {
+                tx_id: r.get(0)?,
+                date: r.get(1)?,
+                description: r.get(2)?,
+                amount: Decimal::from_str(&r.get::<_, String>(3)?).unwrap_or(Decimal::ZERO).round_dp(2),
+                reconcile_state: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn import_receipt_to_ledger(
+        &self,
+        source_path: &Path,
+        receipts_dir: &Path,
+        account_id: &str,
+        category_account_id: &str,
+        date: &str,
+        merchant: &str,
+        amount: Decimal,
+        notes: &str,
+    ) -> Result<ReceiptAttachment> {
+        let amt = amount.abs().round_dp(2);
+        if amt <= Decimal::ZERO {
+            return Err(LedgerError::InvalidInput("Receipt amount must be greater than zero.".into()));
+        }
+        let desc = if merchant.trim().is_empty() { "Receipt Expense" } else { merchant.trim() };
+        let tx_id = Uuid::new_v4().to_string();
+        let tx = Transaction {
+            id: tx_id.clone(),
+            date: date.trim().to_string(),
+            description: desc.to_string(),
+            fitid: None,
+            splits: vec![
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: category_account_id.trim().to_string(),
+                    account_name: String::new(),
+                    amount: amt,
+                    memo: notes.trim().to_string(),
+                    reconcile_state: "N".to_string(),
+                },
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: account_id.trim().to_string(),
+                    account_name: String::new(),
+                    amount: -amt,
+                    memo: notes.trim().to_string(),
+                    reconcile_state: "N".to_string(),
+                },
+            ],
+        };
+        self.insert_transaction(&tx)?;
+        self.attach_receipt(&tx_id, source_path, receipts_dir, desc, &amt.to_string(), notes)
+    }
+
+    pub fn get_safe_to_spend(&self) -> Result<SafeToSpendSummary> {
+        let today = Utc::now().date_naive();
+        let month_prefix = today.format("%Y-%m").to_string();
+        let next_month = if today.month() == 12 {
+            NaiveDate::from_ymd_opt(today.year() + 1, 1, 1).unwrap()
+        } else {
+            NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1).unwrap()
+        };
+        let days_remaining = (next_month - today).num_days().max(1) as i32;
+
+        // Liquid cash accounts (Asset + Cash category)
+        let mut liquid_cash = Decimal::ZERO;
+        for a in self.list_accounts()? {
+            if a.account_type == AccountType::Asset && a.asset_category.eq_ignore_ascii_case("Cash") && !a.closed {
+                let bal = self.account_direct_balance(&a.id);
+                liquid_cash += self.convert_to_base_currency(bal, &a.currency);
+            }
+        }
+
+        // Current month income & spending
+        let mut monthly_income = Decimal::ZERO;
+        let mut spent_this_month = Decimal::ZERO;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.account_type, a.currency, s.amount
+                 FROM splits s
+                 JOIN transactions t ON t.id = s.transaction_id
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE t.date LIKE ?1",
+            )?;
+            let like_pat = format!("{month_prefix}%");
+            let rows = stmt.query_map(params![like_pat], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows.flatten() {
+                let amt = Decimal::from_str(&row.2).unwrap_or(Decimal::ZERO);
+                let usd = self.convert_to_base_currency(amt.abs(), &row.1);
+                if row.0 == "Income" {
+                    monthly_income += usd;
+                } else if row.0 == "Expense" {
+                    spent_this_month += usd;
+                }
+            }
+        }
+
+        // Upcoming 30-day recurring bills
+        let horizon = today + Duration::days(30);
+        let mut upcoming_bills_30d = Decimal::ZERO;
+        for b in self.list_recurring_bills()? {
+            if !b.is_income {
+                if let Ok(dt) = NaiveDate::parse_from_str(&b.next_due_date, "%Y-%m-%d") {
+                    if dt <= horizon {
+                        upcoming_bills_30d += b.amount.abs();
+                    }
+                }
+            }
+        }
+
+        let sinking_fund_monthly: Decimal = self.list_sinking_funds()?.iter().map(|f| f.monthly_set_aside).sum();
+        let committed_budgets: Decimal = self.list_budgets()?.iter().map(|b| b.monthly_limit).sum();
+
+        let base_pool = if monthly_income > Decimal::ZERO { monthly_income } else { liquid_cash };
+        let safe_monthly = (base_pool - upcoming_bills_30d - sinking_fund_monthly - spent_this_month)
+            .max(Decimal::ZERO)
+            .round_dp(2);
+        let safe_daily = (safe_monthly / Decimal::from(days_remaining)).round_dp(2);
+
+        // Average daily burn over last 90 days for Age of Money & Cash Runway
+        let cutoff_90 = (today - Duration::days(90)).format("%Y-%m-%d").to_string();
+        let spend_90: Decimal = {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.currency, s.amount
+                 FROM splits s
+                 JOIN transactions t ON t.id = s.transaction_id
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE a.account_type = 'Expense' AND t.date >= ?1",
+            )?;
+            let total: Decimal = stmt.query_map(params![cutoff_90], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+                .map(|(cur, amt_s)| {
+                    let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO).abs();
+                    self.convert_to_base_currency(amt, &cur)
+                })
+                .sum();
+            total
+        };
+        let avg_daily_burn = (spend_90 / Decimal::from(90)).to_f64().unwrap_or(0.0);
+        let liquid_f = liquid_cash.to_f64().unwrap_or(0.0).max(0.0);
+        let age_of_money_days = if avg_daily_burn > 0.01 {
+            (liquid_f / avg_daily_burn).round().min(999.0) as i32
+        } else {
+            0
+        };
+        let cash_runway_months = if avg_daily_burn > 0.01 {
+            ((liquid_f / (avg_daily_burn * 30.4375)) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        Ok(SafeToSpendSummary {
+            base_currency: "USD".to_string(),
+            liquid_cash: liquid_cash.round_dp(2),
+            monthly_income: monthly_income.round_dp(2),
+            upcoming_bills_30d: upcoming_bills_30d.round_dp(2),
+            sinking_fund_monthly: sinking_fund_monthly.round_dp(2),
+            committed_budgets: committed_budgets.round_dp(2),
+            spent_this_month: spent_this_month.round_dp(2),
+            safe_to_spend_monthly: safe_monthly,
+            safe_to_spend_daily: safe_daily,
+            days_remaining_in_month: days_remaining,
+            age_of_money_days,
+            cash_runway_months,
+        })
+    }
+
+    pub fn get_cash_flow_calendar(&self, year: i32, month: u32) -> Result<Vec<CalendarDay>> {
+        let first = NaiveDate::from_ymd_opt(year, month, 1)
+            .ok_or_else(|| LedgerError::InvalidInput("Invalid year/month".into()))?;
+        let next_month = if month == 12 {
+            NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+        } else {
+            NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+        };
+        let days_in_month = (next_month - first).num_days() as u32;
+
+        // Starting liquid cash balance
+        let mut running_bal = Decimal::ZERO;
+        for a in self.list_accounts()? {
+            if a.account_type == AccountType::Asset && a.asset_category.eq_ignore_ascii_case("Cash") && !a.closed {
+                let bal = self.account_direct_balance(&a.id);
+                running_bal += self.convert_to_base_currency(bal, &a.currency);
+            }
+        }
+
+        let bills = self.list_recurring_bills()?;
+        let mut out = Vec::with_capacity(days_in_month as usize);
+
+        for d in 1..=days_in_month {
+            let dt = NaiveDate::from_ymd_opt(year, month, d).unwrap();
+            let mut events = Vec::new();
+            let mut net = Decimal::ZERO;
+            for b in &bills {
+                let Ok(mut due) = NaiveDate::parse_from_str(&b.next_due_date, "%Y-%m-%d") else { continue };
+                let step = b.cadence_days.max(1) as i64;
+                // Project forward or backward to match dt
+                while due < dt {
+                    due += Duration::days(step);
+                }
+                while due > dt && (due - dt).num_days() >= step {
+                    due -= Duration::days(step);
+                }
+                if due == dt {
+                    let amt = b.amount.abs().round_dp(2);
+                    if b.is_income {
+                        net += amt;
+                    } else {
+                        net -= amt;
+                    }
+                    events.push(CalendarEvent {
+                        title: b.description.clone(),
+                        amount: amt,
+                        is_income: b.is_income,
+                        category: b.category.clone(),
+                        source: if b.is_income { "income".into() } else { "bill".into() },
+                    });
+                }
+            }
+            running_bal = (running_bal + net).round_dp(2);
+            out.push(CalendarDay {
+                date: dt.format("%Y-%m-%d").to_string(),
+                day: d,
+                events,
+                net_change: net.round_dp(2),
+                projected_balance: running_bal,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_merchant_analytics(&self, months: i64) -> Result<Vec<MerchantAnalytics>> {
+        let lookback_days = months.clamp(1, 36) * 31;
+        let cutoff = (Utc::now().date_naive() - Duration::days(lookback_days))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT t.date, t.description, s.amount, a.name, a.currency
+             FROM transactions t
+             JOIN splits s ON s.transaction_id = t.id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE a.account_type = 'Expense' AND t.date >= ?1
+             ORDER BY t.date ASC",
+        )?;
+
+        struct Acc {
+            display: String,
+            total: Decimal,
+            visits: usize,
+            last_date: String,
+            cats: HashMap<String, usize>,
+            months: HashMap<String, Decimal>,
+        }
+        let mut map: HashMap<String, Acc> = HashMap::new();
+
+        let rows = stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+
+        for row in rows.flatten() {
+            let (date, desc, amt_s, cat, cur) = row;
+            let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO).abs();
+            if amt <= Decimal::ZERO { continue; }
+            let usd = self.convert_to_base_currency(amt, &cur);
+            let clean = desc.trim();
+            if clean.is_empty() { continue; }
+            let key = clean.to_lowercase();
+            let ym = if date.len() >= 7 { date[..7].to_string() } else { date.clone() };
+            let entry = map.entry(key).or_insert_with(|| Acc {
+                display: clean.to_string(),
+                total: Decimal::ZERO,
+                visits: 0,
+                last_date: date.clone(),
+                cats: HashMap::new(),
+                months: HashMap::new(),
+            });
+            entry.total += usd;
+            entry.visits += 1;
+            if date > entry.last_date { entry.last_date = date; }
+            *entry.cats.entry(cat).or_insert(0) += 1;
+            *entry.months.entry(ym).or_insert(Decimal::ZERO) += usd;
+        }
+
+        let mut out: Vec<MerchantAnalytics> = map.into_values().map(|a| {
+            let top_cat = a.cats.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k).unwrap_or_default();
+            let mut trend: Vec<(String, Decimal)> = a.months.into_iter().map(|(m, v)| (m, v.round_dp(2))).collect();
+            trend.sort_by(|x, y| x.0.cmp(&y.0));
+            let avg = if a.visits > 0 { (a.total / Decimal::from(a.visits as i64)).round_dp(2) } else { Decimal::ZERO };
+            MerchantAnalytics {
+                merchant: a.display,
+                total_spent: a.total.round_dp(2),
+                visit_count: a.visits,
+                avg_ticket: avg,
+                top_category: top_cat,
+                last_date: a.last_date,
+                monthly_trend: trend,
+            }
+        }).collect();
+        out.sort_by(|a, b| b.total_spent.cmp(&a.total_spent));
+        out.truncate(50);
+        Ok(out)
+    }
+
+    pub fn get_household_summary(&self) -> Result<HouseholdSummary> {
+        let month_prefix = Utc::now().date_naive().format("%Y-%m").to_string();
+        let like_pat = format!("{month_prefix}%");
+        let mut by_owner: HashMap<String, HouseholdOwnerSummary> = HashMap::new();
+
+        for owner in ["Primary", "Spouse", "Joint"] {
+            by_owner.insert(owner.to_string(), HouseholdOwnerSummary {
+                owner: owner.to_string(),
+                assets: Decimal::ZERO,
+                liabilities: Decimal::ZERO,
+                net_worth: Decimal::ZERO,
+                monthly_income: Decimal::ZERO,
+                monthly_spend: Decimal::ZERO,
+                account_count: 0,
+            });
+        }
+
+        for a in self.list_accounts()? {
+            if a.closed { continue; }
+            let owner = if a.owner.trim().is_empty() { "Primary".to_string() } else { a.owner.trim().to_string() };
+            let entry = by_owner.entry(owner.clone()).or_insert_with(|| HouseholdOwnerSummary {
+                owner,
+                assets: Decimal::ZERO,
+                liabilities: Decimal::ZERO,
+                net_worth: Decimal::ZERO,
+                monthly_income: Decimal::ZERO,
+                monthly_spend: Decimal::ZERO,
+                account_count: 0,
+            });
+            entry.account_count += 1;
+            let bal = self.convert_to_base_currency(self.account_direct_balance(&a.id), &a.currency);
+            match a.account_type {
+                AccountType::Asset => entry.assets += bal,
+                AccountType::Liability => entry.liabilities += bal.abs(),
+                _ => {}
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(a.owner), ''), 'Primary'), a.account_type, a.currency, s.amount
+             FROM splits s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE t.date LIKE ?1 AND a.account_type IN ('Income', 'Expense')",
+        )?;
+        let rows = stmt.query_map(params![like_pat], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })?;
+        for row in rows.flatten() {
+            let amt = Decimal::from_str(&row.3).unwrap_or(Decimal::ZERO).abs();
+            let usd = self.convert_to_base_currency(amt, &row.2);
+            if let Some(entry) = by_owner.get_mut(&row.0) {
+                if row.1 == "Income" { entry.monthly_income += usd; }
+                else if row.1 == "Expense" { entry.monthly_spend += usd; }
+            }
+        }
+
+        let mut owners: Vec<HouseholdOwnerSummary> = by_owner.into_values().map(|mut o| {
+            o.assets = o.assets.round_dp(2);
+            o.liabilities = o.liabilities.round_dp(2);
+            o.net_worth = (o.assets - o.liabilities).round_dp(2);
+            o.monthly_income = o.monthly_income.round_dp(2);
+            o.monthly_spend = o.monthly_spend.round_dp(2);
+            o
+        }).collect();
+        owners.sort_by_key(|o| match o.owner.as_str() { "Primary" => 0, "Spouse" => 1, "Joint" => 2, _ => 3 });
+        let total_net_worth: Decimal = owners.iter().map(|o| o.net_worth).sum();
+        let shared_goals = self.list_goals().unwrap_or_default();
+
+        Ok(HouseholdSummary {
+            owners,
+            total_net_worth: total_net_worth.round_dp(2),
+            shared_goals,
+        })
+    }
+
+    pub fn compute_budget_health_audit(&self) -> Result<BudgetHealthAudit> {
+        let sts = self.get_safe_to_spend()?;
+        let budgets = self.list_budgets()?;
+        let subs = self.detect_subscriptions().unwrap_or_default();
+        let mut score = 80i32;
+        let mut strengths = Vec::new();
+        let mut warnings = Vec::new();
+        let mut recs = Vec::new();
+
+        if sts.safe_to_spend_monthly > Decimal::ZERO {
+            strengths.push(format!("Positive Safe-to-Spend buffer of ${} (${}/day remaining).", sts.safe_to_spend_monthly, sts.safe_to_spend_daily));
+        } else {
+            score -= 20;
+            warnings.push("Safe-to-Spend is at $0.00 after upcoming bills and sinking funds.".into());
+            recs.push("Trim discretionary spending or pause non-essential subscriptions for the rest of the month.".into());
+        }
+
+        if sts.cash_runway_months >= 6.0 {
+            score += 10;
+            strengths.push(format!("Strong cash runway of {:.1} months (Age of Money: {} days).", sts.cash_runway_months, sts.age_of_money_days));
+        } else if sts.cash_runway_months > 0.0 && sts.cash_runway_months < 3.0 {
+            score -= 10;
+            warnings.push(format!("Liquid cash runway is {:.1} months (under 3-month target).", sts.cash_runway_months));
+            recs.push("Direct surplus cash flow into an Emergency Reserve sinking fund.".into());
+        }
+
+        let over_budgets: Vec<&BudgetStatus> = budgets.iter().filter(|b| b.pct_used > 100.0).collect();
+        if over_budgets.is_empty() && !budgets.is_empty() {
+            score += 5;
+            strengths.push(format!("All {} tracked budget categories are within limits.", budgets.len()));
+        } else {
+            for b in over_budgets.iter().take(3) {
+                score -= 8;
+                warnings.push(format!("{} is at {:.0}% of its {} budget (${} / ${}).", b.account_name, b.pct_used, b.period, b.actual_spent, b.monthly_limit));
+            }
+            if !over_budgets.is_empty() {
+                recs.push("Rebalance over-budget categories or switch irregular expenses to Sinking Funds.".into());
+            }
+        }
+
+        let hikes: Vec<&DetectedSubscription> = subs.iter().filter(|s| s.price_hike_detected).collect();
+        if !hikes.is_empty() {
+            score -= 5;
+            for h in hikes.iter().take(2) {
+                warnings.push(format!("Subscription price hike detected on {} (+{:.1}%).", h.description, h.price_change_pct.unwrap_or(0.0)));
+            }
+            recs.push("Review flagged subscriptions in Budgets & Bills and mark unused ones To Cancel.".into());
+        }
+
+        if recs.is_empty() {
+            recs.push("Keep funding sinking funds automatically and review merchant trends monthly.".into());
+        }
+
+        score = score.clamp(10, 100);
+        let headline = if score >= 85 {
+            "Healthy Cash Flow & Disciplined Spending".to_string()
+        } else if score >= 65 {
+            "Solid Foundation with a Few Watch Items".to_string()
+        } else {
+            "Cash-Flow Pressure — Action Recommended".to_string()
+        };
+
+        Ok(BudgetHealthAudit {
+            score,
+            headline,
+            strengths,
+            warnings,
+            recommendations: recs,
+            used_ai: false,
+        })
+    }
+
 }
 
 #[cfg(test)]
@@ -6440,5 +7158,97 @@ mod v127_tests {
 
         db.delete_holding(&hs2[0].id).unwrap();
         assert!(db.list_holdings().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod v128_tests {
+    use super::*;
+
+    #[test]
+    fn v128_backlog_engines_work_offline_and_preserve_balance() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+
+        // Create cash, expense, and EUR account
+        db.upsert_account(&Account {
+            id: "chk_1".into(), parent_id: None, name: "Checking".into(),
+            account_type: AccountType::Asset, tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(), owner: "Primary".into(), is_liquid: true,
+            asset_category: "Cash".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+        db.upsert_account(&Account {
+            id: "exp_sub".into(), parent_id: None, name: "Streaming".into(),
+            account_type: AccountType::Expense, tax_bucket: TaxBucket::Exempt,
+            currency: "USD".into(), owner: "Joint".into(), is_liquid: false,
+            asset_category: "Other".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+
+        // Budget with Biweekly period
+        let bid = db.upsert_budget_with_period(None, "exp_sub", Decimal::from_str("100").unwrap(), true, "Biweekly").unwrap();
+        let budgets = db.list_budgets().unwrap();
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(budgets[0].id, bid);
+        assert_eq!(budgets[0].period, "Biweekly");
+
+        // Subscription tracker + Sinking fund
+        let sid = db.upsert_subscription_tracker(
+            None, "StreamBox", Decimal::from_str("19.99").unwrap(), 30, &today, "To Cancel", "https://example.com/cancel", "Review", Some(Decimal::from_str("14.99").unwrap())
+        ).unwrap();
+        assert_eq!(db.list_subscription_trackers().unwrap().len(), 1);
+        db.delete_subscription_tracker(&sid).unwrap();
+
+        let fid = db.upsert_sinking_fund(None, "Property Tax", Decimal::from_str("2400").unwrap(), Decimal::from_str("600").unwrap(), "2027-06-01", "Taxes", None).unwrap();
+        let funds = db.list_sinking_funds().unwrap();
+        assert_eq!(funds.len(), 1);
+        assert!(funds[0].monthly_set_aside > Decimal::ZERO);
+        db.delete_sinking_fund(&fid).unwrap();
+
+        // FX rate normalization
+        db.upsert_fx_rate("EUR", 1.10).unwrap();
+        assert_eq!(db.convert_to_base_currency(Decimal::from_str("100").unwrap(), "EUR"), Decimal::from_str("110.00").unwrap());
+
+        // Receipt import -> balanced double-entry transaction
+        let tmp_receipt = std::env::temp_dir().join("mimirwell_v128_test_receipt.txt");
+        std::fs::write(&tmp_receipt, b"Test Receipt $42.50").unwrap();
+        let tmp_dir = std::env::temp_dir().join("mimirwell_v128_receipts");
+        let rec = db.import_receipt_to_ledger(
+            &tmp_receipt,
+            &tmp_dir,
+            "chk_1",
+            "exp_sub",
+            &today,
+            "Coffee Roasters",
+            Decimal::from_str("42.50").unwrap(),
+            "Team coffee",
+        ).unwrap();
+        assert_eq!(rec.merchant, "Coffee Roasters");
+        let _ = std::fs::remove_file(&tmp_receipt);
+
+        // Verify SUM(splits) == 0
+        let sum_splits: Decimal = db.conn
+            .prepare("SELECT amount FROM splits").unwrap()
+            .query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .flatten()
+            .filter_map(|s| Decimal::from_str(&s).ok())
+            .sum();
+        assert_eq!(sum_splits, Decimal::ZERO);
+
+        // Safe-to-Spend, Calendar, Merchant Analytics, Household Summary, Budget Health Audit
+        let sts = db.get_safe_to_spend().unwrap();
+        assert_eq!(sts.base_currency, "USD");
+        let cal = db.get_cash_flow_calendar(2026, 12).unwrap();
+        assert_eq!(cal.len(), 31);
+        let merchants = db.get_merchant_analytics(12).unwrap();
+        assert_eq!(merchants.len(), 1);
+        assert_eq!(merchants[0].merchant, "Coffee Roasters");
+        let hh = db.get_household_summary().unwrap();
+        assert!(hh.owners.len() >= 3);
+        let audit = db.compute_budget_health_audit().unwrap();
+        assert!(audit.score >= 10 && audit.score <= 100);
+        let cands = db.list_account_match_candidates("chk_1", 50).unwrap();
+        assert_eq!(cands.len(), 1);
     }
 }
