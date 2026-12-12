@@ -1,34 +1,34 @@
-# MimirWell — Version `v1.2.5` Handoff & Context
+# MimirWell — Version `v1.2.6` Handoff & Context
 
-## 1. Current State (`v1.2.5`)
+## 1. Current State (`v1.2.6`)
 
-* **Status:** Compiles cleanly, `cargo test --workspace` passes (17/17), `npm --prefix ui run build` succeeds, Linux desktop bundles (`.deb`, `.rpm`, `.AppImage`) build cleanly via `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`, and `./target/release/mimirwell-cli --run-screener --digest --check-alerts` passes.
-* **Bug Fixes & Enhancements Included in `v1.2.5` (from `v1.2.4`):**
-  * **AI Settings Persistence Fix (`crates/mimirwell-core/src/db.rs`, `ui/src/components/AiSettingsPanel.tsx`):** Added `PRAGMA wal_checkpoint(PASSIVE)` to `Database::save_ai_config()`, surfaced load/save errors instead of swallowing them, added an `Unsaved Changes` indicator, verified round-trip persistence via `getAiConfig()` after save, and wired **Save & Test Connection** to persist settings before testing so configurations survive restarts.
-  * **QFX Categorization Progress, Timeout Protection & Confirm Lock (`crates/mimirwell-ai/src/provider.rs`, `crates/mimirwell-ai/src/categorizer.rs`, `ui/src/App.tsx`):** Added `AiClient::complete_json()` (passing `"format": "json"` and `"think": false` for Ollama reasoning models), added an automatic circuit breaker on LLM errors/timeouts to prevent multi-chunk stalls, chunked statement categorization (15 rows/batch on `import` rows only) with a live progress bar + **Cancel** button, and disabled **Confirm & Apply** while categorization is running.
-  * **Robust Offline Categorization & Standard Category Catalog (`crates/mimirwell-ai/src/categorizer.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `STANDARD_CATEGORIES` (33 curated Expense, Income, Investment, Asset, and Liability categories) exposed via `list_standard_categories`, expanded offline keyword heuristics, and added a 1-click **Offline Categorize** button (`force_offline = true`) in the **Review Statement Matches** modal.
-  * **Manual Category / Transfer Picker & Inline Account Creation in QFX Review (`ui/src/api.ts`, `ui/src/App.tsx`):** Added the missing category/override fields to `StatementImportDecision` in `api.ts`, added a per-row **Category / Transfer Account** selector in **Review Statement Matches** (existing categories, Asset/Liability transfers, standard categories), and added an inline **+ Create New Account / Transfer...** flow for creating target transfer accounts on apply.
-  * **Automatic Parent-Bucket Rollups (`crates/mimirwell-core/src/db.rs`):** Added `Database::ensure_parent_bucket()` and upgraded `find_or_create_category_account()` so auto-created categories/accounts automatically roll up under root parent buckets (`Expenses`, `Income`, `Investments`, `Assets`, `Liabilities`) while preserving `SUM(splits) == 0`.
-  * **Legacy Ollama Helper Refactor (`crates/mimirwell-ai/src/lib.rs`, `src-tauri/src/lib.rs`):** Routed `generate_stock_thesis`, `ask_wealth_assistant`, and `extract_receipt_details` through unified `AiClient` + persisted `ai_settings` (with `spawn_blocking` so SQLite mutex locks are never held across HTTP calls), retaining offline fallbacks and CLI-compatible wrapper signatures.
-  * **Unit Tests:** Added `v125_tests::auto_bucket_parent_rollups_and_transfer_creation_preserve_balance` in `crates/mimirwell-core/src/db.rs`.
-  * Bumped workspace and Tauri bundle versions to `1.2.5` (`Cargo.toml` and `src-tauri/tauri.conf.json`).
+* **Status:** Compiles cleanly with 0 warnings, `cargo test --workspace` passes (19/19), `npm --prefix ui run build` succeeds, Linux desktop bundles (`.deb`, `.rpm`, `.AppImage`) build cleanly via `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`, and `./target/release/mimirwell-cli --run-screener --digest --check-alerts` passes.
+* **Enhancements Included in `v1.2.6` (from `v1.2.5`):**
+  * **Schema Migration (`PRAGMA user_version = 18`, `crates/mimirwell-core/src/db.rs`):** Added idempotent `tickers`, `ticker_price_history`, and `quote_settings` tables.
+  * **QFX / Statement Importer Date Filter (`crates/mimirwell-core/src/io_ofx_csv.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `preview_statement_import_filtered()` with optional `date_from` / `date_to` filtering (reporting `filtered_out_count` before match/dedupe) and **All Dates / Last 3M / Last 6M / Last 9M / Custom** date-range controls in the Statement Import Wizard.
+  * **Cash Flow Register (All Accounts & Account View) Date Filter (`crates/mimirwell-core/src/db.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `get_account_register_filtered()` (preserving accurate running balances on single accounts while filtering emitted rows by `date_from` / `date_to`) and **All Dates / Last 3M / Last 6M / Last 9M / Custom** filter controls in **2. Cash & Flow**.
+  * **Holdings Ticker Database & Manual Pricing (`crates/mimirwell-core/src/db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/components/TickerQuotesPanel.tsx`, `ui/src/App.tsx`):** Added `list_tickers`, `upsert_ticker`, `set_ticker_manual_price`, `delete_ticker`, and `list_ticker_price_history` with per-ticker `manual_override` locks and auto-sync from existing holdings/snapshots, wired into **3. Portfolio & Alpha → Ticker DB & Quotes**.
+  * **Dynamic Investment Account Valuation (`crates/mimirwell-core/src/db.rs`):** Upgraded `get_account_tree()` and `list_holdings()` to join `tickers` dynamically (`shares * tickers.last_price` via `rust_decimal::Decimal`, falling back to `holdings.current_price`), keeping investment account rollups and net worth synchronized without mutating ledger splits (`SUM(splits) == 0`).
+  * **Multi-Provider API & Web-Scraping Quote Engine (`crates/mimirwell-market/src/quotes.rs`, `src-tauri/src/lib.rs`, `crates/mimirwell-cli/src/main.rs`, `ui/src/components/TickerQuotesPanel.tsx`):** Added persisted `quote_settings` (ordered provider fallback chain, optional API keys, timeout, and web-scraping toggle) supporting **Yahoo Finance API**, **Stooq CSV API**, **Finnhub**, **Twelve Data**, **Alpha Vantage**, and HTML scrapers for **Google Finance**, **MarketWatch**, and **Yahoo Finance**, plus live single-ticker **Test Quote** and async `refresh_quotes_report` (100% offline-safe).
+  * **Unit Tests:** Added `v126_tests::ticker_db_dynamic_valuation_and_date_filters_work_offline` (`db.rs`) and `quote_parser_tests::offline_parsers_extract_prices_cleanly` (`mimirwell-market/src/quotes.rs`).
+  * Bumped workspace and Tauri bundle versions to `1.2.6` (`Cargo.toml` and `src-tauri/tauri.conf.json`).
 
 ## 2. Database & Migration Constraints
 
 * **Default DB Path:** `~/.local/share/mimirwell/mimirwell.db`
-* **Schema Version:** `PRAGMA user_version = 17;` (no DDL changes from `v1.2.4`).
+* **Schema Version:** `PRAGMA user_version = 18;` (idempotent `CREATE TABLE IF NOT EXISTS` migrations from `< 18`).
 * **SQLite WAL Safety:** Close any running `mimirwell` process (`pkill -x mimirwell`) before upgrading RPM/DEB packages.
 * **Demo Data Policy:** Strictly opt-in via **6. Vault & Data Hub → Book Management → Load Demo Book**.
 
-## 3. Next Release Candidates (`v1.2.6+`)
+## 3. Next Release Candidates (`v1.2.7+`)
 
-* Live desktop QA on Fedora across `v1.2.5` fixes:
-  * AI settings persistence across close/reopen (`Save AI Settings` and `Save & Test Connection`).
-  * QFX import progress bar, **Cancel** button, **Confirm & Apply** lock during categorization, **Offline Categorize**, manual category/transfer dropdown, and inline **+ Create New Account / Transfer...**.
-  * Auto-bucketed parent rollups (`Expenses`, `Income`, `Investments`, `Assets`, `Liabilities`) in **2. Cash & Flow → Account Rollup**.
-  * Stock Thesis, Wealth Assistant, and Receipt Extraction routing through the configured `AiClient` provider (and falling back cleanly when offline).
+* Live desktop QA on Fedora across `v1.2.5`–`v1.2.6` flows:
+  * QFX importer date presets (`Last 3M`, `6M`, `9M`, custom range) + `filtered_out_count` reporting.
+  * Cash Flow All Accounts register date presets and custom date range.
+  * **3. Portfolio & Alpha → Ticker DB & Quotes**: manual price edits, Manual Lock protection, dynamic investment account rollup recalculation, provider fallback ordering, and Google Finance / API quote refreshes.
+  * `v1.2.5` AI settings persistence, QFX categorization progress/cancel/offline fallback, and parent-bucket rollups.
 * Optional `SQLCipher` file-level SQLite encryption toggle if full at-rest DB encryption is desired beyond the startup passphrase lock.
 
 ## 4. Build Host & Drive Sync
 
-* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.2.5/`.
+* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.2.6/`.

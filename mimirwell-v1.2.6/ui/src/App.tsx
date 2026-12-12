@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AiSettingsPanel } from './components/AiSettingsPanel';
+import { TickerQuotesPanel } from './components/TickerQuotesPanel';
 import { AiCategorizeModal } from './components/AiCategorizeModal';
 import { CustomDashboardPanel } from './components/CustomDashboardPanel';
 import {
@@ -142,7 +143,35 @@ export default function App() {
   const [debtLinkedAcct, setDebtLinkedAcct] = useState('');
   const [forecast, setForecast] = useState<CashflowForecastPoint[]>([]);
 
-  const [portTab, setPortTab] = useState<'screener' | 'holdings' | 'allocation' | 'taxlots' | 'watchlist' | 'simulator'>('screener');
+  const [portTab, setPortTab] = useState<'screener' | 'holdings' | 'tickers' | 'allocation' | 'taxlots' | 'watchlist' | 'simulator'>('screener');
+  const [regDatePreset, setRegDatePreset] = useState<'all' | '3m' | '6m' | '9m' | 'custom'>('all');
+  const [regDateFrom, setRegDateFrom] = useState('');
+  const [regDateTo, setRegDateTo] = useState('');
+  const [stmtDatePreset, setStmtDatePreset] = useState<'all' | '3m' | '6m' | '9m' | 'custom'>('all');
+  const [stmtDateFrom, setStmtDateFrom] = useState('');
+  const [stmtDateTo, setStmtDateTo] = useState('');
+
+  const computeMonthsAgoIso = (months: number) => {
+    const d = new Date();
+    d.setMonth(d.getMonth() - months);
+    return d.toISOString().slice(0, 10);
+  };
+  const applyRegDatePreset = (preset: 'all' | '3m' | '6m' | '9m' | 'custom') => {
+    setRegDatePreset(preset);
+    const today = new Date().toISOString().slice(0, 10);
+    if (preset === 'all') { setRegDateFrom(''); setRegDateTo(''); }
+    else if (preset === '3m') { setRegDateFrom(computeMonthsAgoIso(3)); setRegDateTo(today); }
+    else if (preset === '6m') { setRegDateFrom(computeMonthsAgoIso(6)); setRegDateTo(today); }
+    else if (preset === '9m') { setRegDateFrom(computeMonthsAgoIso(9)); setRegDateTo(today); }
+  };
+  const applyStmtDatePreset = (preset: 'all' | '3m' | '6m' | '9m' | 'custom') => {
+    setStmtDatePreset(preset);
+    const today = new Date().toISOString().slice(0, 10);
+    if (preset === 'all') { setStmtDateFrom(''); setStmtDateTo(''); }
+    else if (preset === '3m') { setStmtDateFrom(computeMonthsAgoIso(3)); setStmtDateTo(today); }
+    else if (preset === '6m') { setStmtDateFrom(computeMonthsAgoIso(6)); setStmtDateTo(today); }
+    else if (preset === '9m') { setStmtDateFrom(computeMonthsAgoIso(9)); setStmtDateTo(today); }
+  };
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
   const [screener, setScreener] = useState<ScreenerResult[]>([]);
@@ -317,7 +346,7 @@ export default function App() {
   useEffect(() => { api.isVaultLocked().then(setVaultLocked).catch(() => {}); }, []);
   useEffect(() => { refreshAll(); }, [ownerFilter]);
   const loadRegister = () => {
-    api.getAccountRegister(selectedAcctId, includeSubAccts, search).then(setRegisterRows).catch(() => {});
+    api.getAccountRegister(selectedAcctId, includeSubAccts, search, regDateFrom || null, regDateTo || null).then(setRegisterRows).catch(() => {});
   };
   useEffect(() => {
     loadRegister();
@@ -912,6 +941,37 @@ export default function App() {
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12, padding: '6px 10px', borderRadius: 8, background: 'rgba(148, 163, 184, 0.08)' }}>
+                    <span style={{ fontSize: 12, color: 'var(--muted)', marginRight: 4 }}>Date Range:</span>
+                    {(['all', '3m', '6m', '9m', 'custom'] as const).map((p) => (
+                      <button
+                        key={p}
+                        className={`btn btn-sm ${regDatePreset === p ? 'btn-primary' : ''}`}
+                        onClick={() => applyRegDatePreset(p)}
+                      >
+                        {p === 'all' ? 'All Dates' : p === '3m' ? 'Last 3M' : p === '6m' ? 'Last 6M' : p === '9m' ? 'Last 9M' : 'Custom'}
+                      </button>
+                    ))}
+                    <input
+                      type="date"
+                      value={regDateFrom}
+                      onChange={(e) => { setRegDatePreset('custom'); setRegDateFrom(e.target.value); }}
+                      style={{ width: 138 }}
+                      title="Start Date"
+                    />
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>to</span>
+                    <input
+                      type="date"
+                      value={regDateTo}
+                      onChange={(e) => { setRegDatePreset('custom'); setRegDateTo(e.target.value); }}
+                      style={{ width: 138 }}
+                      title="End Date"
+                    />
+                    {(regDateFrom || regDateTo) && (
+                      <button className="btn btn-sm" onClick={() => applyRegDatePreset('all')}>Clear</button>
+                    )}
                   </div>
 
                   {selectedNode && confirmDeleteId === selectedNode.account.id && (
@@ -2043,7 +2103,7 @@ export default function App() {
             <div className="header-row">
               <h1>Portfolio &amp; Alpha</h1>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn" onClick={() => api.updateQuotes('yahoo').then((m) => { notify(m); refreshAll(); })}>Sync Live Quotes</button>
+                <button className="btn" onClick={() => api.updateQuotes('auto').then((m) => { notify(m); refreshAll(); }).catch((e) => notify(`${e}`))}>Sync Live Quotes</button>
                 <button className="btn btn-primary" onClick={async () => { setScreener(await api.runScreener()); notify('Screener refreshed.'); }}>Run Screener</button>
               </div>
             </div>
@@ -2060,6 +2120,7 @@ export default function App() {
             <div className="subtabs">
               <button className={`btn ${portTab === 'screener' ? 'btn-primary' : ''}`} onClick={() => setPortTab('screener')}>Screener &amp; AI Dossier</button>
               <button className={`btn ${portTab === 'holdings' ? 'btn-primary' : ''}`} onClick={() => setPortTab('holdings')}>Holdings &amp; Fees</button>
+              <button className={`btn ${portTab === 'tickers' ? 'btn-primary' : ''}`} onClick={() => setPortTab('tickers')}>Ticker DB &amp; Quotes</button>
               <button className={`btn ${portTab === 'allocation' ? 'btn-primary' : ''}`} onClick={() => setPortTab('allocation')}>Allocation &amp; Rebalance</button>
               <button className={`btn ${portTab === 'taxlots' ? 'btn-primary' : ''}`} onClick={() => setPortTab('taxlots')}>Tax Lots &amp; Gains ({taxLots.length})</button>
               <button className={`btn ${portTab === 'watchlist' ? 'btn-primary' : ''}`} onClick={() => setPortTab('watchlist')}>Watchlist &amp; Alerts</button>
@@ -2155,6 +2216,10 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
+            )}
+
+            {portTab === 'tickers' && (
+              <TickerQuotesPanel notify={notify} onPricesUpdated={refreshAll} />
             )}
 
             {portTab === 'allocation' && analytics && (
@@ -2886,6 +2951,36 @@ export default function App() {
                             </select>
                           </label>
                         </div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10, padding: '8px 10px', borderRadius: 8, background: 'rgba(148, 163, 184, 0.08)' }}>
+                          <span style={{ fontSize: 12, color: 'var(--muted)', marginRight: 4 }}>Import Date Filter:</span>
+                          {(['all', '3m', '6m', '9m', 'custom'] as const).map((p) => (
+                            <button
+                              key={p}
+                              className={`btn btn-sm ${stmtDatePreset === p ? 'btn-primary' : ''}`}
+                              onClick={() => applyStmtDatePreset(p)}
+                            >
+                              {p === 'all' ? 'All Dates' : p === '3m' ? 'Last 3M' : p === '6m' ? 'Last 6M' : p === '9m' ? 'Last 9M' : 'Custom'}
+                            </button>
+                          ))}
+                          <input
+                            type="date"
+                            value={stmtDateFrom}
+                            onChange={(e) => { setStmtDatePreset('custom'); setStmtDateFrom(e.target.value); }}
+                            style={{ width: 138 }}
+                            title="Import From Date"
+                          />
+                          <span style={{ fontSize: 12, color: 'var(--muted)' }}>to</span>
+                          <input
+                            type="date"
+                            value={stmtDateTo}
+                            onChange={(e) => { setStmtDatePreset('custom'); setStmtDateTo(e.target.value); }}
+                            style={{ width: 138 }}
+                            title="Import To Date"
+                          />
+                          {(stmtDateFrom || stmtDateTo) && (
+                            <button className="btn btn-sm" onClick={() => applyStmtDatePreset('all')}>Clear</button>
+                          )}
+                        </div>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                           <button className="btn btn-primary" disabled={flatAccts.length === 0 || stmtImportBusy} onClick={async () => {
                             if (!stmtPath.trim() || !activeTarget || !activeOffset) {
@@ -2895,9 +2990,16 @@ export default function App() {
                             setStmtImportBusy(true);
                             try {
                               const isCsv = stmtPath.toLowerCase().endsWith('.csv');
-                              const preview = await api.previewStatementImport(stmtPath, activeTarget, isCsv ? csvMap : null);
+                              const preview = await api.previewStatementImport(
+                                stmtPath,
+                                activeTarget,
+                                isCsv ? csvMap : null,
+                                stmtDateFrom || null,
+                                stmtDateTo || null,
+                              );
                               if (preview.total_rows === 0) {
-                                notify(`No transactions found in ${preview.file_name}.`);
+                                const filtNote = preview.filtered_out_count ? ` (${preview.filtered_out_count} excluded by date filter)` : '';
+                                notify(`No transactions found in ${preview.file_name}${filtNote}.`);
                               } else {
                                 const initActions: Record<number, 'import' | 'match' | 'skip'> = {};
                                 preview.candidates.forEach((c) => {

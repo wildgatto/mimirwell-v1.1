@@ -2039,7 +2039,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mimirwell"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "chrono",
  "mimirwell-ai",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-ai"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "mimirwell-core",
  "serde",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-cli"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "clap",
  "mimirwell-core",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-core"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-market"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "chrono",
  "mimirwell-core",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-planner"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
 ]

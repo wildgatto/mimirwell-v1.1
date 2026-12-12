@@ -2210,7 +2210,7 @@ impl Database {
         } else {
             cfg.providers.iter().map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect()
         };
-        let pjson = serde_json::to_string(&providers).unwrap_or_else(|_| "["yahoo","stooq","google_finance"]".into());
+        let pjson = serde_json::to_string(&providers).unwrap_or_else(|_| r#"["yahoo","stooq","google_finance"]"#.into());
         let timeout = cfg.timeout_secs.clamp(3, 60);
         let now_iso = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -5982,7 +5982,7 @@ mod v126_tests {
             id: "inv_dyn".into(),
             parent_id: None,
             name: "Brokerage Core".into(),
-            account_type: AccountType::Investment,
+            account_type: AccountType::Asset,
             currency: "USD".into(),
             tax_bucket: TaxBucket::Taxable,
             owner: "Joint".into(),
@@ -6057,14 +6057,26 @@ mod v126_tests {
             closed: false,
             beneficiary: String::new(),
         }).unwrap();
-        db.insert_transaction("2026-01-15", "Early Shop", None, &[
-            SplitInput { account_id: "exp_dt".into(), amount: Decimal::from(50), memo: "".into() },
-            SplitInput { account_id: "chk_dt".into(), amount: Decimal::from(-50), memo: "".into() },
-        ]).unwrap();
-        db.insert_transaction("2026-09-20", "Recent Shop", None, &[
-            SplitInput { account_id: "exp_dt".into(), amount: Decimal::from(80), memo: "".into() },
-            SplitInput { account_id: "chk_dt".into(), amount: Decimal::from(-80), memo: "".into() },
-        ]).unwrap();
+        db.insert_transaction(&Transaction {
+            id: "tx_dt_1".into(),
+            date: "2026-01-15".into(),
+            description: "Early Shop".into(),
+            fitid: None,
+            splits: vec![
+                Split { id: "sp_dt_1".into(), transaction_id: "tx_dt_1".into(), account_id: "exp_dt".into(), account_name: String::new(), amount: Decimal::from(50), memo: String::new(), reconcile_state: "n".into() },
+                Split { id: "sp_dt_2".into(), transaction_id: "tx_dt_1".into(), account_id: "chk_dt".into(), account_name: String::new(), amount: Decimal::from(-50), memo: String::new(), reconcile_state: "n".into() },
+            ],
+        }).unwrap();
+        db.insert_transaction(&Transaction {
+            id: "tx_dt_2".into(),
+            date: "2026-09-20".into(),
+            description: "Recent Shop".into(),
+            fitid: None,
+            splits: vec![
+                Split { id: "sp_dt_3".into(), transaction_id: "tx_dt_2".into(), account_id: "exp_dt".into(), account_name: String::new(), amount: Decimal::from(80), memo: String::new(), reconcile_state: "n".into() },
+                Split { id: "sp_dt_4".into(), transaction_id: "tx_dt_2".into(), account_id: "chk_dt".into(), account_name: String::new(), amount: Decimal::from(-80), memo: String::new(), reconcile_state: "n".into() },
+            ],
+        }).unwrap();
 
         let filtered = db.get_account_register_filtered(None, true, None, Some("2026-06-01"), Some("2026-12-31")).unwrap();
         assert_eq!(filtered.len(), 1);

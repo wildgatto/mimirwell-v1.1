@@ -225,6 +225,7 @@ export interface StatementImportCandidate {
 }
 
 export interface StatementImportPreview {
+  filtered_out_count?: number;
   detected_account?: OfxAccountMetadata | null;
   file_name: string;
   format: string;
@@ -603,13 +604,73 @@ export interface DashboardRecord {
   widgets: DashboardWidgetRecord[];
 }
 
+
+export interface TickerRecord {
+  symbol: string;
+  name: string;
+  exchange: string;
+  asset_class: string;
+  sector: string;
+  currency: string;
+  last_price: string;
+  prev_close: string;
+  price_source: string;
+  manual_override: boolean;
+  updated_at: string;
+}
+
+export interface TickerPricePoint {
+  symbol: string;
+  as_of_date: string;
+  price: string;
+  source: string;
+}
+
+export interface QuoteSettings {
+  providers: string[];
+  finnhub_api_key: string;
+  alpha_vantage_api_key: string;
+  twelve_data_api_key: string;
+  enable_scraping: boolean;
+  timeout_secs: number;
+  updated_at: string;
+}
+
+export interface QuoteFetchResult {
+  symbol: string;
+  price: string | null;
+  source: string;
+  status: string;
+  error: string | null;
+}
+
+export interface QuoteRefreshReport {
+  total_tickers: number;
+  updated_count: number;
+  skipped_manual_count: number;
+  failed_count: number;
+  results: QuoteFetchResult[];
+}
+
 export const api = {
   getCommandCenter: (ownerFilter: string) => invoke<CommandCenterSummary>('get_command_center', { ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
   getAccountTree: (includeHidden = false, ownerFilter = 'All') => invoke<AccountTreeNode[]>('get_account_tree', { includeHidden, ownerFilter: ownerFilter === 'All' ? null : ownerFilter }),
   deleteAccount: (accountId: string, deleteTransactions = false) => invoke<string>('delete_account', { accountId, deleteTransactions }),
   listTransactions: (accountId: string | null, includeSubaccounts: boolean, search: string) => invoke<Transaction[]>('list_transactions', { accountId, includeSubaccounts, search: search || null }),
-  getAccountRegister: (accountId: string | null, includeSubaccounts: boolean, search: string) =>
-    invoke<RegisterRow[]>('get_account_register', { accountId, includeSubaccounts, search: search || null }),
+  getAccountRegister: (
+    accountId: string | null,
+    includeSubaccounts: boolean,
+    search: string,
+    dateFrom?: string | null,
+    dateTo?: string | null,
+  ) =>
+    invoke<RegisterRow[]>('get_account_register', {
+      accountId,
+      includeSubaccounts,
+      search: search || null,
+      dateFrom: dateFrom || null,
+      dateTo: dateTo || null,
+    }),
   createTransaction: (date: string, description: string, splits: SplitInput[]) =>
     invoke<string>('create_transaction', { date, description, splits }),
   updateTransaction: (id: string, date: string, description: string, fitid: string | null, splits: SplitInput[]) =>
@@ -707,8 +768,20 @@ export const api = {
   syncSimpleFinNow: (daysBack: number) => invoke<{ message: string }>('sync_simplefin_now', { daysBack }),
   importGnuCash: (path: string, skipHidden: boolean, skipClosed: boolean) => invoke<{ message: string }>('import_gnucash', { path, skipHidden, skipClosed }),
   importStatement: (path: string, targetAccountId: string, offsetAccountId: string) => invoke<string>('import_statement', { path, targetAccountId, offsetAccountId }),
-  previewStatementImport: (path: string, targetAccountId: string, csvMapping: CsvColumnMapping | null) =>
-    invoke<StatementImportPreview>('preview_statement_import', { path, targetAccountId, csvMapping }),
+  previewStatementImport: (
+    path: string,
+    targetAccountId: string,
+    csvMapping: CsvColumnMapping | null,
+    dateFrom?: string | null,
+    dateTo?: string | null,
+  ) =>
+    invoke<StatementImportPreview>('preview_statement_import', {
+      path,
+      targetAccountId,
+      csvMapping,
+      dateFrom: dateFrom || null,
+      dateTo: dateTo || null,
+    }),
   commitStatementImport: (targetAccountId: string, offsetAccountId: string, decisions: StatementImportDecision[]) =>
     invoke<StatementImportCommitResult>('commit_statement_import', { targetAccountId, offsetAccountId, decisions }),
   clearDatabase: () => invoke<string>('clear_database'),
@@ -719,6 +792,26 @@ export const api = {
   exportCsv: (path: string) => invoke<string>('export_csv', { path }),
   runBackup: (dir: string) => invoke<string>('run_backup', { dir }),
   updateQuotes: (provider: string) => invoke<string>('update_quotes', { provider }),
+  listTickers: () => invoke<TickerRecord[]>('list_tickers'),
+  upsertTicker: (ticker: TickerRecord) => invoke<TickerRecord>('upsert_ticker', { ticker }),
+  setTickerManualPrice: (symbol: string, price: string, manualOverride: boolean) =>
+    invoke<TickerRecord>('set_ticker_manual_price', { symbol, price, manualOverride }),
+  deleteTicker: (symbol: string) => invoke<void>('delete_ticker', { symbol }),
+  listTickerPriceHistory: (symbol: string, limit?: number) =>
+    invoke<TickerPricePoint[]>('list_ticker_price_history', { symbol, limit: limit ?? 60 }),
+  getQuoteSettings: () => invoke<QuoteSettings>('get_quote_settings'),
+  saveQuoteSettings: (settings: QuoteSettings) => invoke<QuoteSettings>('save_quote_settings', { settings }),
+  testSingleQuote: (symbol: string, exchange?: string | null, settingsOverride?: QuoteSettings | null) =>
+    invoke<QuoteFetchResult>('test_single_quote', {
+      symbol,
+      exchange: exchange || null,
+      settingsOverride: settingsOverride || null,
+    }),
+  refreshQuotesReport: (providerOverride?: string | null, respectManualOverride?: boolean) =>
+    invoke<QuoteRefreshReport>('refresh_quotes_report', {
+      providerOverride: providerOverride || null,
+      respectManualOverride: respectManualOverride ?? true,
+    }),
   pickFile: async (title: string) => { const res = await open({ title, multiple: false }); return typeof res === 'string' ? res : null; },
   pickFolder: async (title: string) => { const res = await open({ title, directory: true, multiple: false }); return typeof res === 'string' ? res : null; },
   saveFile: async (title: string, defaultPath: string) => (await save({ title, defaultPath })) ?? null,

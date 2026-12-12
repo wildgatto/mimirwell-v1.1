@@ -8,8 +8,8 @@ use mimirwell_core::{
     RecurringBill, SavingsGoal, ScreenerResult, WatchlistItem,
 };
 use mimirwell_market::{
-    compute_portfolio_analytics, refresh_portfolio_quotes, run_quantitative_screener,
-    simulate_pre_trade, PortfolioAnalytics, PreTradeRequest, PreTradeSimulation, QuoteProvider,
+    compute_portfolio_analytics, run_quantitative_screener,
+    simulate_pre_trade, PortfolioAnalytics, PreTradeRequest, PreTradeSimulation,
     ScreenerWeights,
 };
 use mimirwell_planner::{
