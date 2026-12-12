@@ -1,36 +1,30 @@
-# MimirWell — Version `v1.2.0` Handoff & Context
+# MimirWell — Version `v1.2.1` Handoff & Context
 
-## 1. Current State (`v1.2.0`)
+## 1. Current State (`v1.2.1`)
 
-* **Status:** Compiles cleanly, `cargo test --workspace` passes (11/11), `npm --prefix ui run build` succeeds, Linux desktop bundles (`.deb`, `.rpm`, `.AppImage`) build cleanly via `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`, and `./target/release/mimirwell-cli --run-screener --digest` passes.
-* **Bug Fixes Included in `v1.2.0`:**
-  * **Guided Statement & Book Import Wizard (`crates/mimirwell-core/src/io_ofx_csv.rs`, `db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Removed `Step 1 —`, `Step 2 —`, and `Step 3 —` prefixes in **6. Vault & Data Hub**. Added `preview_statement_import()` and `commit_statement_import()` across `.qfx`, `.ofx`, `.qif`, and `.csv` statements to detect exact `FITID` duplicates and potential matches (±4 days, exact amount on target account), presenting a **Review Statement Matches** modal with per-row actions (`Import as New`, `Accept Match & Clear (C)`, `Skip`) and quick presets before committing.
-* **Tier 2 Features Shipped in `v1.2.0` (from `v1.1.9`):**
-  * **Schema Migration (`PRAGMA user_version = 15`, `crates/mimirwell-core/src/db.rs`):** Added `tax_lots` table (in-place `CREATE TABLE IF NOT EXISTS` migration from `< 15`).
-  * **Tax-Lot Tracking & Realized Gains (`db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Added `add_tax_lot`, `delete_tax_lot`, `list_tax_lots`, `dispose_tax_lots` (FIFO / LIFO / Specific ID with >365-day long-term vs. short-term gain classification), and `list_lot_disposals`, wired into **3. Portfolio & Alpha → Tax Lots & Gains**.
-  * **Time-Weighted (TWR), Money-Weighted (MWR/IRR) & Sector Breakdown (`crates/mimirwell-market/src/analytics.rs`, `ui/src/App.tsx`):** Extended `PortfolioAnalytics` with sub-period chained `twr_pct`, XIRR bisection `mwr_irr_pct`, `sector_breakdown`, and exact `rebalance_delta_usd`.
-  * **Tax & Financial Statements Exporter (`crates/mimirwell-core/src/reports.rs`, `src-tauri/src/lib.rs`, `ui/src/App.tsx`):** Added `export_financial_report()` generating printable HTML and CSV exports for **Net Worth Statement**, **Income & Expense P&L**, and **Annual Tax Summary** (Dividends, Interest, Short-/Long-Term Realized Gains) in **6. Vault & Data Hub**.
-  * **Automated Daily Net Worth Snapshots (`db.rs`, `src-tauri/src/lib.rs`, `crates/mimirwell-cli/src/main.rs`):** Added idempotent `record_daily_net_worth_snapshot()` invoked on desktop startup, during `mimirwell-cli --backup-dir`, and manually from **6. Vault & Data Hub**.
-  * **Interactive Cash Flow Sankey & Period-over-Period Compare (`db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/App.tsx`):** Added `get_cash_flow_sankey(months)` and `get_period_comparison(mode)` (`mom` / `yoy`), wired into **2. Cash & Flow → Sankey & Compare** with a zero-dependency SVG Sankey and click-to-drilldown register navigation.
-  * **Historical Cohort Backtesting & Plan A vs. Plan B (`crates/mimirwell-planner/src/lib.rs`, `src-tauri/src/lib.rs`, `ui/src/App.tsx`):** Added 1928–2025 rolling 30-year 60/40 cohort backtesting, configurable withdrawal sequencing (`taxable_first`, `pro_rata`, `traditional_first`), dynamic spending guardrails (-10% / +5%), and side-by-side **Plan A vs. Plan B** comparison in **5. Retirement & Tax**.
-  * **Zero-Based / Envelope Budget Mode (`db.rs`, `models.rs`, `src-tauri/src/lib.rs`, `ui/src/App.tsx`):** Added `set_budget_mode("flexible" | "envelope")` and `get_envelope_budget_summary()` with **Ready to Assign**, rollover carry-forward, and per-envelope available balances in **2. Cash & Flow → Budgets & Bills**.
-  * **Unit Tests:** Added `test_statement_preview_match_and_commit` (`io_ofx_csv.rs`), `v120_tests::tax_lots_snapshots_sankey_and_envelopes_work_offline` (`db.rs`), and `v120_planner_tests::historical_backtest_and_scenario_compare_run_cleanly` (`mimirwell-planner`).
-  * Bumped workspace and Tauri bundle versions to `1.2.0` (`Cargo.toml` and `src-tauri/tauri.conf.json`).
+* **Status:** Focused bug-fix release on top of `v1.2.0`. Compiles cleanly, `cargo test --workspace` passes (11/11), `npm --prefix ui run build` succeeds, Linux desktop bundles (`.deb`, `.rpm`, `.AppImage`) build cleanly via `APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`, and `./target/release/mimirwell-cli --run-screener --digest` passes.
+* **Bug Fixes Included in `v1.2.1` (from `v1.2.0`):**
+  * **Unbounded Statement Match Detection (`crates/mimirwell-core/src/db.rs`, `io_ofx_csv.rs`):** Added `Database::list_account_transactions_for_matching()` and `Database::list_all_fitids()` so `preview_statement_import()` checks all historical transactions on the target account and all global `FITID`s (fixing the `LIMIT 300` cap in `list_transactions()` that caused missed matches on large `.ofx`/`.qfx`/`.csv` statements).
+  * **Batched Single-Transaction Statement Commit & Error Surfacing (`db.rs`, `io_ofx_csv.rs`, `models.rs`, `ui/src/api.ts`, `ui/src/App.tsx`):** Replaced per-row commits and silent `.is_ok()` swallowing with `Database::commit_statement_decisions_batch()`, executing 1,000+ row imports inside a single SQLite transaction, preserving explicit user `Import as New` overrides cleanly, and returning `failed` + `first_error` directly to the UI.
+  * **OFX XML Entity Unescaping (`io_ofx_csv.rs`):** Added `unescape_ofx_xml()` for `NAME` and `MEMO` fields (fixing `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#39;` in bank statements).
+  * **Review Modal UX & Toast Layering (`ui/src/App.tsx`, `ui/src/styles.css`):** Clarified **Set Row Actions** presets (`Recommended`, `New Only`, `Mark All as New`, `Skip All`) with inline status feedback inside the modal, added busy state (`Importing...`) on **Confirm & Apply**, and raised `.toast` `z-index` to `2000` so notifications never hide behind modals.
+  * Bumped workspace and Tauri bundle versions to `1.2.1` (`Cargo.toml` and `src-tauri/tauri.conf.json`).
+* **Previously Shipped in `v1.2.0`:** Guided Statement Import Wizard match-review dialog + all 7 Tier 2 features (`PRAGMA user_version = 15`, Tax-Lot Tracking & Realized Gains, TWR/MWR IRR & Sector Breakdown, Printable HTML/CSV Financial & Tax Exporters, Automated Daily Net Worth Snapshots, Interactive Cash Flow Sankey & MoM/YoY Compare, Historical 1928–2025 Cohort Backtester & Plan A vs. Plan B, and Zero-Based/Envelope Budget Mode).
 
 ## 2. Database & Migration Constraints
 
 * **Default DB Path:** `~/.local/share/mimirwell/mimirwell.db`
-* **Schema Version:** `PRAGMA user_version = 15;` (in-place `ALTER TABLE` and `CREATE TABLE IF NOT EXISTS` migrations from `< 15`).
+* **Schema Version:** `PRAGMA user_version = 15;` (no DDL changes from `v1.2.0`).
 * **SQLite WAL Safety:** Close any running `mimirwell` process (`pkill -x mimirwell`) before upgrading RPM/DEB packages.
 * **Demo Data Policy:** Strictly opt-in via **6. Vault & Data Hub → Book Management → Load Demo Book**.
 
-## 3. Prioritized Product Backlog (`v1.2.1+`)
+## 3. Prioritized Product Backlog (`v1.2.2+`)
 
 **Bugs**
 
-* *(None open — add newly discovered bugs here before starting Tier 3 work.)*
+* *(None open — log any findings from `v1.2.1` live testing here before starting Tier 3 work.)*
 
-### Tier 3 — Planning Calculators, Local Vault & Polish (`v1.2.1+` Targets)
+### Tier 3 — Planning Calculators, Local Vault & Polish (`v1.2.2+` Targets)
 
 1. **SimpleFIN Account Mapping UI (`6. Vault & Data Hub`):** Account-matching table mapping external SimpleFIN accounts to local MimirWell accounts for opt-in Bridge users.
 2. **365-Day Cash Flow Horizon & Custom Categories (`2. Cash & Flow`):** Extend the 90-day cash flow projection to selectable 30 / 90 / 180 / 365-day windows and allow custom asset/liability categories.
@@ -44,4 +38,4 @@
 
 ## 4. Build Host & Drive Sync
 
-* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.2.0/`.
+* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.2.1/`.
