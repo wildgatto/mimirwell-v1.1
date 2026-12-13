@@ -146,12 +146,36 @@ export interface RetirementInput {
   expected_return_pct: number; inflation_pct: number;
   life_event_year_offset: number; life_event_delta: number;
 }
+export interface YearlyProjection {
+  year: number; spouse_a_age: number; spouse_b_age: number;
+  p10_balance: number; p50_balance: number; p90_balance: number;
+  est_magi?: number; est_rmd?: number; est_tax?: number;
+}
 export interface RetirementResult {
   success_rate_pct: number; irmaa_cliff_mfj_2026: number; current_est_magi: number;
   roth_conversion_headroom_22pct: number; irmaa_headroom: number;
   limits_2026: { k401_base: number; k401_catchup_50: number; ira_base: number; ira_catchup_50: number; hsa_family: number; };
   limits_2027: { k401_base: number; k401_catchup_50: number; ira_base: number; ira_catchup_50: number; hsa_family: number; };
-  projections: { year: number; spouse_a_age: number; p10_balance: number; p50_balance: number; p90_balance: number; }[];
+  projections: YearlyProjection[];
+  rmd_start_age?: number;
+  peak_est_rmd?: number;
+  recommended_annual_roth_conversion?: number;
+  ss_claiming_notes?: string;
+}
+
+export interface TlhCandidate {
+  lot_id: string;
+  account_id: string;
+  account_name: string;
+  ticker: string;
+  acquired_date: string;
+  remaining_shares: string;
+  unrealized_loss: string;
+  est_tax_savings: string;
+  is_long_term: boolean;
+  wash_sale_conflict: boolean;
+  wash_sale_reason: string;
+  replacement_etfs: string[];
 }
 export interface DebtPayoffComparison {
   snowball_months: number; snowball_interest: number;
@@ -891,7 +915,16 @@ export const api = {
   listScreenerResults: () => invoke<ScreenerResult[]>('list_screener_results'),
   runScreener: (weights?: { value_weight: number; quality_weight: number; momentum_weight: number; income_weight: number }) => invoke<ScreenerResult[]>('run_screener', { weights: weights ?? null }),
   generateAiThesis: (ticker: string, ollamaUrl: string, model: string) => invoke<AiThesisCard>('generate_ai_thesis', { ticker, ollamaUrl, model }),
-  askAi: (question: string, ollamaUrl: string, model: string) => invoke<string>('ask_ai', { question, ollamaUrl, model }),
+  askAi: (question: string, history?: string | null, ollamaUrl?: string, model?: string) =>
+    invoke<string>('ask_ai', { question, history: history ?? null, ollamaUrl: ollamaUrl ?? null, model: model ?? null }),
+  findTlhOpportunities: () => invoke<TlhCandidate[]>('find_tlh_opportunities'),
+  upsertAllocationTarget: (assetClass: string, targetPct: number) =>
+    invoke<void>('upsert_allocation_target', { assetClass, targetPct }),
+  deleteAllocationTarget: (assetClass: string) =>
+    invoke<void>('delete_allocation_target', { assetClass }),
+  upsertEstateDoc: (id: string | null, title: string, category: string, location: string, notes: string, verified: boolean) =>
+    invoke<string>('upsert_estate_doc', { id, title, category, location, notes, verified }),
+  deleteEstateDoc: (id: string) => invoke<void>('delete_estate_doc', { id }),
   simulateTrade: (req: { account_id: string; ticker: string; action: string; shares: string; price: string; estimated_magi_before: number; }) => invoke<PreTradeSimulation>('simulate_trade', { req }),
   commitTrade: (args: { accountId: string; ticker: string; assetClass: string; action: string; shares: string; price: string; }) => invoke<string>('commit_trade', args),
   runRetirement: (input: RetirementInput) => invoke<RetirementResult>('run_retirement', { input }),

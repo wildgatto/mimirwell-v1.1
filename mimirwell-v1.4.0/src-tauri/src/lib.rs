@@ -8,9 +8,9 @@ use mimirwell_core::{
     RecurringBill, SavingsGoal, ScreenerResult, WatchlistItem,
 };
 use mimirwell_market::{
-    compute_portfolio_analytics, run_quantitative_screener,
+    compute_portfolio_analytics, find_tlh_candidates, run_quantitative_screener,
     simulate_pre_trade, PortfolioAnalytics, PreTradeRequest, PreTradeSimulation,
-    ScreenerWeights,
+    ScreenerWeights, TlhCandidate,
 };
 use mimirwell_planner::{
     compare_debt_payoff, run_retirement_simulation, DebtAccountInput, DebtPayoffComparison,
@@ -542,6 +542,7 @@ async fn generate_ai_thesis(
 async fn ask_ai(
     state: State<'_, AppState>,
     question: String,
+    history: Option<String>,
     _ollama_url: Option<String>,
     _model: Option<String>,
 ) -> Result<String, String> {
@@ -549,11 +550,31 @@ async fn ask_ai(
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let s = db.get_command_center_summary(None).map_err(|e| e.to_string())?;
         let p = compute_portfolio_analytics(&db).map_err(|e| e.to_string())?;
+        let budgets = db.list_budgets().unwrap_or_default();
+        let bills = db.list_recurring_bills().unwrap_or_default();
+        let holdings = db.list_holdings().unwrap_or_default();
+        let tlh = find_tlh_candidates(&db).unwrap_or_default();
         let cfg = db.get_ai_config().map_err(|e| e.to_string())?;
+        let top_cats: Vec<String> = s.category_breakdown.iter().take(6).map(|c| format!("{}: ${} ({:.1}%)", c.category, c.amount, c.pct)).collect();
+        let top_holdings: Vec<String> = holdings.iter().take(8).map(|h| format!("{} ${} (gain ${})", h.ticker, h.market_value, h.unrealized_gain)).collect();
+        let over_budgets: Vec<String> = budgets.iter().filter(|b| b.pct_used > 90.0).map(|b| format!("{} ({:.0}%)", b.account_name, b.pct_used)).collect();
+        let hist_part = history.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|h| format!("\nPrior Conversation:\n{h}")).unwrap_or_default();
         let ctx = format!(
-            "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo. Portfolio: ${} (Est. Div: ${}/yr, Weighted ER: {:.3}%).",
+            "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo.\n\
+             YTD Realized Gains: ST ${}, LT ${}. TLH Candidates: {}.\n\
+             Portfolio: MV ${}, Basis ${}, Unrealized ${}, Est Div ${}/yr (Yield {:.2}%), Weighted ER {:.3}%.\n\
+             Top Categories: [{}]\n\
+             Top Holdings: [{}]\n\
+             Upcoming Bills: {} tracked | Budgets >90%: [{}]{}",
             s.net_worth, s.liquid_net_worth, s.illiquid_net_worth, s.total_liabilities,
-            s.savings_rate_pct, s.emergency_runway_months, p.total_market_value, p.est_annual_dividends, p.weighted_expense_ratio_pct
+            s.savings_rate_pct, s.emergency_runway_months,
+            s.ytd_realized_st, s.ytd_realized_lt, tlh.len(),
+            p.total_market_value, p.total_cost_basis, p.total_unrealized_gain, p.est_annual_dividends, p.portfolio_yield_pct, p.weighted_expense_ratio_pct,
+            top_cats.join(", "),
+            top_holdings.join(", "),
+            bills.len(),
+            over_budgets.join(", "),
+            hist_part
         );
         (ctx, cfg)
     };
@@ -562,6 +583,24 @@ async fn ask_ai(
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))
+}
+
+#[tauri::command]
+fn find_tlh_opportunities(state: State<AppState>) -> Result<Vec<TlhCandidate>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    find_tlh_candidates(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_allocation_target(state: State<AppState>, asset_class: String, target_pct: f64) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_allocation_target(&asset_class, target_pct).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_allocation_target(state: State<AppState>, asset_class: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_allocation_target(&asset_class).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -753,6 +792,27 @@ fn clear_database(state: State<AppState>) -> Result<String, String> {
 fn list_estate_docs(state: State<AppState>) -> Result<Vec<EstateDocument>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.list_estate_documents().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_estate_doc(
+    state: State<AppState>,
+    id: Option<String>,
+    title: String,
+    category: String,
+    location: String,
+    notes: String,
+    verified: bool,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_estate_document(id.as_deref(), &title, &category, &location, &notes, verified)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_estate_doc(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_estate_document(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1505,8 +1565,29 @@ async fn attach_receipt(
         let fname = file_name.clone();
         let src_read = src_owned.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let hint = std::fs::read_to_string(&src_read).unwrap_or_default();
-            let snippet: String = hint.chars().take(1200).collect();
+            let ext = src_read.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let hint = if ext == "pdf" {
+                std::process::Command::new("pdftotext")
+                    .arg(&src_read)
+                    .arg("-")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .unwrap_or_default()
+            } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
+                std::process::Command::new("tesseract")
+                    .arg(&src_read)
+                    .arg("stdout")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .unwrap_or_default()
+            } else {
+                std::fs::read_to_string(&src_read).unwrap_or_default()
+            };
+            let snippet: String = hint.chars().take(1500).collect();
             let ex = extract_receipt_details_with_config(&fname, &snippet, &cfg);
             (ex.merchant, ex.total, format!("{} ({})", ex.notes, ex.source))
         })
@@ -1889,11 +1970,11 @@ pub fn run() {
             forecast_cashflow,
             list_holdings, get_portfolio_analytics, list_watchlist, add_watchlist_item,
             list_goals, compare_debts, run_screener, list_screener_results,
-            generate_ai_thesis, ask_ai, simulate_trade, commit_trade, record_investment_trade,
+            generate_ai_thesis, ask_ai, find_tlh_opportunities, upsert_allocation_target, delete_allocation_target, simulate_trade, commit_trade, record_investment_trade,
             run_retirement, run_historical_backtest, compare_retirement_scenarios,
             record_daily_net_worth_snapshot, list_tax_lots, add_tax_lot, delete_tax_lot, dispose_tax_lots, list_lot_disposals, get_annual_tax_summary,
             export_financial_report, get_cash_flow_sankey, get_period_comparison, set_budget_mode, get_envelope_budget_summary, claim_simplefin, sync_simplefin_now, import_gnucash, import_statement, preview_statement_import, commit_statement_import, clear_database, load_demo_data, create_starter_accounts,
-            list_estate_docs, export_ice_binder, export_csv, run_backup, restore_backup, update_quotes,
+            list_estate_docs, upsert_estate_doc, delete_estate_doc, export_ice_binder, export_csv, run_backup, restore_backup, update_quotes,
             get_app_version, inspect_statement_metadata, set_account_ending_balance,
             sync_investment_portfolios, upsert_holding, update_holding, delete_holding, upsert_market_snapshot, delete_market_snapshot, sync_screener_from_tickers, scan_account_issues, merge_accounts, get_investment_rollups,
             list_simplefin_mappings, upsert_simplefin_mapping, delete_simplefin_mapping,

@@ -297,3 +297,62 @@ pub fn find_tlh_candidates(db: &Database) -> Result<Vec<TlhCandidate>> {
     out.sort_by(|a, b| a.unrealized_loss.cmp(&b.unrealized_loss));
     Ok(out)
 }
+
+#[cfg(test)]
+mod v140_wash_sale_tests {
+    use super::*;
+    use mimirwell_core::{Account, AccountType};
+
+    #[test]
+    fn wash_sale_30_day_window_and_tlh_candidates_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account(&Account {
+            id: "tax_1".into(), parent_id: None, name: "Taxable".into(),
+            account_type: AccountType::Asset, tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(), owner: "Joint".into(), is_liquid: true,
+            asset_category: "Investments".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+        db.upsert_account(&Account {
+            id: "hsa_1".into(), parent_id: None, name: "HSA".into(),
+            account_type: AccountType::Asset, tax_bucket: TaxBucket::Hsa,
+            currency: "USD".into(), owner: "Primary".into(), is_liquid: true,
+            asset_category: "Investments".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+
+        let today_str = Utc::now().format("%Y-%m-%d").to_string();
+        let old_str = (Utc::now().date_naive() - chrono::Duration::days(120)).format("%Y-%m-%d").to_string();
+        db.upsert_holding("tax_1", "VTI", "US Equity", "Broad Market", Decimal::from(10), Decimal::from(3000), Decimal::from(250), 0.03, 1.4).unwrap();
+        db.upsert_holding("hsa_1", "VTI", "US Equity", "Broad Market", Decimal::from(5), Decimal::from(1200), Decimal::from(250), 0.03, 1.4).unwrap();
+        db.add_tax_lot("tax_1", "VTI", &old_str, Decimal::from(10), Decimal::from(300)).unwrap();
+
+        let sim = simulate_pre_trade(&db, &PreTradeRequest {
+            account_id: "tax_1".into(),
+            ticker: "VTI".into(),
+            action: "SELL".into(),
+            shares: Decimal::from(5),
+            price: Decimal::from(250),
+            estimated_magi_before: 140_000.0,
+        }).unwrap();
+        assert!(sim.wash_sale_risk);
+        assert!(sim.wash_sale_note.contains("ITOT"));
+
+        let tlh = find_tlh_candidates(&db).unwrap();
+        assert_eq!(tlh.len(), 1);
+        assert!(tlh[0].wash_sale_conflict);
+        assert!(tlh[0].replacement_etfs.contains(&"ITOT".to_string()));
+
+        // Dispose at a loss and test BUY within 30 days triggers wash-sale alert
+        db.dispose_tax_lots("tax_1", "VTI", &today_str, Decimal::from(5), Decimal::from(250), "fifo", None).unwrap();
+        let buy_sim = simulate_pre_trade(&db, &PreTradeRequest {
+            account_id: "tax_1".into(),
+            ticker: "VTI".into(),
+            action: "BUY".into(),
+            shares: Decimal::from(2),
+            price: Decimal::from(252),
+            estimated_magi_before: 140_000.0,
+        }).unwrap();
+        assert!(buy_sim.wash_sale_risk);
+    }
+}

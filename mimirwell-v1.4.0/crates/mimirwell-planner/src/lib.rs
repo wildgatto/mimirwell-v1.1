@@ -139,6 +139,10 @@ pub struct YearlyProjection {
     pub p50_balance: f64,
     pub p90_balance: f64,
     pub est_magi: f64,
+    #[serde(default)]
+    pub est_rmd: f64,
+    #[serde(default)]
+    pub est_tax: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,16 +155,66 @@ pub struct RetirementResult {
     pub limits_2026: ContributionLimits,
     pub limits_2027: ContributionLimits,
     pub projections: Vec<YearlyProjection>,
+    #[serde(default)]
+    pub rmd_start_age: u32,
+    #[serde(default)]
+    pub peak_est_rmd: f64,
+    #[serde(default)]
+    pub recommended_annual_roth_conversion: f64,
+    #[serde(default)]
+    pub ss_claiming_notes: String,
+}
+
+fn rmd_divisor(age: u32) -> f64 {
+    match age {
+        72 => 27.4, 73 => 26.5, 74 => 25.5, 75 => 24.6, 76 => 23.7,
+        77 => 22.9, 78 => 22.0, 79 => 21.1, 80 => 20.2, 81 => 19.4,
+        82 => 18.5, 83 => 17.7, 84 => 16.8, 85 => 16.0, 86 => 15.2,
+        87 => 14.4, 88 => 13.7, 89 => 12.9, 90 => 12.2, 91 => 11.5,
+        92 => 10.8, 93 => 10.1, 94 => 9.5,  95 => 8.9,  _ => (27.4 - (age.saturating_sub(72) as f64) * 0.85).max(5.0),
+    }
+}
+
+fn estimate_mfj_federal_tax(ordinary_income: f64, ltcg_income: f64) -> f64 {
+    let std_ded = 32_200.0;
+    let taxable_ord = (ordinary_income - std_ded).max(0.0);
+    // Progressive 2026 MFJ ordinary brackets approximation: 10% up to 24.8k, 12% to 100.8k, 22% to 211.4k, 24%+ above
+    let mut ord_tax = 0.0;
+    let b1 = taxable_ord.min(24_800.0);
+    ord_tax += b1 * 0.10;
+    if taxable_ord > 24_800.0 {
+        let b2 = (taxable_ord - 24_800.0).min(76_000.0);
+        ord_tax += b2 * 0.12;
+    }
+    if taxable_ord > 100_800.0 {
+        let b3 = (taxable_ord - 100_800.0).min(110_600.0);
+        ord_tax += b3 * 0.22;
+    }
+    if taxable_ord > 211_400.0 {
+        ord_tax += (taxable_ord - 211_400.0) * 0.24;
+    }
+    // 0% LTCG up to ~98.9k taxable total, 15% above
+    let total_taxable = taxable_ord + ltcg_income.max(0.0);
+    let ltcg_tax = if total_taxable <= 98_900.0 {
+        0.0
+    } else {
+        (total_taxable - 98_900.0).min(ltcg_income.max(0.0)) * 0.15
+    };
+    ord_tax + ltcg_tax
 }
 
 pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
     let horizon: usize = 33;
-    let start_total = input.taxable_balance + input.traditional_balance + input.roth_balance;
     let real_mean = (input.expected_return_pct - input.inflation_pct) / 100.0;
     let vol = 0.12_f64;
+    // SECURE 2.0: birth year <= 1959 (age >= 67 in 2026) uses age 73; younger cohorts use age 75
+    let rmd_start_age: u32 = if input.spouse_a_age >= 67 { 73 } else { 75 };
 
     let paths = 400usize;
     let mut yearly_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(paths); horizon];
+    let mut yearly_rmd_sums: Vec<f64> = vec![0.0; horizon];
+    let mut yearly_tax_sums: Vec<f64> = vec![0.0; horizon];
+    let mut yearly_magi_sums: Vec<f64> = vec![0.0; horizon];
     let mut successes = 0usize;
 
     let mut seed: u64 = 0x5EED_CAFE_2026_1210;
@@ -170,8 +224,11 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
     };
 
     for _ in 0..paths {
-        let mut bal = start_total;
+        let mut tax_b = input.taxable_balance.max(0.0);
+        let mut trad_b = input.traditional_balance.max(0.0);
+        let mut roth_b = input.roth_balance.max(0.0);
         let mut survived = true;
+
         for y in 0..horizon {
             let age_a = input.spouse_a_age + y as u32;
             let age_b = input.spouse_b_age + y as u32;
@@ -181,32 +238,75 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
             let r = real_mean + vol * z;
 
+            if (y as u32) == input.life_event_year_offset {
+                tax_b = (tax_b + input.life_event_delta).max(0.0);
+            }
+
             let mut need = input.annual_spending;
             if age_a < 65 || age_b < 65 {
                 need += input.healthcare_bridge_annual;
             }
-            let mut income = 0.0;
-            if (y as u32) < input.part_time_years {
-                income += input.part_time_income_annual;
-            }
-            if age_a >= input.spouse_a_ss_age {
-                income += input.spouse_a_ss_annual;
-            }
-            if age_b >= input.spouse_b_ss_age {
-                income += input.spouse_b_ss_annual;
-            }
+            let part_time = if (y as u32) < input.part_time_years { input.part_time_income_annual } else { 0.0 };
+            let ss_total = (if age_a >= input.spouse_a_ss_age { input.spouse_a_ss_annual } else { 0.0 })
+                + (if age_b >= input.spouse_b_ss_age { input.spouse_b_ss_annual } else { 0.0 });
 
-            if (y as u32) == input.life_event_year_offset {
-                bal += input.life_event_delta;
-            }
+            // Mandatory SECURE 2.0 RMD from Traditional bucket
+            let rmd_draw = if age_a >= rmd_start_age && trad_b > 0.0 {
+                (trad_b / rmd_divisor(age_a)).min(trad_b)
+            } else {
+                0.0
+            };
+            trad_b -= rmd_draw;
 
-            let net_draw = (need - income).max(0.0);
-            bal = (bal - net_draw) * (1.0 + r);
-            if bal <= 0.0 {
-                bal = 0.0;
+            let guaranteed_inflow = part_time + ss_total + rmd_draw;
+            let shortfall = (need - guaranteed_inflow).max(0.0);
+
+            // Tax-aware withdrawal order: Taxable -> Traditional -> Roth
+            let draw_tax = shortfall.min(tax_b);
+            tax_b -= draw_tax;
+            let rem1 = (shortfall - draw_tax).max(0.0);
+
+            let draw_trad_extra = rem1.min(trad_b);
+            trad_b -= draw_trad_extra;
+            let rem2 = (rem1 - draw_trad_extra).max(0.0);
+
+            let draw_roth = rem2.min(roth_b);
+            roth_b -= draw_roth;
+
+            // Provisional income SS taxability (up to 85%) + ordinary & LTCG taxes
+            let ord_other = part_time + rmd_draw + draw_trad_extra;
+            let prov_inc = ord_other + (draw_tax * 0.4) + (ss_total * 0.5);
+            let ss_taxable = if prov_inc > 44_000.0 { ss_total * 0.85 } else if prov_inc > 32_000.0 { ss_total * 0.50 } else { 0.0 };
+            let est_magi = ord_other + ss_taxable + (draw_tax * 0.35);
+            let tax_owed = estimate_mfj_federal_tax(ord_other + ss_taxable, draw_tax * 0.35);
+
+            // Pay estimated tax drag from remaining buckets
+            let mut tax_rem = tax_owed;
+            let t1 = tax_rem.min(tax_b);
+            tax_b -= t1;
+            tax_rem -= t1;
+            let t2 = tax_rem.min(trad_b);
+            trad_b -= t2;
+            tax_rem -= t2;
+            let t3 = tax_rem.min(roth_b);
+            roth_b -= t3;
+
+            // Excess RMD / cashflow goes back to Taxable
+            let surplus = (guaranteed_inflow - need - tax_owed).max(0.0);
+            tax_b += surplus;
+
+            tax_b = (tax_b * (1.0 + r)).max(0.0);
+            trad_b = (trad_b * (1.0 + r)).max(0.0);
+            roth_b = (roth_b * (1.0 + r)).max(0.0);
+
+            let total_bal = tax_b + trad_b + roth_b;
+            if total_bal <= 0.0 {
                 survived = false;
             }
-            yearly_samples[y].push(bal);
+            yearly_samples[y].push(total_bal);
+            yearly_rmd_sums[y] += rmd_draw;
+            yearly_tax_sums[y] += tax_owed;
+            yearly_magi_sums[y] += est_magi;
         }
         if survived {
             successes += 1;
@@ -214,30 +314,45 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
     }
 
     let mut projections = Vec::with_capacity(horizon);
+    let mut peak_est_rmd = 0.0_f64;
     for (y, mut samples) in yearly_samples.into_iter().enumerate() {
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p10 = samples[(paths as f64 * 0.10) as usize];
         let p50 = samples[(paths as f64 * 0.50) as usize];
         let p90 = samples[(paths as f64 * 0.90) as usize];
-        let age_a = input.spouse_a_age + y as u32;
-        let age_b = input.spouse_b_age + y as u32;
-        let est_magi = (input.part_time_income_annual * if (y as u32) < input.part_time_years { 1.0 } else { 0.0 })
-            + (input.annual_spending * 0.65);
+        let avg_rmd = (yearly_rmd_sums[y] / paths as f64).round();
+        let avg_tax = (yearly_tax_sums[y] / paths as f64).round();
+        let avg_magi = (yearly_magi_sums[y] / paths as f64).round();
+        if avg_rmd > peak_est_rmd {
+            peak_est_rmd = avg_rmd;
+        }
         projections.push(YearlyProjection {
             year: 2026 + y as u32,
-            spouse_a_age: age_a,
-            spouse_b_age: age_b,
+            spouse_a_age: input.spouse_a_age + y as u32,
+            spouse_b_age: input.spouse_b_age + y as u32,
             p10_balance: p10.round(),
             p50_balance: p50.round(),
             p90_balance: p90.round(),
-            est_magi: est_magi.round(),
+            est_magi: avg_magi,
+            est_rmd: avg_rmd,
+            est_tax: avg_tax,
         });
     }
 
     let irmaa_cliff = 218_000.0;
-    let current_est_magi = input.part_time_income_annual + (input.annual_spending * 0.60);
+    let bracket_22_gross_ceiling_mfj = 243_600.0; // $211,400 22% taxable ceiling + $32,200 std deduction
+    let current_est_magi = projections.first().map(|p| p.est_magi).unwrap_or(input.part_time_income_annual + input.annual_spending * 0.60);
     let irmaa_headroom = (irmaa_cliff - current_est_magi).max(0.0);
-    let roth_headroom = irmaa_headroom;
+    let roth_headroom = (bracket_22_gross_ceiling_mfj - current_est_magi).max(0.0);
+    let recommended_conv = roth_headroom.min(irmaa_headroom).min(input.traditional_balance.max(0.0)).round();
+
+    let combined_fra_ss = input.spouse_a_ss_annual + input.spouse_b_ss_annual;
+    let ss_62 = (combined_fra_ss * 0.70).round();
+    let ss_70 = (combined_fra_ss * 1.24).round();
+    let ss_claiming_notes = format!(
+        "Combined SS: Age 62 ~${:.0}/yr (-30%), FRA 67 ~${:.0}/yr, Age 70 ~${:.0}/yr (+24% delayed credits).",
+        ss_62, combined_fra_ss.round(), ss_70
+    );
 
     RetirementResult {
         success_rate_pct: ((successes as f64 / paths as f64) * 1000.0).round() / 10.0,
@@ -248,6 +363,10 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
         limits_2026: get_irs_limits(2026),
         limits_2027: get_irs_limits(2027),
         projections,
+        rmd_start_age,
+        peak_est_rmd,
+        recommended_annual_roth_conversion: recommended_conv,
+        ss_claiming_notes,
     }
 }
 
@@ -724,5 +843,32 @@ mod v122_planner_tests {
         // paying off $5,000 at 20% APR in well under 20 months (without rollover it would take ~50+ months).
         assert!(cmp.snowball_months <= 20, "expected rollover <= 20 months, got {}", cmp.snowball_months);
         assert!(cmp.avalanche_months <= 20, "expected rollover <= 20 months, got {}", cmp.avalanche_months);
+    }
+
+    #[test]
+    fn retirement_models_separate_buckets_rmds_and_22pct_roth_headroom() {
+        let res = run_retirement_simulation(&RetirementInput {
+            spouse_a_age: 57,
+            spouse_b_age: 55,
+            spouse_a_ss_age: 67,
+            spouse_b_ss_age: 67,
+            spouse_a_ss_annual: 34_000.0,
+            spouse_b_ss_annual: 26_000.0,
+            taxable_balance: 300_000.0,
+            traditional_balance: 700_000.0,
+            roth_balance: 200_000.0,
+            annual_spending: 88_000.0,
+            healthcare_bridge_annual: 16_000.0,
+            part_time_income_annual: 24_000.0,
+            part_time_years: 4,
+            expected_return_pct: 6.5,
+            inflation_pct: 2.5,
+            life_event_year_offset: 2,
+            life_event_delta: -25_000.0,
+        });
+        assert_eq!(res.rmd_start_age, 75);
+        assert!(res.peak_est_rmd > 0.0);
+        assert!(res.roth_conversion_headroom_22pct > res.irmaa_headroom);
+        assert!(res.ss_claiming_notes.contains("Age 70"));
     }
 }

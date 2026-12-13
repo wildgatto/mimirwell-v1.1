@@ -8231,4 +8231,38 @@ mod v128_tests {
             .sum();
         assert_eq!(sum_splits, Decimal::ZERO);
     }
+
+    #[test]
+    fn v140_allocation_targets_estate_crud_and_hifo_mintax_lots() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_account(&Account {
+            id: "brok".into(), parent_id: None, name: "Brokerage".into(),
+            account_type: AccountType::Asset, tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(), owner: "Joint".into(), is_liquid: true,
+            asset_category: "Investments".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+
+        // Allocation targets CRUD
+        db.upsert_allocation_target("US Equity", 60.0).unwrap();
+        db.upsert_allocation_target("Bonds", 40.0).unwrap();
+        let targets = db.list_allocation_targets().unwrap();
+        assert_eq!(targets.get("US Equity").copied(), Some(60.0));
+        db.delete_allocation_target("Bonds").unwrap();
+        assert!(!db.list_allocation_targets().unwrap().contains_key("Bonds"));
+
+        // Estate document CRUD
+        let doc_id = db.upsert_estate_document(None, "Living Trust", "Legal", "Safe Box", "Attorney copy", true).unwrap();
+        assert_eq!(db.list_estate_documents().unwrap().len(), 1);
+        db.delete_estate_document(&doc_id).unwrap();
+        assert!(db.list_estate_documents().unwrap().is_empty());
+
+        // HIFO disposes highest-basis lot first
+        db.add_tax_lot("brok", "VTI", "2024-01-10", Decimal::from(5), Decimal::from(200)).unwrap();
+        db.add_tax_lot("brok", "VTI", "2025-01-10", Decimal::from(5), Decimal::from(280)).unwrap();
+        let disp = db.dispose_tax_lots("brok", "VTI", "2026-06-01", Decimal::from(5), Decimal::from(260), "hifo", None).unwrap();
+        assert_eq!(disp.len(), 1);
+        assert_eq!(disp[0].cost_basis, Decimal::from(1400));
+        assert_eq!(disp[0].realized_gain, Decimal::from(-100));
+    }
 }

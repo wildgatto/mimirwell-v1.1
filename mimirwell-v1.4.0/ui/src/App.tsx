@@ -8,14 +8,15 @@ import { ReceiptsPanel } from './components/ReceiptsPanel';
 import { SpendingInsightsPanel } from './components/SpendingInsightsPanel';
 import { AiCategorizeModal } from './components/AiCategorizeModal';
 import { CustomDashboardPanel } from './components/CustomDashboardPanel';
+import { DonutChart, MonteCarloConeChart } from './components/Charts';
 import {
-  api, fmtUsd, AccountTreeNode, AiThesisCard, BudgetStatus, CashflowForecastPoint, DebtItem, DetectedSubscription, RecurringBill, SpendingWatchlistStatus, TagSummary,
+  api, fmtUsd, AccountTreeNode, AiThesisCard, AnnualTaxSummary, BudgetStatus, CashflowForecastPoint, DebtItem, DetectedSubscription, RecurringBill, SpendingWatchlistStatus, TagSummary,
   CommandCenterSummary, DebtPayoffComparison, EstateDocument, Holding, PortfolioAnalytics,
   PreTradeSimulation, RetirementInput, RetirementResult, SavingsGoal, ScreenerResult,
   Account, RegisterRow, SplitInput, CsvPreview, CsvColumnMapping, WatchlistItem, SmartRule, SmartRuleMatchPreview, ProposedRule
 , StatementImportPreview, StatementImportDecision, AiCategorySuggestion, TaxLot, LotDisposalRecord, CashFlowSankey, PeriodComparisonReport, EnvelopeBudgetSummary, BacktestOptions, ScenarioComparison, OfxAccountMetadata, AccountInvestmentRollup, LedgerAccountCandidate,
   SimpleFinMapping, CustomCategory, ReceiptAttachment, InsurancePolicy, CoverageGapWarning,
-  AlertRule, FxRateRow, MortgageRefiInput, MortgageRefiResult, RentVsBuyInput, RentVsBuyResult } from './api';
+  AlertRule, FxRateRow, MortgageRefiInput, MortgageRefiResult, RentVsBuyInput, RentVsBuyResult, TlhCandidate } from './api';
 
 type Hub = 'command' | 'cash' | 'portfolio' | 'goals' | 'retirement' | 'vault';
 
@@ -27,7 +28,11 @@ export default function App() {
   const [summary, setSummary] = useState<CommandCenterSummary | null>(null);
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [aiQuestion, setAiQuestion] = useState('');
-  const [aiAnswer, setAiAnswer] = useState<string | null>(null);
+  const [aiMessages, setAiMessages] = useState<{ role: 'user' | 'assistant'; text: string }[]>([]);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => (localStorage.getItem('mimirwell_theme') === 'light' ? 'light' : 'dark'));
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState('');
 
   const [cashTab, setCashTab] = useState<'register' | 'rules' | 'budgets' | 'watchlists' | 'forecast' | 'sankey' | 'receipts' | 'insights'>('register');
   const [reviewOnly, setReviewOnly] = useState(false);
@@ -249,8 +254,16 @@ export default function App() {
   const [sellDate, setSellDate] = useState('2026-12-11');
   const [sellShares, setSellShares] = useState('5');
   const [sellPrice, setSellPrice] = useState('290.00');
-  const [sellMethod, setSellMethod] = useState<'fifo' | 'lifo' | 'specific_id'>('fifo');
+  const [sellMethod, setSellMethod] = useState<'fifo' | 'lifo' | 'hifo' | 'mintax' | 'specific_id'>('fifo');
   const [sellLotId, setSellLotId] = useState('');
+  const [tlhCandidates, setTlhCandidates] = useState<TlhCandidate[]>([]);
+  const [annualTax, setAnnualTax] = useState<AnnualTaxSummary | null>(null);
+  const [allocDrafts, setAllocDrafts] = useState<Record<string, string>>({});
+  const [newAllocClass, setNewAllocClass] = useState('');
+  const [newAllocPct, setNewAllocPct] = useState('10');
+  const [estateForm, setEstateForm] = useState<EstateDocument>({
+    id: '', title: '', category: 'Will / Trust', location: '', notes: '', verified: false,
+  });
 
   const [sankeyMonths, setSankeyMonths] = useState(3);
   const [sankeyData, setSankeyData] = useState<CashFlowSankey | null>(null);
@@ -347,6 +360,8 @@ export default function App() {
       api.listSpendingWatchlists().then(setSpendingWatchlists).catch(() => {});
       api.listTaxLots().then(setTaxLots).catch(() => {});
       api.listLotDisposals(null).then(setLotDisposals).catch(() => {});
+      api.findTlhOpportunities().then(setTlhCandidates).catch(() => {});
+      api.getAnnualTaxSummary(reportYear).then(setAnnualTax).catch(() => {});
       api.getCashFlowSankey(sankeyMonths).then(setSankeyData).catch(() => {});
       api.getPeriodComparison(compareMode).then(setCompareData).catch(() => {});
       api.getEnvelopeBudgetSummary(null).then(setEnvSummary).catch(() => {});
@@ -378,6 +393,27 @@ export default function App() {
       }
     } catch (e) { notify(`Load error: ${e}`); }
   };
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('mimirwell_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdPaletteOpen((v) => !v);
+        setCmdQuery('');
+      } else if (e.key === 'Escape') {
+        setCmdPaletteOpen(false);
+        setShowAccountOrganizer(false);
+        setAiCatModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => { api.isVaultLocked().then(setVaultLocked).catch(() => {}); }, []);
   useEffect(() => { refreshAll(); }, [ownerFilter, includeHiddenAccts]);
@@ -688,18 +724,90 @@ export default function App() {
         <button className={`nav-btn ${hub === 'retirement' ? 'active' : ''}`} onClick={() => setHub('retirement')}>5. Retirement &amp; Tax</button>
         <button className={`nav-btn ${hub === 'vault' ? 'active' : ''}`} onClick={() => setHub('vault')}>6. Vault &amp; Data Hub</button>
 
-        <div style={{ marginTop: 'auto', padding: '10px 6px' }}>
-          <div className="kpi-label" style={{ marginBottom: 4 }}>Household View</div>
-          <select value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)} style={{ width: '100%' }}>
-            <option value="All">All Household</option>
-            <option value="Primary">Primary + Joint</option>
-            <option value="Spouse">Spouse + Joint</option>
-            <option value="Joint">Joint Only</option>
-          </select>
+        <div style={{ marginTop: 'auto', padding: '10px 6px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <button className="btn btn-sm" onClick={() => { setCmdPaletteOpen(true); setCmdQuery(''); }} title="Quick Navigate (Ctrl+K / Cmd+K)">
+            ⌘K Quick Jump...
+          </button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              className="btn btn-sm"
+              style={{ flex: 1 }}
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title="Toggle Light / Dark theme"
+            >
+              {theme === 'dark' ? '☀ Light' : '☾ Dark'}
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              style={{ flex: 1 }}
+              onClick={() => { setHub('cash'); setCashTab('register'); openNewTransactionEditor(); }}
+              disabled={tree.length < 2}
+              title="Add a new transaction"
+            >
+              + Quick Add
+            </button>
+          </div>
+          <div>
+            <div className="kpi-label" style={{ marginBottom: 4 }}>Household View</div>
+            <select value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)} style={{ width: '100%' }}>
+              <option value="All">All Household</option>
+              <option value="Primary">Primary + Joint</option>
+              <option value="Spouse">Spouse + Joint</option>
+              <option value="Joint">Joint Only</option>
+            </select>
+          </div>
         </div>
       </aside>
 
       <main className="main">
+        {cmdPaletteOpen && (
+          <div className="cmd-palette-backdrop" onClick={() => setCmdPaletteOpen(false)}>
+            <div className="cmd-palette" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Quick Navigation">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <strong style={{ fontSize: 13 }}>Quick Jump (Hubs &amp; Accounts)</strong>
+                <button className="btn btn-sm" onClick={() => setCmdPaletteOpen(false)}>Esc</button>
+              </div>
+              <input
+                autoFocus
+                placeholder="Type hub, tab, or account name..."
+                value={cmdQuery}
+                onChange={(e) => setCmdQuery(e.target.value)}
+                style={{ width: '100%', marginBottom: 10 }}
+              />
+              <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {[
+                  { label: '1. Command Center', go: () => setHub('command') },
+                  { label: '2. Cash & Flow → Register & Splits', go: () => { setHub('cash'); setCashTab('register'); } },
+                  { label: '2. Cash & Flow → Budgets & Bills', go: () => { setHub('cash'); setCashTab('budgets'); } },
+                  { label: '2. Cash & Flow → Safe-to-Spend & Insights', go: () => { setHub('cash'); setCashTab('insights'); } },
+                  { label: '3. Portfolio → Holdings & Fees', go: () => { setHub('portfolio'); setPortTab('holdings'); } },
+                  { label: '3. Portfolio → Ledger & Trade Entry', go: () => { setHub('portfolio'); setPortTab('ledger'); } },
+                  { label: '3. Portfolio → Tax Lots & TLH Radar', go: () => { setHub('portfolio'); setPortTab('taxlots'); } },
+                  { label: '3. Portfolio → Allocation & Rebalance', go: () => { setHub('portfolio'); setPortTab('allocation'); } },
+                  { label: '4. Goals & Debt Lab', go: () => setHub('goals') },
+                  { label: '5. Retirement & Tax Lab', go: () => setHub('retirement') },
+                  { label: '6. Vault & Data Hub', go: () => setHub('vault') },
+                  ...tree.map((n) => ({
+                    label: `Account: ${n.full_path} (${fmtUsd(n.usd_rolled_up_balance)})`,
+                    go: () => { setHub('cash'); setCashTab('register'); setSelectedAcctId(n.account.id); },
+                  })),
+                ]
+                  .filter((item) => !cmdQuery.trim() || item.label.toLowerCase().includes(cmdQuery.toLowerCase()))
+                  .slice(0, 14)
+                  .map((item, idx) => (
+                    <button
+                      key={idx}
+                      className="nav-btn"
+                      style={{ textAlign: 'left' }}
+                      onClick={() => { item.go(); setCmdPaletteOpen(false); }}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          </div>
+        )}
         {showAccountOrganizer && (
         <AccountOrganizerModal
           accounts={tree}
@@ -891,17 +999,77 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="card">
-                  <h2>Local Ollama Wealth Assistant</h2>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <input placeholder="Ask about net worth, cashflow, or tax headroom..." value={aiQuestion} onChange={(e) => setAiQuestion(e.target.value)} style={{ flex: 1 }} />
-                    <button className="btn btn-primary" onClick={async () => {
-                      if (!aiQuestion.trim()) return;
-                      setAiAnswer('Thinking...');
-                      setAiAnswer(await api.askAi(aiQuestion, ollamaUrl, ollamaModel));
-                    }}>Ask</button>
+                {summary.category_breakdown.length > 0 && (
+                  <div className="card">
+                    <h2>Spending Breakdown (Current Period)</h2>
+                    <DonutChart
+                      slices={summary.category_breakdown.map((c) => ({ label: c.category, value: Number(c.amount) || 0 }))}
+                      centerLabel="Total Spend"
+                      centerValue={fmtUsd(summary.category_breakdown.reduce((acc, c) => acc + (Number(c.amount) || 0), 0))}
+                      fmtUsd={(v) => fmtUsd(v)}
+                    />
                   </div>
-                  {aiAnswer && <p style={{ marginTop: 10, fontSize: 13, color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>{aiAnswer}</p>}
+                )}
+
+                <div className="card">
+                  <div className="header-row" style={{ marginBottom: 8 }}>
+                    <h2 style={{ margin: 0 }}>Mimir CFO Wealth Assistant</h2>
+                    {aiMessages.length > 0 && (
+                      <button className="btn btn-sm" onClick={() => setAiMessages([])}>Clear</button>
+                    )}
+                  </div>
+                  {aiMessages.length > 0 && (
+                    <div style={{ maxHeight: 240, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10, padding: 8, borderRadius: 8, background: 'var(--surface-2)', border: '1px solid var(--border)' }}>
+                      {aiMessages.map((m, i) => (
+                        <div key={i} style={{ fontSize: 13, whiteSpace: 'pre-wrap', color: m.role === 'user' ? 'var(--sky)' : 'var(--text)' }}>
+                          <b>{m.role === 'user' ? 'You:' : 'Mimir CFO:'}</b> {m.text}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      placeholder="Ask about spending, budgets, tax lots, TLH, net worth, or IRMAA..."
+                      value={aiQuestion}
+                      onChange={(e) => setAiQuestion(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && aiQuestion.trim() && !aiBusy) {
+                          const q = aiQuestion.trim();
+                          setAiQuestion('');
+                          const hist = aiMessages.slice(-6).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`).join('\n');
+                          setAiMessages((prev) => [...prev, { role: 'user', text: q }]);
+                          setAiBusy(true);
+                          try {
+                            const ans = await api.askAi(q, hist || null);
+                            setAiMessages((prev) => [...prev, { role: 'assistant', text: ans }]);
+                          } catch (err) {
+                            notify(`${err}`);
+                          } finally { setAiBusy(false); }
+                        }
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      disabled={aiBusy}
+                      onClick={async () => {
+                        if (!aiQuestion.trim() || aiBusy) return;
+                        const q = aiQuestion.trim();
+                        setAiQuestion('');
+                        const hist = aiMessages.slice(-6).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`).join('\n');
+                        setAiMessages((prev) => [...prev, { role: 'user', text: q }]);
+                        setAiBusy(true);
+                        try {
+                          const ans = await api.askAi(q, hist || null);
+                          setAiMessages((prev) => [...prev, { role: 'assistant', text: ans }]);
+                        } catch (err) {
+                          notify(`${err}`);
+                        } finally { setAiBusy(false); }
+                      }}
+                    >
+                      {aiBusy ? 'Thinking…' : 'Ask'}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2514,23 +2682,67 @@ export default function App() {
             )}
 
             {portTab === 'allocation' && analytics && (
-              <div className="card">
-                <h2>Target Allocation Drift &amp; Rebalancing Plan</h2>
-                <table>
-                  <thead><tr><th>Asset Class</th><th className="right">Actual Value</th><th className="right">Actual %</th><th className="right">Target %</th><th className="right">Drift</th><th>Action</th></tr></thead>
-                  <tbody>
-                    {analytics.drift_rows.map((r) => (
-                      <tr key={r.asset_class}>
-                        <td><b>{r.asset_class}</b></td>
-                        <td className="right tabular">{fmtUsd(r.actual_value)}</td>
-                        <td className="right tabular">{r.actual_pct}%</td>
-                        <td className="right tabular">{r.target_pct}%</td>
-                        <td className={`right tabular ${Math.abs(r.drift_pct) >= 5 ? 'warn' : ''}`}>{r.drift_pct > 0 ? `+${r.drift_pct}%` : `${r.drift_pct}%`}</td>
-                        <td><span className="badge badge-buy">{r.rebalance_action}</span></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="card">
+                  <h2>Portfolio Asset Allocation Mix</h2>
+                  <DonutChart
+                    slices={analytics.drift_rows.map((r) => ({ label: r.asset_class, value: Number(r.actual_value) || 0 }))}
+                    centerLabel="Portfolio MV"
+                    centerValue={fmtUsd(analytics.total_market_value)}
+                    fmtUsd={(v) => fmtUsd(v)}
+                  />
+                </div>
+                <div className="card">
+                  <div className="header-row" style={{ marginBottom: 10 }}>
+                    <h2 style={{ margin: 0 }}>Target Allocation Drift &amp; Rebalancing Plan</h2>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <input placeholder="New Asset Class" value={newAllocClass} onChange={(e) => setNewAllocClass(e.target.value)} style={{ width: 140 }} />
+                      <input type="number" step="1" placeholder="Target %" value={newAllocPct} onChange={(e) => setNewAllocPct(e.target.value)} style={{ width: 80 }} />
+                      <button className="btn btn-sm btn-primary" onClick={async () => {
+                        if (!newAllocClass.trim()) return;
+                        try {
+                          await api.upsertAllocationTarget(newAllocClass.trim(), Number(newAllocPct) || 0);
+                          setNewAllocClass('');
+                          notify('Allocation target saved.');
+                          await refreshAll();
+                        } catch (e) { notify(`${e}`); }
+                      }}>+ Target</button>
+                    </div>
+                  </div>
+                  <table>
+                    <thead><tr><th>Asset Class</th><th className="right">Actual Value</th><th className="right">Actual %</th><th className="right">Target %</th><th className="right">Drift</th><th>Action</th><th></th></tr></thead>
+                    <tbody>
+                      {analytics.drift_rows.map((r) => (
+                        <tr key={r.asset_class}>
+                          <td><b>{r.asset_class}</b></td>
+                          <td className="right tabular">{fmtUsd(r.actual_value)}</td>
+                          <td className="right tabular">{r.actual_pct}%</td>
+                          <td className="right tabular">
+                            <input
+                              type="number"
+                              step="0.5"
+                              value={allocDrafts[r.asset_class] ?? String(r.target_pct)}
+                              onChange={(e) => setAllocDrafts((p) => ({ ...p, [r.asset_class]: e.target.value }))}
+                              style={{ width: 72, textAlign: 'right' }}
+                            />%
+                          </td>
+                          <td className={`right tabular ${Math.abs(r.drift_pct) >= 5 ? 'warn' : ''}`}>{r.drift_pct > 0 ? `+${r.drift_pct}%` : `${r.drift_pct}%`}</td>
+                          <td><span className="badge badge-buy">{r.rebalance_action}</span></td>
+                          <td className="right">
+                            <button className="btn btn-sm" onClick={async () => {
+                              try {
+                                const val = Number(allocDrafts[r.asset_class] ?? r.target_pct);
+                                await api.upsertAllocationTarget(r.asset_class, val);
+                                notify(`Saved ${r.asset_class} target (${val}%).`);
+                                await refreshAll();
+                              } catch (e) { notify(`${e}`); }
+                            }}>Save</button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -2615,9 +2827,11 @@ export default function App() {
                         <input value={sellTicker} onChange={(e) => setSellTicker(e.target.value.toUpperCase())} placeholder="VTI" style={{ width: '100%', marginTop: 4 }} />
                       </label>
                       <label><div className="kpi-label">Method</div>
-                        <select value={sellMethod} onChange={(e) => setSellMethod(e.target.value as 'fifo' | 'lifo' | 'specific_id')} style={{ width: '100%', marginTop: 4 }}>
+                        <select value={sellMethod} onChange={(e) => setSellMethod(e.target.value as 'fifo' | 'lifo' | 'hifo' | 'mintax' | 'specific_id')} style={{ width: '100%', marginTop: 4 }}>
                           <option value="fifo">FIFO (First-In, First-Out)</option>
                           <option value="lifo">LIFO (Last-In, First-Out)</option>
+                          <option value="hifo">HIFO (Highest Cost Basis First)</option>
+                          <option value="mintax">MinTax (Tax-Minimizing Lot Order)</option>
                           <option value="specific_id">Specific Lot ID</option>
                         </select>
                       </label>
@@ -2647,6 +2861,42 @@ export default function App() {
                     }}>Record Disposal</button>
                   </div>
                 </div>
+
+                <div className="card">
+                  <h2>Tax-Loss Harvesting (TLH) Radar — Taxable Accounts</h2>
+                  {tlhCandidates.length === 0 ? (
+                    <div style={{ fontSize: 13, color: 'var(--muted)' }}>No open taxable lots currently showing unrealized losses (&gt;$10).</div>
+                  ) : (
+                    <table>
+                      <thead><tr><th>Ticker</th><th>Account</th><th>Acquired</th><th className="right">Loss</th><th className="right">Est. Tax Savings</th><th>30-Day Wash-Sale Status</th><th>Suggested Swap ETFs</th></tr></thead>
+                      <tbody>
+                        {tlhCandidates.map((c) => (
+                          <tr key={c.lot_id}>
+                            <td><b>{c.ticker}</b> <span style={{ fontSize: 11, color: 'var(--muted)' }}>({c.is_long_term ? 'LT' : 'ST'})</span></td>
+                            <td>{c.account_name}</td>
+                            <td>{c.acquired_date}</td>
+                            <td className="right tabular neg">{fmtUsd(c.unrealized_loss)}</td>
+                            <td className="right tabular pos">{fmtUsd(c.est_tax_savings)}</td>
+                            <td><span className={`badge ${c.wash_sale_conflict ? 'badge-sell' : 'badge-strong'}`}>{c.wash_sale_reason}</span></td>
+                            <td style={{ fontSize: 12 }}>{c.replacement_etfs.length > 0 ? c.replacement_etfs.join(', ') : 'Non-identical sector ETF'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                {annualTax && (
+                  <div className="card">
+                    <h2>{annualTax.year} Annual Tax Summary (Realized Gains &amp; Yield)</h2>
+                    <div className="kpi-grid">
+                      <div className="kpi-card"><div className="kpi-label">Short-Term Realized</div><div className={`kpi-value tabular ${Number(annualTax.short_term_realized_gain) >= 0 ? 'pos' : 'neg'}`}>{fmtUsd(annualTax.short_term_realized_gain)}</div></div>
+                      <div className="kpi-card"><div className="kpi-label">Long-Term Realized</div><div className={`kpi-value tabular ${Number(annualTax.long_term_realized_gain) >= 0 ? 'pos' : 'neg'}`}>{fmtUsd(annualTax.long_term_realized_gain)}</div></div>
+                      <div className="kpi-card"><div className="kpi-label">Taxable Dividends</div><div className="kpi-value tabular">{fmtUsd(annualTax.dividend_income)}</div></div>
+                      <div className="kpi-card"><div className="kpi-label">Interest Income</div><div className="kpi-value tabular">{fmtUsd(annualTax.interest_income)}</div></div>
+                    </div>
+                  </div>
+                )}
 
                 <div className="card">
                   <h2>Open Tax Lots</h2>
@@ -2872,46 +3122,53 @@ export default function App() {
           <>
             <div className="header-row">
               <h1>Retirement, Life-Events &amp; 2026/2027 Tax Lab</h1>
-              <button className="btn btn-primary" onClick={async () => setRetOut(await api.runRetirement(retInput))}>Run Simulation</button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button className="btn" onClick={async () => {
+                  let taxable = 0, trad = 0, roth = 0;
+                  for (const n of tree) {
+                    if (n.has_children || n.account.account_type !== 'Asset') continue;
+                    const bal = Number(n.direct_balance) || 0;
+                    if (n.account.tax_bucket === 'Traditional') trad += bal;
+                    else if (n.account.tax_bucket === 'Roth') roth += bal;
+                    else if (n.account.asset_category === 'Investments' || n.account.tax_bucket === 'Taxable') taxable += bal;
+                  }
+                  const updated = { ...retInput, taxable_balance: Math.round(taxable), traditional_balance: Math.round(trad), roth_balance: Math.round(roth) };
+                  setRetInput(updated);
+                  setRetOut(await api.runRetirement(updated));
+                  notify('Synced portfolio bucket balances from ledger.');
+                }}>Sync Ledger Balances</button>
+                <button className="btn btn-primary" onClick={async () => setRetOut(await api.runRetirement(retInput))}>Run Simulation</button>
+              </div>
             </div>
             <div className="card" style={{ marginBottom: 14 }}>
-              <h2>Monte Carlo Percentile Fan (P10 / P50 / P90)</h2>
-              {(() => {
-                const finalProj = retOut.projections.length > 0 ? retOut.projections[retOut.projections.length - 1] : null;
-                const p50 = Math.max(0, finalProj ? finalProj.p50_balance : (Number(retInput.annual_spending || 60000) * 18));
-                const p10 = Math.max(0, finalProj ? finalProj.p10_balance : p50 * 0.65);
-                const p90 = Math.max(p50, finalProj ? finalProj.p90_balance : p50 * 1.45);
-                const maxV = Math.max(1, p90, p50, p10);
-                const barW = (v: number) => Math.max(4, Math.min(100, Math.round((v / maxV) * 100)));
-                return (
-                  <svg viewBox="0 0 600 105" style={{ width: '100%', height: 105, display: 'block' }}>
-                    <text x="0" y="22" fill="currentColor" fontSize="12">P90 (Upside)</text>
-                    <rect x="130" y="10" width={barW(p90) * 3.5} height="16" rx="4" fill="#3b82f6" opacity="0.8" />
-                    <text x={138 + barW(p90) * 3.5} y="22" fill="currentColor" fontSize="12">{fmtUsd(p90)}</text>
-
-                    <text x="0" y="52" fill="currentColor" fontSize="12">P50 (Median)</text>
-                    <rect x="130" y="40" width={barW(p50) * 3.5} height="16" rx="4" fill="#10b981" opacity="0.85" />
-                    <text x={138 + barW(p50) * 3.5} y="52" fill="currentColor" fontSize="12">{fmtUsd(p50)}</text>
-
-                    <text x="0" y="82" fill="currentColor" fontSize="12">P10 (Conservative)</text>
-                    <rect x="130" y="70" width={barW(p10) * 3.5} height="16" rx="4" fill="#f59e0b" opacity="0.85" />
-                    <text x={138 + barW(p10) * 3.5} y="82" fill="currentColor" fontSize="12">{fmtUsd(p10)}</text>
-                  </svg>
-                );
-              })()}
+              <h2>Monte Carlo Wealth Trajectory Cone (P10 / P50 / P90 — Bucket &amp; RMD-Aware)</h2>
+              <MonteCarloConeChart projections={retOut.projections} fmtUsd={(v) => fmtUsd(v)} />
             </div>
             <div className="kpi-grid">
-              <div className="card"><div className="kpi-label">Monte Carlo Success</div><div className="kpi-value tabular pos">{retOut.success_rate_pct}%</div></div>
-              <div className="card"><div className="kpi-label">2026 IRMAA Headroom</div><div className="kpi-value tabular pos">{fmtUsd(retOut.irmaa_headroom)}</div></div>
-              <div className="card"><div className="kpi-label">2026 / 2027 401(k) Limit</div><div className="kpi-value tabular" style={{ fontSize: 18 }}>{fmtUsd(retOut.limits_2026.k401_base)} / {fmtUsd(retOut.limits_2027.k401_base)}</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>+50 Catch-up: $8,000 / $8,500</div></div>
-              <div className="card"><div className="kpi-label">2026 / 2027 IRA &amp; HSA</div><div className="kpi-value tabular" style={{ fontSize: 18 }}>{fmtUsd(retOut.limits_2026.ira_base + retOut.limits_2026.ira_catchup_50)} IRA (50+)</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>Family HSA: $8,750 (2026) / $9,000 (2027)</div></div>
+              <div className="card"><div className="kpi-label">Monte Carlo Success</div><div className="kpi-value tabular pos">{retOut.success_rate_pct}%</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>Est. MAGI: {fmtUsd(retOut.current_est_magi)}</div></div>
+              <div className="card"><div className="kpi-label">2026 IRMAA / 22% Roth Headroom</div><div className="kpi-value tabular pos">{fmtUsd(retOut.irmaa_headroom)}</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>22% Bracket: {fmtUsd(retOut.roth_conversion_headroom_22pct)} · Rec. Conv: {fmtUsd(retOut.recommended_annual_roth_conversion ?? 0)}/yr</div></div>
+              <div className="card"><div className="kpi-label">SECURE 2.0 RMD Start (Age {retOut.rmd_start_age ?? 75})</div><div className="kpi-value tabular" style={{ fontSize: 18 }}>Peak RMD: {fmtUsd(retOut.peak_est_rmd ?? 0)}</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>401(k) Limit: {fmtUsd(retOut.limits_2026.k401_base)} / {fmtUsd(retOut.limits_2027.k401_base)}</div></div>
+              <div className="card"><div className="kpi-label">2026 / 2027 IRA &amp; HSA</div><div className="kpi-value tabular" style={{ fontSize: 18 }}>{fmtUsd(retOut.limits_2026.ira_base + retOut.limits_2026.ira_catchup_50)} IRA (50+)</div><div style={{ fontSize: 11, color: 'var(--muted)' }}>{retOut.ss_claiming_notes || 'Family HSA: $8,750 / $9,000'}</div></div>
             </div>
 
             <div className="card">
-              <h2>Dual-Spouse &amp; Life-Event What-If Parameters</h2>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>
+              <h2>Dual-Spouse, Bucket &amp; Life-Event What-If Parameters</h2>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+                <label><div className="kpi-label">Spouse A Age</div><input type="number" value={retInput.spouse_a_age} onChange={(e) => setRetInput({ ...retInput, spouse_a_age: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Spouse B Age</div><input type="number" value={retInput.spouse_b_age} onChange={(e) => setRetInput({ ...retInput, spouse_b_age: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Spouse A SS Age</div><input type="number" value={retInput.spouse_a_ss_age} onChange={(e) => setRetInput({ ...retInput, spouse_a_ss_age: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Spouse B SS Age</div><input type="number" value={retInput.spouse_b_ss_age} onChange={(e) => setRetInput({ ...retInput, spouse_b_ss_age: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Spouse A SS ($/yr)</div><input type="number" value={retInput.spouse_a_ss_annual} onChange={(e) => setRetInput({ ...retInput, spouse_a_ss_annual: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Spouse B SS ($/yr)</div><input type="number" value={retInput.spouse_b_ss_annual} onChange={(e) => setRetInput({ ...retInput, spouse_b_ss_annual: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Taxable Balance ($)</div><input type="number" value={retInput.taxable_balance} onChange={(e) => setRetInput({ ...retInput, taxable_balance: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Traditional IRA/401k ($)</div><input type="number" value={retInput.traditional_balance} onChange={(e) => setRetInput({ ...retInput, traditional_balance: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Roth Balance ($)</div><input type="number" value={retInput.roth_balance} onChange={(e) => setRetInput({ ...retInput, roth_balance: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
                 <label><div className="kpi-label">Annual Spending ($)</div><input type="number" value={retInput.annual_spending} onChange={(e) => setRetInput({ ...retInput, annual_spending: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
                 <label><div className="kpi-label">Pre-Medicare Bridge ($/yr)</div><input type="number" value={retInput.healthcare_bridge_annual} onChange={(e) => setRetInput({ ...retInput, healthcare_bridge_annual: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Part-Time Inc ($/yr)</div><input type="number" value={retInput.part_time_income_annual} onChange={(e) => setRetInput({ ...retInput, part_time_income_annual: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Part-Time Years</div><input type="number" value={retInput.part_time_years} onChange={(e) => setRetInput({ ...retInput, part_time_years: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Exp. Return (%)</div><input type="number" step="0.25" value={retInput.expected_return_pct} onChange={(e) => setRetInput({ ...retInput, expected_return_pct: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
+                <label><div className="kpi-label">Inflation (%)</div><input type="number" step="0.25" value={retInput.inflation_pct} onChange={(e) => setRetInput({ ...retInput, inflation_pct: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
                 <label><div className="kpi-label">Life Event Year (+Yrs)</div><input type="number" value={retInput.life_event_year_offset} onChange={(e) => setRetInput({ ...retInput, life_event_year_offset: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
                 <label><div className="kpi-label">Life Event Delta (+/- $)</div><input type="number" value={retInput.life_event_delta} onChange={(e) => setRetInput({ ...retInput, life_event_delta: Number(e.target.value) })} style={{ width: '100%', marginTop: 4 }} /></label>
               </div>
@@ -3005,7 +3262,12 @@ export default function App() {
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Home Price ($)<input type="number" value={rvbIn.home_price} onChange={(e) => setRvbIn({ ...rvbIn, home_price: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Down Payment (%)<input type="number" value={rvbIn.down_payment_pct} onChange={(e) => setRvbIn({ ...rvbIn, down_payment_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Mortgage Rate (%)<input type="number" step="0.125" value={rvbIn.mortgage_rate_pct} onChange={(e) => setRvbIn({ ...rvbIn, mortgage_rate_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
+                    <label style={{ fontSize: 11, color: 'var(--muted)' }}>Term (Years)<input type="number" value={rvbIn.term_years} onChange={(e) => setRvbIn({ ...rvbIn, term_years: Number(e.target.value) })} style={{ width: '100%' }} /></label>
+                    <label style={{ fontSize: 11, color: 'var(--muted)' }}>Property Tax (%)<input type="number" step="0.1" value={rvbIn.property_tax_pct} onChange={(e) => setRvbIn({ ...rvbIn, property_tax_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
+                    <label style={{ fontSize: 11, color: 'var(--muted)' }}>Maintenance (%)<input type="number" step="0.1" value={rvbIn.maintenance_pct} onChange={(e) => setRvbIn({ ...rvbIn, maintenance_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
+                    <label style={{ fontSize: 11, color: 'var(--muted)' }}>Home Appreciation (%)<input type="number" step="0.25" value={rvbIn.home_appreciation_pct} onChange={(e) => setRvbIn({ ...rvbIn, home_appreciation_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Monthly Rent ($)<input type="number" value={rvbIn.monthly_rent} onChange={(e) => setRvbIn({ ...rvbIn, monthly_rent: Number(e.target.value) })} style={{ width: '100%' }} /></label>
+                    <label style={{ fontSize: 11, color: 'var(--muted)' }}>Rent Growth (%)<input type="number" step="0.25" value={rvbIn.rent_growth_pct} onChange={(e) => setRvbIn({ ...rvbIn, rent_growth_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Horizon (Years)<input type="number" value={rvbIn.horizon_years} onChange={(e) => setRvbIn({ ...rvbIn, horizon_years: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                     <label style={{ fontSize: 11, color: 'var(--muted)' }}>Invest Return (%)<input type="number" step="0.5" value={rvbIn.investment_return_pct} onChange={(e) => setRvbIn({ ...rvbIn, investment_return_pct: Number(e.target.value) })} style={{ width: '100%' }} /></label>
                   </div>
@@ -3772,14 +4034,51 @@ export default function App() {
 
               <div className="card">
                 <h2>Estate &amp; Insurance Checklist + ICE Binder</h2>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr 1fr auto auto', gap: 6, marginBottom: 10, alignItems: 'center' }}>
+                  <input placeholder="Document title (e.g. Revocable Living Trust)" value={estateForm.title} onChange={(e) => setEstateForm({ ...estateForm, title: e.target.value })} />
+                  <input placeholder="Category" value={estateForm.category} onChange={(e) => setEstateForm({ ...estateForm, category: e.target.value })} />
+                  <input placeholder="Physical / Digital Location" value={estateForm.location} onChange={(e) => setEstateForm({ ...estateForm, location: e.target.value })} />
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                    <input type="checkbox" checked={estateForm.verified} onChange={(e) => setEstateForm({ ...estateForm, verified: e.target.checked })} /> Verified
+                  </label>
+                  <button className="btn btn-sm btn-primary" onClick={async () => {
+                    if (!estateForm.title.trim()) { notify('Document title required.'); return; }
+                    try {
+                      await api.upsertEstateDoc(estateForm.id || null, estateForm.title, estateForm.category, estateForm.location, estateForm.notes, estateForm.verified);
+                      setEstateForm({ id: '', title: '', category: 'Will / Trust', location: '', notes: '', verified: false });
+                      notify('Estate document saved.');
+                      await refreshAll();
+                    } catch (e) { notify(`${e}`); }
+                  }}>{estateForm.id ? 'Update' : '+ Doc'}</button>
+                </div>
                 <table>
-                  <thead><tr><th>Document / Policy</th><th>Category</th><th>Status</th></tr></thead>
+                  <thead><tr><th>Document / Policy</th><th>Category</th><th>Status</th><th></th></tr></thead>
                   <tbody>
                     {estateDocs.map((d) => (
                       <tr key={d.id}>
                         <td><b>{d.title}</b><div style={{ fontSize: 11, color: 'var(--muted)' }}>{d.location}</div></td>
                         <td>{d.category}</td>
-                        <td><span className={`badge ${d.verified ? 'badge-strong' : 'badge-watch'}`}>{d.verified ? 'Verified' : 'Review'}</span></td>
+                        <td>
+                          <button
+                            className={`badge ${d.verified ? 'badge-strong' : 'badge-watch'}`}
+                            style={{ border: 0, cursor: 'pointer' }}
+                            onClick={async () => {
+                              try {
+                                await api.upsertEstateDoc(d.id, d.title, d.category, d.location, d.notes, !d.verified);
+                                await refreshAll();
+                              } catch (e) { notify(`${e}`); }
+                            }}
+                          >
+                            {d.verified ? 'Verified' : 'Review'}
+                          </button>
+                        </td>
+                        <td className="right" style={{ whiteSpace: 'nowrap' }}>
+                          <button className="btn btn-sm" onClick={() => setEstateForm(d)}>Edit</button>{' '}
+                          <button className="btn btn-sm" onClick={async () => {
+                            if (!window.confirm(`Delete estate document "${d.title}"?`)) return;
+                            try { await api.deleteEstateDoc(d.id); await refreshAll(); } catch (e) { notify(`${e}`); }
+                          }}>Del</button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

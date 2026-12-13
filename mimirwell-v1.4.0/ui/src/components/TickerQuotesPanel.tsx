@@ -4,8 +4,10 @@ import {
   QuoteFetchResult,
   QuoteRefreshReport,
   QuoteSettings,
+  TickerPricePoint,
   TickerRecord,
 } from '../api';
+import { TickerHistorySparkline } from './Charts';
 
 interface Props {
   notify: (msg: string) => void;
@@ -57,6 +59,8 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
   const [refreshing, setRefreshing] = useState(false);
   const [respectManual, setRespectManual] = useState(true);
   const [lastReport, setLastReport] = useState<QuoteRefreshReport | null>(null);
+  const [histSymbol, setHistSymbol] = useState<string | null>(null);
+  const [histPoints, setHistPoints] = useState<TickerPricePoint[]>([]);
 
   const loadAll = async () => {
     try {
@@ -329,7 +333,19 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
           <tbody>
             {tickers.map((t) => (
               <tr key={t.symbol}>
-                <td><strong>{t.symbol}</strong></td>
+                <td>
+                  <strong>{t.symbol}</strong>
+                  {Number(t.prev_close) > 0 && Number(t.last_price) > 0 && (() => {
+                    const prev = Number(t.prev_close);
+                    const cur = Number(t.last_price);
+                    const chgPct = ((cur - prev) / prev) * 100;
+                    return (
+                      <div style={{ fontSize: 11 }} className={chgPct >= 0 ? 'pos' : 'neg'}>
+                        {chgPct >= 0 ? '+' : ''}{chgPct.toFixed(2)}% vs prev
+                      </div>
+                    );
+                  })()}
+                </td>
                 <td>
                   <div>{t.name}</div>
                   <div style={{ fontSize: 11, color: 'var(--muted)' }}>
@@ -360,6 +376,15 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
                   {t.updated_at ? t.updated_at.slice(0, 16).replace('T', ' ') : '—'}
                 </td>
                 <td className="right" style={{ whiteSpace: 'nowrap' }}>
+                  <button className="btn btn-sm" style={{ marginRight: 6 }} onClick={async () => {
+                    if (histSymbol === t.symbol) { setHistSymbol(null); return; }
+                    try {
+                      setHistPoints(await api.listTickerPriceHistory(t.symbol, 90));
+                      setHistSymbol(t.symbol);
+                    } catch (e) { notify(`${e}`); }
+                  }}>
+                    {histSymbol === t.symbol ? 'Hide Chart' : 'History'}
+                  </button>
                   <button className="btn btn-sm btn-primary" onClick={() => handleManualPriceSave(t.symbol)} style={{ marginRight: 6 }}>
                     Save Price
                   </button>
@@ -378,6 +403,11 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
             )}
           </tbody>
         </table>
+        {histSymbol && (
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid var(--border)', background: 'rgba(56, 189, 248, 0.05)' }}>
+            <TickerHistorySparkline symbol={histSymbol} points={histPoints} fmtUsd={(v) => `$${Number(v).toFixed(2)}`} />
+          </div>
+        )}
 
         {lastReport && (
           <div style={{ marginTop: 12, fontSize: 12, color: 'var(--muted)' }}>

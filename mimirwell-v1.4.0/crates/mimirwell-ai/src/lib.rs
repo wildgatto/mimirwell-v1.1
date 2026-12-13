@@ -115,7 +115,7 @@ pub fn ask_wealth_assistant_with_config(
     context_summary: &str,
     cfg: &AiConfig,
 ) -> String {
-    let sys = "You are MimirWell's local-first personal wealth assistant. Be concise, concrete, and numbers-driven.";
+    let sys = "You are MimirWell's personal CFO and wealth strategist. Use the live household snapshot (net worth, cashflow, budgets, bills, holdings, tax lots, TLH) to answer accurately with concrete numbers and actionable next steps. Never invent balances not present in the context.";
     let usr = format!("Household Financial Context:\n{context_summary}\n\nUser Question: {question}");
 
     if cfg.enabled && !cfg.model.trim().is_empty() {
@@ -234,7 +234,7 @@ pub fn run_budget_health_audit_with_config(
     );
     if let Ok(client) = AiClient::new(cfg.clone()) {
         if let Ok(raw) = client.complete_json(sys, &usr) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(val) = extract_json_object(&raw).or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok()) {
                 if let Some(h) = val.get("headline").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                     out.headline = h.to_string();
                 }
