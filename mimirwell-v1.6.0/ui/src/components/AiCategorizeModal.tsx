@@ -145,18 +145,7 @@ export const AiCategorizeModal: React.FC<Props> = ({
   };
 
   return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0,0,0,0.72)',
-        zIndex: 1500,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 20,
-      }}
-    >
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="AI Category Assistant" style={{ zIndex: 1500 }}>
       <div
         className="card"
         style={{

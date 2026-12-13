@@ -1,53 +1,59 @@
-# MimirWell — Version `v1.5.0` Handoff & Context
+# MimirWell — Version `v1.6.0` Handoff & Context
 
-## 1. Current State (`v1.5.0` — Backlog Completion Release)
+## 1. Current State (`v1.6.0` — Complete Platform Hardening, Institutional Analytics & 5-Theme Modular Studio UI)
 
-* **Status:** Completed and verified `v1.5.0` on top of `v1.4.0` (wealth, tax, AI & UI modernization), completing the remaining non-native-dependency backlog across security/backups, multi-currency FX history, OFX & GnuCash investment imports, market technicals/TWR, anomaly detection, multimodal receipt extraction, and frontend UX polish.
-* **Verification:**
-  * `cargo test --workspace`: **32 tests passed, 0 failed** (`1` in `mimirwell-ai`, `22` in `mimirwell-core` lib, `2` in `core_tests`, `3` in `mimirwell-market`, `4` in `mimirwell-planner`).
-  * `npm --prefix ui run build`: `tsc && vite build` (`43` modules) compiled cleanly (`dist/assets/index-2mCtT0-g.js`, `dist/assets/index-C3Pi0oLV.css`).
-  * `cargo build --release -p mimirwell-cli` + `./target/release/mimirwell-cli --db /tmp/mw_v150_smoke.db --run-screener --digest`: compiled and executed cleanly.
-* **Database Path & Schema:** `~/.local/share/mimirwell/mimirwell.db`, `PRAGMA user_version = 21;` (adds `fx_rate_history` table plus `splits.currency` and `splits.base_amount` columns).
+* **Status:** Completed and verified `v1.6.0` on top of `v1.5.0`. Performed a full end-to-end backend, security, tax, market analytics, retirement planning, AI tool-calling, and UI/UX upgrade, plus a complete 5-theme Theme Studio and modular decomposition of `App.tsx` (from `4,507` lines down to a `~500`-line shell + 6 dedicated hub modules).
+* **Verification (All Observed Clean After Final Edits):**
+  * `cargo test --workspace`: **36 tests passed, 0 failed** (`2` in `mimirwell-ai`, `24` in `mimirwell-core` lib, `2` in `core_tests`, `4` in `mimirwell-market`, `4` in `mimirwell-planner`).
+  * `npm --prefix ui run build`: `tsc && vite build` (`53` modules transformed) compiled cleanly (`dist/assets/index-Rm1cUwhp.js`, `dist/assets/index-C7uzvAWG.css`) with zero TypeScript errors.
+  * `cargo build --release -p mimirwell-cli`: compiled cleanly in release profile (`57.15s`), and `./target/release/mimirwell-cli --db /tmp/mw_v160_smoke.db --run-screener --digest` executed cleanly.
+* **Database Path & Schema:** `~/.local/share/mimirwell/mimirwell.db`, `PRAGMA user_version = 22;` (extends `tax_lots`/`lot_disposals` for Form 8949 columns `acquired_date`, `lot_id`, `wash_sale_disallowed`, `form_8949_box`, extends `budgets.period`, and persists sealed `.vault.key` secrets for AI/quote/SimpleFIN tokens).
+* **Pure-Rust Offline Guarantee:** Zero native `sqlcipher` or `keyring` system dependencies introduced (`ring`, `sha2`, `subtle`, `rusqlite`, `flate2`, `rust_decimal` remain self-contained in the offline Cargo cache).
 * **SQLite WAL Safety:** Close any running `mimirwell` process (`pkill -x mimirwell`) before upgrading packages or restoring backups.
-* **Demo Data Policy:** Strictly opt-in via **6. Vault & Data Hub → Book Management → Load Demo Book**.
+* **Demo Data Policy:** Strictly opt-in via Command Center Welcome Checklist or **6. Vault & Estate → Book Management → Load Demo Book**.
 
 ---
 
-## 2. Implemented in `v1.5.0`
+## 2. Implemented in `v1.6.0`
 
-### Security, Encrypted Backups & Complete Archives (`mimirwell-core/src/db.rs`, `src-tauri/src/lib.rs`)
-* **Authenticated `.mwbak` Encrypted Export & Restore:** Added `export_encrypted_backup` and `restore_encrypted_backup` using pure-Rust `MWBAK1` authenticated format (100k-round key derivation + SHA-256 CTR encryption + HMAC-SHA256 verification + `flate2` gzip compression) bundling the live SQLite backup plus receipt files without external C dependencies (`SQLCipher`/`keyring`). Wrong passphrases fail MAC verification cleanly.
-* **Receipt Bundle Archiving:** Updated `backup_to_directory` and `restore_from_backup` to pack and restore `mimirwell_receipts_{stamp}.tar.gz` alongside `.db` backups.
+### Security, Crypto & Ledger Atomicity (`mimirwell-core`, `mimirwell-ai`, `src-tauri`)
+* **Sealing Local Secrets (`db.rs`, `src-tauri/src/lib.rs`):** Per-install `.vault.key` (`0600` Unix perms via `restrict_file_perms` / `restrict_dir_perms`) seals SimpleFIN claim tokens, API keys, and AI bearer keys in SQLite (`v1:` prefix) and returns masked `••••` previews to the frontend via `get_ai_config` / `get_quote_settings`.
+* **Hardened Vault Passphrase (`db.rs`):** Upgraded passphrase hashing to `PBKDF2-HMAC-SHA256` with legacy fallback migration and constant-time equality (`subtle::ConstantTimeEq`), plus `require_unlocked` enforcement across sensitive Tauri IPC handlers and synchronized `vault_unlocked` state on backup restores.
+* **Private Staging & `MWBAK2` Archives (`db.rs`):** Replaced `/tmp` backup staging with private `0700` `.tmp_stage` directory inside the backup parent; upgraded `.mwbak` format to `MWBAK2` encapsulating both SQLite DB and receipt attachments cleanly, plus schema migrations & FX seeding after `restore_from_backup` / `clear_all_data`.
+* **SimpleFIN Basic Auth & HTTP Guard (`simplefin.rs`):** Extracts embedded `https://user:pass@...` credentials into `Authorization: Basic` header while refusing non-HTTPS claim URLs and scrubbing credentials from `body["errors"]`.
+* **Cloud AI PII Redactor (`mimirwell-ai/provider.rs`):** Fixed regex word-boundary preservation for `$100k+` dollar amounts and strengthened `http://` + authority scrubbing.
+* **Transactional Savepoints & Validation (`db.rs`, `io_ofx_csv.rs`, `gnucash_import.rs`):** Wrapped multi-step trades/disposals/inserts in `with_savepoint`, unified `validate_split_currencies` across insert/update/statement commit paths, fixed CSV mapped parsing with `csv::ReaderBuilder`, fixed UTF-8 date slicing & QIF trailing flush, and preserved 6-decimal GnuCash quantities & tax-lot creation on security buys.
 
-### Multi-Currency Double-Entry & Historical FX (`mimirwell-core/src/db.rs`)
-* **Schema v21 (`fx_rate_history` & Split Base Amounts):** Added `fx_rate_history`, `splits.currency`, `splits.base_amount`, `convert_to_base_currency_on_date`, and historical rate snapshotting inside `upsert_fx_rate`.
-* **Cross-Currency Ledger Validation & Date-Aware Reports:** Upgraded `insert_transaction_with_review` for cross-currency double-entry validation (`<= $0.05` USD tolerance) and updated `get_cash_flow_sankey` + `get_period_comparison` for date-aware FX conversion and **Other Income** bucketing.
+### Tax Engine, Portfolio Risk & Market Analytics (`mimirwell-core`, `mimirwell-market`)
+* **AvgCost Method, Multi-Year Carryforward, NIIT & Form 8949 (`db.rs`, `lots.rs`, `reports.rs`):**
+  * Added `avgcost` lot disposal plus `lot_method` support inside `simulate_pre_trade`.
+  * Added `acquired_date`, `lot_id`, `wash_sale_disallowed`, and `form_8949_box` (`A`/`B`/`D`/`E`) on `LotDisposalRecord`.
+  * Added IRS Form 8949 Part I/II exporter (`export_form_8949` CSV/HTML) and multi-year `$3,000` ordinary-income loss carryforward + `3.8%` Net Investment Income Tax estimation on `AnnualTaxSummary`.
+* **Portfolio Risk, Benchmark & Attribution (`analytics.rs`, `db.rs`):**
+  * Removed fake `14.8%` SPY fallback (`benchmark_has_live_data` flag), eliminated `0/0` NaN edge cases, and added `PortfolioAnalytics` concentration metrics (`top1_weight_pct`, `top3_weight_pct`, `hhi_score`, `concentration_warnings`), annualized `volatility_pct`, `sharpe_ratio`, `max_drawdown_pct`, `beta_vs_spy`, and `benchmark_series`.
+  * Added new backend endpoints exposed via Tauri IPC and wired in UI: `get_monthly_cashflow_bars`, `get_net_worth_attribution`, `project_dividends`, `list_fx_rate_history`, `export_form_8949`, `refresh_screener_technicals`, and `get_budget_mode`.
 
-### OFX & GnuCash Investment Imports (`io_ofx_csv.rs`, `gnucash_import.rs`)
-* **OFX Investment Parsing:** Added case-insensitive OFX `<STMTTRN>` plus `<BUYSTOCK>`, `<SELLSTOCK>`, `<BUYMF>`, `<SELLMF>`, and `<INCOME>` parsing inside `parse_ofx_rows`.
-* **GnuCash Quantities, PriceDB & Closed Account Preservation:** Added `split:quantity`, `cmdty:id`, and `pricedb`/`prices` parsing to populate real GnuCash security holdings/prices, and routed skipped closed/hidden legs through a `gnc_closed_equity` placeholder so multi-leg books remain balanced.
+### 50-State Retirement Planner & Tool-Calling AI CFO (`mimirwell-planner`, `mimirwell-ai`, `src-tauri`)
+* **Retirement Planner Depth (`mimirwell-planner`):** Added 50-state+DC retirement tax estimator (`state_code`, `est_state_tax_yr1`), full `10%–37%` federal brackets + NIIT, Multi-Year Roth Conversion Ladder (`roth_ladder` + `target_roth_bracket_pct`), FIRE 25x & Coast FIRE target/reached check, Guyton-Klinger guardrails in Monte Carlo, 3 deterministic SoRR stress tests (`stress_tests`), After-Tax Estate Legacy summary (`estate_legacy`), and month-by-month `DebtAmortizationPoint` schedules on Snowball vs Avalanche.
+* **Live Read-Only Finance Tool Host (`mimirwell-ai` + `src-tauri`):** Added `ReadOnlyFinanceToolHost` and 4-step `ask_wealth_assistant_with_tools` orchestration backed by `TauriToolHost` querying accounts/net worth, category spend, monthly cashflow, tax lots, and quotes directly during AI Q&A.
 
-### Market Technicals, TWR & Anomaly Detection (`mimirwell-market`, `db.rs`)
-* **Holding-Weighted Portfolio TWR (`analytics.rs`):** Replaced household net-worth approximation with `ticker_price_history`-weighted portfolio `twr_pct`.
-* **Yahoo 1Y Technicals (`quotes.rs`):** Added `compute_technicals_from_closes` and `fetch_yahoo_chart_technicals` computing `rsi_14`, `momentum_6m_pct`, and `sma_200_ratio` purely from chart closes (removed an accidental duplicate block in `quotes.rs` and added offline unit coverage).
-* **Watchlist Deletion & Anomaly Engine (`db.rs`, `src-tauri`):** Added `delete_watchlist_item` and `detect_anomalies_and_duplicates` (duplicate charges within 3 days + merchant spending spikes) wired into `action_inbox` and Tauri commands.
-
-### Multimodal Vision Receipts & Frontend Completion (`mimirwell-ai`, `src-tauri`, `ui/src/`)
-* **Multimodal Receipt Vision (`mimirwell-ai`, `src-tauri/src/lib.rs`):** Added `complete_json_with_image` (Ollama, OpenAI, Anthropic, Gemini), `extract_receipt_details_with_image`, shared `extract_receipt_blocking` helper, and `extract_receipt_preview` command; wired **AI / OCR Extract** button in `ReceiptsPanel.tsx`.
-* **Full Register Batching, Print & Vault Polish (`AiCategorizeModal.tsx`, `styles.css`, `api.ts`, `App.tsx`):**
-  * Removed `.slice(0, 75)` cap in `AiCategorizeModal.tsx` with toggleable full-list or 100-row batch pagination.
-  * Added `@media print` rules in `styles.css`.
-  * Wired Watchlist `Del` buttons, Cash Register 50-row pagination + sortable `Date`/`Description`/`Amount` column headers + `Export CSV`/`Print` toolbar actions, Vault section filter pills (`All`, `Imports`, `Backups/.mwbak/Tax`, `Estate/ICE/Insurance`, `System/AI/Alerts/FX/Categories`), `.mwbak` encrypted backup Export/Restore UI, Custom Asset & Liability Categories CRUD, and delete confirmations across ledger/rules/budgets/bills/watchlists/lots/goals/debts/SimpleFIN/alerts/insurance.
+### Theme Studio, Fancy Charts & 6-Hub Modular Frontend (`ui/src/`)
+* **5 Curated Themes & Cozy/Compact Density (`styles.css`, `ThemeStudioModal.tsx`):** Added `obsidian`, `midnight-emerald`, `nordic-slate`, `ivory-editorial` (`light` alias), and `warm-parchment`; eradicated hardcoded dark hex/rgba overrides so light themes render crisp high-contrast ink; added collapsible sidebar icon rail, sticky backdrop-blur topbar, Privacy Mode (`$•••••` mask via `fmtUsd`), Cozy/Compact density toggle, `:focus-visible` outlines, responsive `.subtabs` wrapping, and ARIA dialog/tablist/status attributes.
+* **Upgraded Interactive SVG Visualizations (`Charts.tsx`):** Added hover tooltips/crosshairs and theme-variable stroke/fill styling across `DonutChart`, `MonthlyCashflowBarChart`, `SankeyFlowChart` (hover stream highlight & % share), `DebtAmortizationChart`, `PortfolioBenchmarkChart`, `RetirementTaxStackChart` (MAGI/RMD/Tax + IRMAA cliff), `CohortHeatmapStrip` (1928–2025 interactive strip), `RadialScoreGauge`, `MiniTrendSparkline`, and `TickerHistorySparkline`.
+* **Modular Hub Architecture (`ui/src/components/hubs/`):** Split monolithic `App.tsx` into `CommandCenterHub.tsx` (with `CustomDashboardPanel` multi-widget views and on-demand `detectAnomalies` spike/duplicate scanning), `CashFlowHub.tsx`, `PortfolioHub.tsx` (with `findTlhOpportunities` Tax-Loss Harvesting Radar), `GoalsDebtHub.tsx`, `RetirementTaxHub.tsx`, and `VaultHub.tsx`, plus reusable `StatementImportModal.tsx`, `SearchableAccountCombobox.tsx`, and `ConfirmDialog.tsx` (eliminating all `window.confirm` popups across hubs and panels, fixing negative return `+`/`pos` badge bug, fixing `simAcct` hardcoded default, removing dead state, and wiring `deleteAllocationTarget`, `attachReceipt`, `upsertFxRate`, `listFxRateHistory`, `listReconciliationSessions`, and `upsertBudgetWithPeriod`).
 
 ---
 
-## 3. Remaining / Future Considerations
+## 3. Verification & Remaining Future Ideas
 
-* Optional native **SQLCipher** encryption + OS **keyring** credential storage (deferred to keep pure-Rust cross-platform offline builds clean; portable `.mwbak` encrypted backups cover offline backup security).
-* Breaking up `ui/src/App.tsx` into per-hub React components and optional virtualized scrolling for 10k+ row tables (50/page pagination now handles large ledgers cleanly).
-* Live Fedora desktop QA across `v1.4.0`–`v1.5.0` flows and full desktop packaging (`APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`).
+* Verified offline with zero skipped tests (`36` Rust tests passed, `53`-module `tsc && vite build` clean, release CLI smoke run clean).
+* Future optional enhancements: full desktop Linux AppImage/RPM build on release host (`APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build`) + manual GUI QA pass across all 5 themes and light/dark print sheets.
+* **Planned for Next Version (`v1.6.1` / `v1.7.0`) — Windows Desktop & CLI Build Support:**
+  1. **Cross-Platform Data Dir (`mimirwell_core::default_data_dir`):** Replace `std::env::var("HOME")` (`src-tauri/src/lib.rs:199`, `crates/mimirwell-cli/src/main.rs:39`, and `crates/mimirwell-core/src/db.rs` lines `4474, 4526, 4603, 4696, 4766, 4851`) with `%LOCALAPPDATA%\mimirwell` on `#[cfg(windows)]` (`$HOME/.local/share/mimirwell` on Unix).
+  2. **Windows Icon & Bundle Config:** Add `src-tauri/icons/icon.ico` to `src-tauri/tauri.conf.json` (`bundle.icon`) and enable Windows `nsis` / `msi` bundling + add `build_windows.ps1` (or Linux `cargo-xwin` + `makensis` / GitHub Actions workflow). Host `ai` currently only has `x86_64-unknown-linux-gnu` installed (`x86_64-pc-windows-msvc` / `makensis` / `cargo-xwin` not installed yet).
 
 ---
 
 ## 4. Build Host & Drive Sync
-* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs live in `/home/greg/GoogleDrive/mimirwell/v1.5.0/`.
+* **Repo Root README:** Updated `/mnt/ssd/source/mimirwell-v1.1/README.md` to point to `mimirwell-v1.6.0/`.
+* **Google Drive Mount (`ai`):** Mounted locally at `/home/greg/GoogleDrive`. Release handoff docs (`HANDOFF.md`, `AGENTS.md`, `README.md`, `ROOT_AGENTS.md`) synced directly to `/home/greg/GoogleDrive/mimirwell/v1.6.0/`.

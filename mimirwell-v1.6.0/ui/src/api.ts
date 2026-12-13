@@ -91,6 +91,16 @@ export interface PortfolioAnalytics {
   mwr_irr_pct?: number;
   sector_breakdown?: { sector: string; market_value: string; weight_pct: number }[]; est_annual_dividends: string; portfolio_yield_pct: number;
   weighted_expense_ratio_pct: number; est_annual_fee_drag: string; benchmark_spy_ytd_pct: number;
+  benchmark_has_live_data?: boolean;
+  top1_weight_pct?: number;
+  top3_weight_pct?: number;
+  hhi_score?: number;
+  concentration_warnings?: string[];
+  volatility_pct?: number;
+  sharpe_ratio?: number;
+  max_drawdown_pct?: number;
+  beta_vs_spy?: number;
+  benchmark_series?: BenchmarkPoint[];
   drift_rows: { asset_class: string; actual_value: string; actual_pct: number; target_pct: number; drift_pct: number; rebalance_action: string; }[];
 }
 export interface ScreenerResult {
@@ -111,6 +121,7 @@ export interface SavingsGoal {
 }
 export interface BudgetStatus {
   id: string; account_id: string; account_name: string; monthly_limit: string;
+  period?: string;
   rollover: boolean; actual_spent: string; remaining: string; pct_used: number;
 }
 export interface CashflowForecastPoint {
@@ -153,6 +164,37 @@ export interface RetirementInput {
   healthcare_bridge_annual: number; part_time_income_annual: number; part_time_years: number;
   expected_return_pct: number; inflation_pct: number;
   life_event_year_offset: number; life_event_delta: number;
+  state_code?: string;
+  filing_status?: string;
+  enable_roth_ladder?: boolean;
+  target_roth_bracket_pct?: number;
+  enable_guardrails?: boolean;
+}
+export interface RothLadderYear {
+  year_offset: number;
+  spouse_a_age: number;
+  converted_amount: number;
+  est_conversion_tax: number;
+  remaining_traditional: number;
+  projected_roth: number;
+  bracket_note: string;
+}
+export interface StressTestResult {
+  name: string;
+  description: string;
+  survived: boolean;
+  min_balance: number;
+  ending_balance: number;
+  years_depleted: number | null;
+}
+export interface EstateLegacySummary {
+  horizon_age_a: number;
+  projected_gross_estate_p50: number;
+  projected_taxable_bucket: number;
+  projected_traditional_bucket: number;
+  projected_roth_bucket: number;
+  est_heir_income_tax_drag: number;
+  projected_after_tax_legacy_p50: number;
 }
 export interface YearlyProjection {
   year: number; spouse_a_age: number; spouse_b_age: number;
@@ -169,6 +211,13 @@ export interface RetirementResult {
   peak_est_rmd?: number;
   recommended_annual_roth_conversion?: number;
   ss_claiming_notes?: string;
+  fire_number?: number;
+  coast_fire_target?: number;
+  coast_fire_reached?: boolean;
+  roth_ladder?: RothLadderYear[];
+  stress_tests?: StressTestResult[];
+  estate_legacy?: EstateLegacySummary | null;
+  est_state_tax_yr1?: number;
 }
 
 export interface TlhCandidate {
@@ -185,9 +234,15 @@ export interface TlhCandidate {
   wash_sale_reason: string;
   replacement_etfs: string[];
 }
+export interface DebtAmortizationPoint {
+  month: number;
+  snowball_remaining: number;
+  avalanche_remaining: number;
+}
 export interface DebtPayoffComparison {
   snowball_months: number; snowball_interest: number;
   avalanche_months: number; avalanche_interest: number; interest_saved_by_avalanche: number;
+  schedule?: DebtAmortizationPoint[];
 }
 
 
@@ -352,12 +407,16 @@ export interface LotDisposalRecord {
   account_id: string;
   account_name: string;
   ticker: string;
+  acquired_date?: string;
   disposed_date: string;
   shares: string;
   proceeds: string;
   cost_basis: string;
   realized_gain: string;
   is_long_term: boolean;
+  lot_id?: string | null;
+  wash_sale_disallowed?: string;
+  form_8949_box?: string;
 }
 
 export interface AnnualTaxSummary {
@@ -367,6 +426,11 @@ export interface AnnualTaxSummary {
   short_term_realized_gain: string;
   long_term_realized_gain: string;
   total_realized_gain: string;
+  loss_carryforward_applied?: string;
+  ordinary_income_offset?: string;
+  next_year_loss_carryforward?: string;
+  net_taxable_gain_loss?: string;
+  niit_38_est?: string;
   disposals: LotDisposalRecord[];
 }
 
@@ -838,6 +902,42 @@ export interface BudgetHealthAudit {
   used_ai: boolean;
 }
 
+export interface MonthlyCashflowBar {
+  month: string;
+  income: string;
+  expense: string;
+  net_savings: string;
+}
+
+export interface NetWorthAttribution {
+  start_date: string;
+  end_date: string;
+  start_net_worth: string;
+  end_net_worth: string;
+  total_change: string;
+  pct_change: number;
+  market_gain_est: string;
+  cash_savings_est: string;
+  debt_paydown_est: string;
+}
+
+export interface DividendProjectionRow {
+  ticker: string;
+  account_name: string;
+  tax_bucket: string;
+  annual_dividend: string;
+  est_monthly_dividend: string;
+  yield_pct: number;
+  est_annual_qualified: string;
+  cadence: string;
+}
+
+export interface BenchmarkPoint {
+  date: string;
+  portfolio_pct: number;
+  spy_pct: number;
+}
+
 export interface ExtractedReceipt {
   merchant: string;
   total: string;
@@ -940,7 +1040,7 @@ export const api = {
   upsertEstateDoc: (id: string | null, title: string, category: string, location: string, notes: string, verified: boolean) =>
     invoke<string>('upsert_estate_doc', { id, title, category, location, notes, verified }),
   deleteEstateDoc: (id: string) => invoke<void>('delete_estate_doc', { id }),
-  simulateTrade: (req: { account_id: string; ticker: string; action: string; shares: string; price: string; estimated_magi_before: number; }) => invoke<PreTradeSimulation>('simulate_trade', { req }),
+  simulateTrade: (req: { account_id: string; ticker: string; action: string; shares: string; price: string; estimated_magi_before: number; lot_method?: string | null; }) => invoke<PreTradeSimulation>('simulate_trade', { req }),
   commitTrade: (args: { accountId: string; ticker: string; assetClass: string; action: string; shares: string; price: string; }) => invoke<string>('commit_trade', args),
   runRetirement: (input: RetirementInput) => invoke<RetirementResult>('run_retirement', { input }),
   runHistoricalBacktest: (input: RetirementInput, options: BacktestOptions) =>
@@ -1143,10 +1243,34 @@ export const api = {
     invoke<string>('restore_encrypted_backup', { path, passphrase }),
   extractReceiptPreview: (sourcePath: string) =>
     invoke<ExtractedReceipt>('extract_receipt_preview', { sourcePath }),
+  getMonthlyCashflowBars: (months?: number) =>
+    invoke<MonthlyCashflowBar[]>('get_monthly_cashflow_bars', { months: months ?? 12 }),
+  getNetWorthAttribution: () =>
+    invoke<NetWorthAttribution>('get_net_worth_attribution'),
+  projectDividends: () =>
+    invoke<DividendProjectionRow[]>('project_dividends'),
+  listFxRateHistory: (currency?: string | null) =>
+    invoke<[string, string, number][]>('list_fx_rate_history', { currency: currency ?? null }),
+  exportForm8949: (year: number, format: 'csv' | 'html', path: string) =>
+    invoke<string>('export_form_8949', { year, format, path }),
+  refreshScreenerTechnicals: () =>
+    invoke<number>('refresh_screener_technicals'),
+  getBudgetMode: () =>
+    invoke<string>('get_budget_mode'),
 };
 
-export function fmtUsd(v: string | number | null | undefined): string {
+let globalPrivacyMode = false;
+export function setPrivacyModeEnabled(v: boolean) {
+  globalPrivacyMode = v;
+}
+
+export function fmtUsdRaw(v: string | number | null | undefined): string {
   const n = Number(v ?? 0);
   if (!Number.isFinite(n)) return '$0.00';
   return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}
+
+export function fmtUsd(v: string | number | null | undefined): string {
+  if (globalPrivacyMode) return '$•••••';
+  return fmtUsdRaw(v);
 }

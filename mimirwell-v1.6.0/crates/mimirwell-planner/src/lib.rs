@@ -53,17 +53,30 @@ pub struct DebtAccountInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebtAmortizationPoint {
+    pub month: u32,
+    pub snowball_balance: f64,
+    pub avalanche_balance: f64,
+    pub snowball_interest_cum: f64,
+    pub avalanche_interest_cum: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebtPayoffComparison {
     pub snowball_months: u32,
     pub snowball_interest: f64,
     pub avalanche_months: u32,
     pub avalanche_interest: f64,
     pub interest_saved_by_avalanche: f64,
+    #[serde(default)]
+    pub schedule: Vec<DebtAmortizationPoint>,
 }
 
-fn simulate_debt_strategy(mut debts: Vec<DebtAccountInput>, extra_monthly: f64, avalanche: bool) -> (u32, f64) {
+fn simulate_debt_strategy(mut debts: Vec<DebtAccountInput>, extra_monthly: f64, avalanche: bool) -> (u32, f64, Vec<(f64, f64)>) {
     let mut months = 0u32;
     let mut total_interest = 0.0;
+    let init_bal: f64 = debts.iter().map(|d| d.balance.max(0.0)).sum();
+    let mut trace = vec![(init_bal.round(), 0.0)];
     while months < 480 && debts.iter().any(|d| d.balance > 0.01) {
         months += 1;
         let mut pool = extra_monthly;
@@ -93,21 +106,45 @@ fn simulate_debt_strategy(mut debts: Vec<DebtAccountInput>, extra_monthly: f64, 
                 pool -= extra;
             }
         }
+        let rem_bal: f64 = debts.iter().map(|d| d.balance.max(0.0)).sum();
+        trace.push((rem_bal.round(), total_interest.round()));
     }
-    (months, total_interest.round())
+    (months, total_interest.round(), trace)
 }
 
 pub fn compare_debt_payoff(debts: &[DebtAccountInput], extra_monthly: f64) -> DebtPayoffComparison {
-    let (sm, si) = simulate_debt_strategy(debts.to_vec(), extra_monthly, false);
-    let (am, ai) = simulate_debt_strategy(debts.to_vec(), extra_monthly, true);
+    let (sm, si, s_trace) = simulate_debt_strategy(debts.to_vec(), extra_monthly, false);
+    let (am, ai, a_trace) = simulate_debt_strategy(debts.to_vec(), extra_monthly, true);
+    let max_len = s_trace.len().max(a_trace.len());
+    let last_si = s_trace.last().map(|x| x.1).unwrap_or(si);
+    let last_ai = a_trace.last().map(|x| x.1).unwrap_or(ai);
+    let mut schedule = Vec::with_capacity(max_len);
+    for m in 0..max_len {
+        let sb = s_trace.get(m).map(|x| x.0).unwrap_or(0.0);
+        let sic = s_trace.get(m).map(|x| x.1).unwrap_or(last_si);
+        let ab = a_trace.get(m).map(|x| x.0).unwrap_or(0.0);
+        let aic = a_trace.get(m).map(|x| x.1).unwrap_or(last_ai);
+        schedule.push(DebtAmortizationPoint {
+            month: m as u32,
+            snowball_balance: sb,
+            avalanche_balance: ab,
+            snowball_interest_cum: sic,
+            avalanche_interest_cum: aic,
+        });
+    }
     DebtPayoffComparison {
         snowball_months: sm,
         snowball_interest: si,
         avalanche_months: am,
         avalanche_interest: ai,
         interest_saved_by_avalanche: (si - ai).max(0.0).round(),
+        schedule,
     }
 }
+
+fn default_state_code() -> String { "NONE".to_string() }
+fn default_filing_status() -> String { "MFJ".to_string() }
+fn default_target_roth_pct() -> f64 { 22.0 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetirementInput {
@@ -128,6 +165,73 @@ pub struct RetirementInput {
     pub inflation_pct: f64,
     pub life_event_year_offset: u32, // e.g., 2 years from now
     pub life_event_delta: f64,       // positive = inheritance/windfall, negative = home/RV purchase
+    #[serde(default = "default_state_code")]
+    pub state_code: String,
+    #[serde(default = "default_filing_status")]
+    pub filing_status: String,       // "MFJ" | "SINGLE"
+    #[serde(default)]
+    pub enable_roth_ladder: bool,
+    #[serde(default = "default_target_roth_pct")]
+    pub target_roth_bracket_pct: f64, // e.g. 22.0 or 24.0
+    #[serde(default)]
+    pub enable_guardrails: bool,
+}
+
+impl Default for RetirementInput {
+    fn default() -> Self {
+        Self {
+            spouse_a_age: 57,
+            spouse_b_age: 55,
+            spouse_a_ss_age: 67,
+            spouse_b_ss_age: 67,
+            spouse_a_ss_annual: 34_000.0,
+            spouse_b_ss_annual: 26_000.0,
+            taxable_balance: 300_000.0,
+            traditional_balance: 700_000.0,
+            roth_balance: 200_000.0,
+            annual_spending: 88_000.0,
+            healthcare_bridge_annual: 16_000.0,
+            part_time_income_annual: 24_000.0,
+            part_time_years: 4,
+            expected_return_pct: 6.5,
+            inflation_pct: 2.5,
+            life_event_year_offset: 0,
+            life_event_delta: 0.0,
+            state_code: "NONE".into(),
+            filing_status: "MFJ".into(),
+            enable_roth_ladder: false,
+            target_roth_bracket_pct: 22.0,
+            enable_guardrails: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RothLadderYear {
+    pub year: u32,
+    pub spouse_a_age: u32,
+    pub trad_start: f64,
+    pub conversion_amount: f64,
+    pub est_tax_on_conversion: f64,
+    pub trad_end: f64,
+    pub roth_end: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StressTestResult {
+    pub name: String,
+    pub survived: bool,
+    pub min_balance: f64,
+    pub ending_balance: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EstateLegacySummary {
+    pub taxable_end_p50: f64,
+    pub roth_end_p50: f64,
+    pub trad_end_p50: f64,
+    pub est_heir_tax_drag: f64,
+    pub net_after_tax_legacy: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +267,20 @@ pub struct RetirementResult {
     pub recommended_annual_roth_conversion: f64,
     #[serde(default)]
     pub ss_claiming_notes: String,
+    #[serde(default)]
+    pub fire_number: f64,
+    #[serde(default)]
+    pub coast_fire_target: f64,
+    #[serde(default)]
+    pub coast_fire_reached: bool,
+    #[serde(default)]
+    pub roth_ladder: Vec<RothLadderYear>,
+    #[serde(default)]
+    pub stress_tests: Vec<StressTestResult>,
+    #[serde(default)]
+    pub estate_legacy: Option<EstateLegacySummary>,
+    #[serde(default)]
+    pub est_state_tax_yr1: f64,
 }
 
 fn rmd_divisor(age: u32) -> f64 {
@@ -175,47 +293,119 @@ fn rmd_divisor(age: u32) -> f64 {
     }
 }
 
-fn estimate_mfj_federal_tax(ordinary_income: f64, ltcg_income: f64) -> f64 {
-    let std_ded = 32_200.0;
+pub fn state_effective_retirement_tax_rate(state_code: &str) -> (f64, bool) {
+    // Returns (effective marginal/blended retirement income rate, exempts Social Security)
+    match state_code.trim().to_ascii_uppercase().as_str() {
+        "NONE" | "" | "AK" | "FL" | "NV" | "NH" | "SD" | "TN" | "TX" | "WA" | "WY" => (0.0, true),
+        "IL" | "MS" | "PA" => (0.0, true), // exempts most retirement distributions & SS
+        "IA" => (0.015, true),
+        "AL" | "AZ" | "OH" | "ND" => (0.025, true),
+        "CO" | "GA" | "IN" | "KY" | "MI" | "NC" | "OK" | "SC" | "UT" => (0.0425, true),
+        "ID" | "LA" | "MD" | "MO" | "NE" | "VA" | "WI" => (0.052, true),
+        "MA" | "CT" | "NM" | "RI" | "VT" | "WV" | "MN" | "MT" | "KS" => (0.058, false),
+        "NY" | "NJ" | "OR" | "ME" | "HI" | "DC" => (0.068, true),
+        "CA" => (0.085, true),
+        _ => (0.045, true),
+    }
+}
+
+fn estimate_federal_and_state_tax(
+    ordinary_income: f64,
+    ltcg_income: f64,
+    ss_income: f64,
+    filing_status: &str,
+    state_code: &str,
+) -> (f64, f64) {
+    let is_single = filing_status.eq_ignore_ascii_case("SINGLE");
+    let std_ded = if is_single { 16_100.0 } else { 32_200.0 };
     let taxable_ord = (ordinary_income - std_ded).max(0.0);
-    // Progressive 2026 MFJ ordinary brackets approximation: 10% up to 24.8k, 12% to 100.8k, 22% to 211.4k, 24%+ above
+    let scale = if is_single { 0.5 } else { 1.0 };
+    let b10 = 24_800.0 * scale;
+    let b12 = 100_800.0 * scale;
+    let b22 = 211_400.0 * scale;
+    let b24 = 403_550.0 * scale;
+    let b32 = 512_450.0 * scale;
+    let b35 = 768_700.0 * scale;
+
     let mut ord_tax = 0.0;
-    let b1 = taxable_ord.min(24_800.0);
-    ord_tax += b1 * 0.10;
-    if taxable_ord > 24_800.0 {
-        let b2 = (taxable_ord - 24_800.0).min(76_000.0);
-        ord_tax += b2 * 0.12;
+    let mut rem = taxable_ord;
+    let brackets = [
+        (b10, 0.10),
+        (b12 - b10, 0.12),
+        (b22 - b12, 0.22),
+        (b24 - b22, 0.24),
+        (b32 - b24, 0.32),
+        (b35 - b32, 0.35),
+        (f64::MAX, 0.37),
+    ];
+    for (width, rate) in brackets {
+        if rem <= 0.0 {
+            break;
+        }
+        let slice = rem.min(width);
+        ord_tax += slice * rate;
+        rem -= slice;
     }
-    if taxable_ord > 100_800.0 {
-        let b3 = (taxable_ord - 100_800.0).min(110_600.0);
-        ord_tax += b3 * 0.22;
-    }
-    if taxable_ord > 211_400.0 {
-        ord_tax += (taxable_ord - 211_400.0) * 0.24;
-    }
-    // 0% LTCG up to ~98.9k taxable total, 15% above
+
+    let ltcg_0 = 98_900.0 * scale;
+    let ltcg_15 = 613_700.0 * scale;
     let total_taxable = taxable_ord + ltcg_income.max(0.0);
-    let ltcg_tax = if total_taxable <= 98_900.0 {
+    let ltcg_tax = if total_taxable <= ltcg_0 {
         0.0
+    } else if total_taxable <= ltcg_15 {
+        (total_taxable - ltcg_0).min(ltcg_income.max(0.0)) * 0.15
     } else {
-        (total_taxable - 98_900.0).min(ltcg_income.max(0.0)) * 0.15
+        let base_15 = (ltcg_15 - total_taxable.max(ltcg_0).min(ltcg_15)).max(0.0).min(ltcg_income);
+        let top_20 = (total_taxable - ltcg_15).min(ltcg_income.max(0.0));
+        base_15 * 0.15 + top_20 * 0.20
     };
-    ord_tax + ltcg_tax
+
+    // 3.8% NIIT on investment income above $250k MFJ / $200k Single
+    let niit_thresh = if is_single { 200_000.0 } else { 250_000.0 };
+    let magi = ordinary_income + ltcg_income.max(0.0);
+    let niit = if magi > niit_thresh && ltcg_income > 0.0 {
+        ltcg_income.min(magi - niit_thresh) * 0.038
+    } else {
+        0.0
+    };
+
+    let (st_rate, ss_exempt) = state_effective_retirement_tax_rate(state_code);
+    let st_base = if ss_exempt {
+        (ordinary_income - ss_income + ltcg_income.max(0.0) - std_ded * 0.4).max(0.0)
+    } else {
+        (ordinary_income + ltcg_income.max(0.0) - std_ded * 0.4).max(0.0)
+    };
+    let state_tax = st_base * st_rate;
+    (ord_tax + ltcg_tax + niit + state_tax, state_tax)
 }
 
 pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
     let horizon: usize = 33;
     let real_mean = (input.expected_return_pct - input.inflation_pct) / 100.0;
     let vol = 0.12_f64;
-    // SECURE 2.0: birth year <= 1959 (age >= 67 in 2026) uses age 73; younger cohorts use age 75
     let rmd_start_age: u32 = if input.spouse_a_age >= 67 { 73 } else { 75 };
+    let is_single = input.filing_status.eq_ignore_ascii_case("SINGLE");
+    let irmaa_cliff: f64 = if is_single { 109_000.0 } else { 218_000.0 };
+    let bracket_ceiling_gross: f64 = if is_single {
+        if input.target_roth_bracket_pct >= 24.0 { 201_775.0 + 16_100.0 } else { 105_700.0 + 16_100.0 }
+    } else if input.target_roth_bracket_pct >= 24.0 {
+        403_550.0 + 32_200.0
+    } else {
+        211_400.0 + 32_200.0
+    };
 
     let paths = 400usize;
     let mut yearly_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(paths); horizon];
     let mut yearly_rmd_sums: Vec<f64> = vec![0.0; horizon];
     let mut yearly_tax_sums: Vec<f64> = vec![0.0; horizon];
+    let mut yearly_state_tax_sums: Vec<f64> = vec![0.0; horizon];
     let mut yearly_magi_sums: Vec<f64> = vec![0.0; horizon];
+    let mut end_tax_samples: Vec<f64> = Vec::with_capacity(paths);
+    let mut end_trad_samples: Vec<f64> = Vec::with_capacity(paths);
+    let mut end_roth_samples: Vec<f64> = Vec::with_capacity(paths);
     let mut successes = 0usize;
+    let init_total = (input.taxable_balance + input.traditional_balance + input.roth_balance).max(1.0);
+    let base_wr = (input.annual_spending / init_total).clamp(0.02, 0.08);
 
     let mut seed: u64 = 0x5EED_CAFE_2026_1210;
     let mut next_u01 = || -> f64 {
@@ -228,6 +418,7 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
         let mut trad_b = input.traditional_balance.max(0.0);
         let mut roth_b = input.roth_balance.max(0.0);
         let mut survived = true;
+        let mut spend_mult = 1.0_f64;
 
         for y in 0..horizon {
             let age_a = input.spouse_a_age + y as u32;
@@ -242,7 +433,17 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
                 tax_b = (tax_b + input.life_event_delta).max(0.0);
             }
 
-            let mut need = input.annual_spending;
+            if input.enable_guardrails {
+                let port_tot = (tax_b + trad_b + roth_b).max(1.0);
+                let cur_wr = (input.annual_spending * spend_mult) / port_tot;
+                if cur_wr > base_wr * 1.20 {
+                    spend_mult = (spend_mult * 0.90).max(0.78);
+                } else if cur_wr < base_wr * 0.80 {
+                    spend_mult = (spend_mult * 1.08).min(1.20);
+                }
+            }
+
+            let mut need = input.annual_spending * spend_mult;
             if age_a < 65 || age_b < 65 {
                 need += input.healthcare_bridge_annual;
             }
@@ -250,7 +451,6 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             let ss_total = (if age_a >= input.spouse_a_ss_age { input.spouse_a_ss_annual } else { 0.0 })
                 + (if age_b >= input.spouse_b_ss_age { input.spouse_b_ss_annual } else { 0.0 });
 
-            // Mandatory SECURE 2.0 RMD from Traditional bucket
             let rmd_draw = if age_a >= rmd_start_age && trad_b > 0.0 {
                 (trad_b / rmd_divisor(age_a)).min(trad_b)
             } else {
@@ -261,7 +461,6 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             let guaranteed_inflow = part_time + ss_total + rmd_draw;
             let shortfall = (need - guaranteed_inflow).max(0.0);
 
-            // Tax-aware withdrawal order: Taxable -> Traditional -> Roth
             let draw_tax = shortfall.min(tax_b);
             tax_b -= draw_tax;
             let rem1 = (shortfall - draw_tax).max(0.0);
@@ -273,14 +472,36 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             let draw_roth = rem2.min(roth_b);
             roth_b -= draw_roth;
 
-            // Provisional income SS taxability (up to 85%) + ordinary & LTCG taxes
-            let ord_other = part_time + rmd_draw + draw_trad_extra;
-            let prov_inc = ord_other + (draw_tax * 0.4) + (ss_total * 0.5);
-            let ss_taxable = if prov_inc > 44_000.0 { ss_total * 0.85 } else if prov_inc > 32_000.0 { ss_total * 0.50 } else { 0.0 };
-            let est_magi = ord_other + ss_taxable + (draw_tax * 0.35);
-            let tax_owed = estimate_mfj_federal_tax(ord_other + ss_taxable, draw_tax * 0.35);
+            // Optional Multi-Year Roth Conversion before RMD age filling headroom cleanly
+            let mut roth_conv = 0.0;
+            if input.enable_roth_ladder && age_a < rmd_start_age && trad_b > 0.0 {
+                let pre_magi = part_time + draw_trad_extra + (ss_total * 0.85) + (draw_tax * 0.35);
+                let head = (bracket_ceiling_gross.min(irmaa_cliff) - pre_magi).max(0.0);
+                roth_conv = head.min(trad_b);
+                trad_b -= roth_conv;
+                roth_b += roth_conv;
+            }
 
-            // Pay estimated tax drag from remaining buckets
+            let ord_other = part_time + rmd_draw + draw_trad_extra + roth_conv;
+            let prov_inc = ord_other + (draw_tax * 0.4) + (ss_total * 0.5);
+            let ss_taxable = if is_single {
+                if prov_inc > 34_000.0 { ss_total * 0.85 } else if prov_inc > 25_000.0 { ss_total * 0.50 } else { 0.0 }
+            } else if prov_inc > 44_000.0 {
+                ss_total * 0.85
+            } else if prov_inc > 32_000.0 {
+                ss_total * 0.50
+            } else {
+                0.0
+            };
+            let est_magi = ord_other + ss_taxable + (draw_tax * 0.35);
+            let (tax_owed, state_tax_yr) = estimate_federal_and_state_tax(
+                ord_other + ss_taxable,
+                draw_tax * 0.35,
+                ss_taxable,
+                &input.filing_status,
+                &input.state_code,
+            );
+
             let mut tax_rem = tax_owed;
             let t1 = tax_rem.min(tax_b);
             tax_b -= t1;
@@ -291,7 +512,6 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             let t3 = tax_rem.min(roth_b);
             roth_b -= t3;
 
-            // Excess RMD / cashflow goes back to Taxable
             let surplus = (guaranteed_inflow - need - tax_owed).max(0.0);
             tax_b += surplus;
 
@@ -306,8 +526,12 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
             yearly_samples[y].push(total_bal);
             yearly_rmd_sums[y] += rmd_draw;
             yearly_tax_sums[y] += tax_owed;
+            yearly_state_tax_sums[y] += state_tax_yr;
             yearly_magi_sums[y] += est_magi;
         }
+        end_tax_samples.push(tax_b);
+        end_trad_samples.push(trad_b);
+        end_roth_samples.push(roth_b);
         if survived {
             successes += 1;
         }
@@ -339,12 +563,94 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
         });
     }
 
-    let irmaa_cliff = 218_000.0;
-    let bracket_22_gross_ceiling_mfj = 243_600.0; // $211,400 22% taxable ceiling + $32,200 std deduction
     let current_est_magi = projections.first().map(|p| p.est_magi).unwrap_or(input.part_time_income_annual + input.annual_spending * 0.60);
     let irmaa_headroom = (irmaa_cliff - current_est_magi).max(0.0);
-    let roth_headroom = (bracket_22_gross_ceiling_mfj - current_est_magi).max(0.0);
+    let roth_headroom = (bracket_ceiling_gross - current_est_magi).max(0.0);
     let recommended_conv = roth_headroom.min(irmaa_headroom).min(input.traditional_balance.max(0.0)).round();
+
+    // Deterministic Multi-Year Roth Conversion Ladder schedule (pre-RMD years, max 12 yrs)
+    let mut roth_ladder = Vec::new();
+    let mut l_trad = input.traditional_balance.max(0.0);
+    let mut l_roth = input.roth_balance.max(0.0);
+    let pre_rmd_years = (rmd_start_age.saturating_sub(input.spouse_a_age)).min(12) as usize;
+    for y in 0..pre_rmd_years {
+        if l_trad <= 1.0 { break; }
+        let age_a = input.spouse_a_age + y as u32;
+        let pt = if (y as u32) < input.part_time_years { input.part_time_income_annual } else { 0.0 };
+        let ss = (if age_a >= input.spouse_a_ss_age { input.spouse_a_ss_annual } else { 0.0 })
+            + (if (input.spouse_b_age + y as u32) >= input.spouse_b_ss_age { input.spouse_b_ss_annual } else { 0.0 });
+        let base_magi = pt + ss * 0.85;
+        let room = (bracket_ceiling_gross.min(irmaa_cliff) - base_magi).max(0.0);
+        let conv = room.min(l_trad).round();
+        let (tx_with, _) = estimate_federal_and_state_tax(base_magi + conv, 0.0, ss * 0.85, &input.filing_status, &input.state_code);
+        let (tx_without, _) = estimate_federal_and_state_tax(base_magi, 0.0, ss * 0.85, &input.filing_status, &input.state_code);
+        let trad_end = ((l_trad - conv) * (1.0 + real_mean)).max(0.0);
+        let roth_end = ((l_roth + conv) * (1.0 + real_mean)).max(0.0);
+        roth_ladder.push(RothLadderYear {
+            year: 2026 + y as u32,
+            spouse_a_age: age_a,
+            trad_start: l_trad.round(),
+            conversion_amount: conv,
+            est_tax_on_conversion: (tx_with - tx_without).max(0.0).round(),
+            trad_end: trad_end.round(),
+            roth_end: roth_end.round(),
+        });
+        l_trad = trad_end;
+        l_roth = roth_end;
+    }
+
+    // Coast FIRE & Sequence-of-Returns Stress Tests
+    let fire_number = (input.annual_spending * 25.0).round();
+    let years_to_retire = 65_u32.saturating_sub(input.spouse_a_age) as i32;
+    let coast_fire_target = (fire_number / (1.0 + real_mean.max(0.01)).powi(years_to_retire)).round();
+    let coast_fire_reached = init_total >= coast_fire_target;
+
+    let run_stress = |name: &str, early_returns: &[f64]| -> StressTestResult {
+        let mut bal = init_total;
+        let mut min_b = bal;
+        let mut ok = true;
+        for y in 0..30usize {
+            let r = early_returns.get(y).copied().unwrap_or(real_mean);
+            let age_a = input.spouse_a_age + y as u32;
+            let age_b = input.spouse_b_age + y as u32;
+            let pt = if (y as u32) < input.part_time_years { input.part_time_income_annual } else { 0.0 };
+            let ss = (if age_a >= input.spouse_a_ss_age { input.spouse_a_ss_annual } else { 0.0 })
+                + (if age_b >= input.spouse_b_ss_age { input.spouse_b_ss_annual } else { 0.0 });
+            let need = input.annual_spending + if age_a < 65 || age_b < 65 { input.healthcare_bridge_annual } else { 0.0 };
+            let draw = (need - pt - ss).max(0.0) * 1.12;
+            bal = ((bal - draw).max(0.0) * (1.0 + r)).max(0.0);
+            if bal < min_b { min_b = bal; }
+            if bal <= 1.0 { ok = false; }
+        }
+        StressTestResult {
+            name: name.into(),
+            survived: ok,
+            min_balance: min_b.round(),
+            ending_balance: bal.round(),
+        }
+    };
+    let stress_tests = vec![
+        run_stress("Year 1-2 Crash (-30% / -15%)", &[-0.30, -0.15, 0.08]),
+        run_stress("Lost Decade (0% Real Y1-10)", &[0.0; 10]),
+        run_stress("Stagflation Shock (-8% Real Y1-5)", &[-0.08; 5]),
+    ];
+
+    // After-Tax Estate Legacy Projection at P50 (SECURE Act 10-yr Trad heir drag ~24%)
+    end_tax_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    end_trad_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    end_roth_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let tax_p50 = end_tax_samples.get(paths / 2).copied().unwrap_or(0.0).round();
+    let trad_p50 = end_trad_samples.get(paths / 2).copied().unwrap_or(0.0).round();
+    let roth_p50 = end_roth_samples.get(paths / 2).copied().unwrap_or(0.0).round();
+    let heir_drag = (trad_p50 * 0.24).round();
+    let estate_legacy = Some(EstateLegacySummary {
+        taxable_end_p50: tax_p50,
+        roth_end_p50: roth_p50,
+        trad_end_p50: trad_p50,
+        est_heir_tax_drag: heir_drag,
+        net_after_tax_legacy: (tax_p50 + roth_p50 + trad_p50 - heir_drag).max(0.0).round(),
+    });
+    let est_state_tax_yr1 = yearly_state_tax_sums.first().map(|s| (s / paths as f64).round()).unwrap_or(0.0);
 
     let combined_fra_ss = input.spouse_a_ss_annual + input.spouse_b_ss_annual;
     let ss_62 = (combined_fra_ss * 0.70).round();
@@ -367,6 +673,13 @@ pub fn run_retirement_simulation(input: &RetirementInput) -> RetirementResult {
         peak_est_rmd,
         recommended_annual_roth_conversion: recommended_conv,
         ss_claiming_notes,
+        fire_number,
+        coast_fire_target,
+        coast_fire_reached,
+        roth_ladder,
+        stress_tests,
+        estate_legacy,
+        est_state_tax_yr1,
     }
 }
 
@@ -640,6 +953,7 @@ mod v120_planner_tests {
             inflation_pct: 2.5,
             life_event_year_offset: 0,
             life_event_delta: 0.0,
+            ..RetirementInput::default()
         };
         let mut plan_b = base.clone();
         plan_b.annual_spending = 72000.0;
@@ -843,11 +1157,12 @@ mod v122_planner_tests {
         // paying off $5,000 at 20% APR in well under 20 months (without rollover it would take ~50+ months).
         assert!(cmp.snowball_months <= 20, "expected rollover <= 20 months, got {}", cmp.snowball_months);
         assert!(cmp.avalanche_months <= 20, "expected rollover <= 20 months, got {}", cmp.avalanche_months);
+        assert!(!cmp.schedule.is_empty());
     }
 
     #[test]
     fn retirement_models_separate_buckets_rmds_and_22pct_roth_headroom() {
-        let res = run_retirement_simulation(&RetirementInput {
+        let base_input = RetirementInput {
             spouse_a_age: 57,
             spouse_b_age: 55,
             spouse_a_ss_age: 67,
@@ -865,10 +1180,25 @@ mod v122_planner_tests {
             inflation_pct: 2.5,
             life_event_year_offset: 2,
             life_event_delta: -25_000.0,
-        });
+            state_code: "CA".into(),
+            enable_roth_ladder: false,
+            enable_guardrails: true,
+            ..RetirementInput::default()
+        };
+        let res = run_retirement_simulation(&base_input);
         assert_eq!(res.rmd_start_age, 75);
         assert!(res.peak_est_rmd > 0.0);
         assert!(res.roth_conversion_headroom_22pct > res.irmaa_headroom);
         assert!(res.ss_claiming_notes.contains("Age 70"));
+        assert!(!res.roth_ladder.is_empty());
+        assert_eq!(res.stress_tests.len(), 3);
+        assert!(res.estate_legacy.is_some());
+        assert!(res.fire_number > 0.0);
+
+        let ladder_res = run_retirement_simulation(&RetirementInput {
+            enable_roth_ladder: true,
+            ..base_input
+        });
+        assert!(ladder_res.peak_est_rmd < res.peak_est_rmd);
     }
 }

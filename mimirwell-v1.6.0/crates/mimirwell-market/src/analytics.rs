@@ -23,6 +23,13 @@ pub struct SectorBreakdown {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkPoint {
+    pub date: String,
+    pub portfolio_pct: f64,
+    pub spy_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortfolioAnalytics {
     pub total_market_value: Decimal,
     pub total_cost_basis: Decimal,
@@ -35,6 +42,26 @@ pub struct PortfolioAnalytics {
     pub weighted_expense_ratio_pct: f64,
     pub est_annual_fee_drag: Decimal,
     pub benchmark_spy_ytd_pct: f64,
+    #[serde(default)]
+    pub benchmark_has_live_data: bool,
+    #[serde(default)]
+    pub top1_weight_pct: f64,
+    #[serde(default)]
+    pub top3_weight_pct: f64,
+    #[serde(default)]
+    pub hhi_score: f64,
+    #[serde(default)]
+    pub concentration_warnings: Vec<String>,
+    #[serde(default)]
+    pub volatility_pct: f64,
+    #[serde(default)]
+    pub sharpe_ratio: f64,
+    #[serde(default)]
+    pub max_drawdown_pct: f64,
+    #[serde(default)]
+    pub beta_vs_spy: f64,
+    #[serde(default)]
+    pub benchmark_series: Vec<BenchmarkPoint>,
     pub drift_rows: Vec<AllocationDrift>,
     pub sector_breakdown: Vec<SectorBreakdown>,
 }
@@ -162,26 +189,188 @@ pub fn compute_portfolio_analytics(db: &Database) -> Result<PortfolioAnalytics> 
         0.0
     };
 
-    // Dynamic SPY benchmark YTD from local ticker_price_history when available
-    let benchmark_spy_ytd_pct = {
+    // Dynamic SPY benchmark YTD & series from local ticker_price_history (never fake 14.8%)
+    let spy_hist = db.list_ticker_price_history("SPY", 400).unwrap_or_default();
+    let (benchmark_spy_ytd_pct, benchmark_has_live_data) = {
         let cur_year = chrono::Utc::now().format("%Y-").to_string();
-        let hist = db.list_ticker_price_history("SPY", 400).unwrap_or_default();
-        let ytd_pts: Vec<f64> = hist
-            .into_iter()
+        let ytd_pts: Vec<f64> = spy_hist
+            .iter()
             .filter(|p| p.as_of_date.starts_with(&cur_year))
             .filter_map(|p| p.price.to_f64())
             .filter(|p| *p > 0.0)
             .collect();
         if ytd_pts.len() >= 2 {
-            let first = ytd_pts.last().copied().unwrap_or(1.0); // history is DESC
+            let first = ytd_pts.last().copied().unwrap_or(1.0);
             let last = ytd_pts.first().copied().unwrap_or(first);
             if first > 0.0 {
-                (((last - first) / first) * 1000.0).round() / 10.0
+                ((((last - first) / first) * 1000.0).round() / 10.0, true)
             } else {
-                14.8
+                (0.0, false)
             }
         } else {
-            14.8
+            (0.0, false)
+        }
+    };
+
+    // Concentration Risk (aggregate by ticker excluding CASH)
+    let mut by_ticker: HashMap<String, f64> = HashMap::new();
+    for h in &holdings {
+        if h.ticker.eq_ignore_ascii_case("CASH") {
+            continue;
+        }
+        let h_mv = h.market_value.to_f64().unwrap_or(0.0).max(0.0);
+        if h_mv > 0.0 {
+            *by_ticker.entry(h.ticker.to_ascii_uppercase()).or_insert(0.0) += h_mv;
+        }
+    }
+    let eq_mv: f64 = by_ticker.values().sum();
+    let mut ticker_weights: Vec<(String, f64)> = if eq_mv > 0.01 {
+        by_ticker
+            .iter()
+            .map(|(t, v)| (t.clone(), (v / denom_mv) * 100.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ticker_weights.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let top1_weight_pct = ticker_weights.first().map(|(_, w)| (w * 10.0).round() / 10.0).unwrap_or(0.0);
+    let top3_weight_pct = ((ticker_weights.iter().take(3).map(|(_, w)| *w).sum::<f64>()) * 10.0).round() / 10.0;
+    let hhi_score = (ticker_weights.iter().map(|(_, w)| w * w).sum::<f64>()).round();
+    let mut concentration_warnings = Vec::new();
+    for (t, w) in ticker_weights.iter().take(3) {
+        if *w >= 25.0 && ticker_weights.len() > 2 {
+            concentration_warnings.push(format!("{t} is {w:.1}% of portfolio (>25% single-position concentration)."));
+        } else if *w >= 15.0 && ticker_weights.len() > 4 {
+            concentration_warnings.push(format!("{t} is {w:.1}% of portfolio (>15% position limit)."));
+        }
+    }
+
+    // Portfolio vs SPY Time-Series & Historical Risk (Vol, Sharpe, Max Drawdown, Beta)
+    let (benchmark_series, volatility_pct, sharpe_ratio, max_drawdown_pct, beta_vs_spy) = {
+        let mut spy_by_date: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for p in &spy_hist {
+            if let Some(v) = p.price.to_f64().filter(|x| *x > 0.0) {
+                spy_by_date.insert(p.as_of_date.clone(), v);
+            }
+        }
+        let mut holding_series: Vec<(f64, std::collections::BTreeMap<String, f64>)> = Vec::new();
+        let mut all_dates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for h in &holdings {
+            if h.ticker.eq_ignore_ascii_case("CASH") || h.market_value <= Decimal::ZERO {
+                continue;
+            }
+            let h_mv = h.market_value.to_f64().unwrap_or(0.0);
+            let hist = db.list_ticker_price_history(&h.ticker, 260).unwrap_or_default();
+            if hist.len() >= 2 {
+                let mut m = std::collections::BTreeMap::new();
+                for pt in hist {
+                    if let Some(px) = pt.price.to_f64().filter(|x| *x > 0.0) {
+                        all_dates.insert(pt.as_of_date.clone());
+                        m.insert(pt.as_of_date, px);
+                    }
+                }
+                holding_series.push((h_mv, m));
+            }
+        }
+        let dates: Vec<String> = all_dates.into_iter().collect();
+        if dates.len() >= 2 && !holding_series.is_empty() {
+            // Forward-fill holding prices & compute normalized weighted return index (base 100)
+            let mut last_px: Vec<Option<f64>> = vec![None; holding_series.len()];
+            let mut base_px: Vec<Option<f64>> = vec![None; holding_series.len()];
+            let mut port_idx = Vec::new();
+            let mut spy_idx = Vec::new();
+            let mut last_spy: Option<f64> = None;
+            let mut base_spy: Option<f64> = None;
+            let mut curve_dates = Vec::new();
+
+            for dt in &dates {
+                let mut w_sum = 0.0;
+                let mut val_sum = 0.0;
+                for (i, (w, m)) in holding_series.iter().enumerate() {
+                    if let Some(px) = m.get(dt).copied() {
+                        last_px[i] = Some(px);
+                        if base_px[i].is_none() {
+                            base_px[i] = Some(px);
+                        }
+                    }
+                    if let (Some(cur), Some(b)) = (last_px[i], base_px[i]) {
+                        if b > 0.0 {
+                            w_sum += *w;
+                            val_sum += *w * (cur / b);
+                        }
+                    }
+                }
+                if let Some(spx) = spy_by_date.get(dt).copied() {
+                    last_spy = Some(spx);
+                    if base_spy.is_none() {
+                        base_spy = Some(spx);
+                    }
+                }
+                if w_sum > 0.0 {
+                    curve_dates.push(dt.clone());
+                    port_idx.push((val_sum / w_sum) * 100.0);
+                    let spy_val = match (last_spy, base_spy) {
+                        (Some(c), Some(b)) if b > 0.0 => (c / b) * 100.0,
+                        _ => 100.0,
+                    };
+                    spy_idx.push(spy_val);
+                }
+            }
+
+            let mut series = Vec::new();
+            let step = (curve_dates.len() / 60).max(1);
+            for i in (0..curve_dates.len()).step_by(step) {
+                series.push(BenchmarkPoint {
+                    date: curve_dates[i].clone(),
+                    portfolio_pct: ((port_idx[i] - 100.0) * 10.0).round() / 10.0,
+                    spy_pct: ((spy_idx[i] - 100.0) * 10.0).round() / 10.0,
+                });
+            }
+            if let Some(last_i) = curve_dates.len().checked_sub(1) {
+                if series.last().map(|s| s.date.as_str()) != Some(curve_dates[last_i].as_str()) {
+                    series.push(BenchmarkPoint {
+                        date: curve_dates[last_i].clone(),
+                        portfolio_pct: ((port_idx[last_i] - 100.0) * 10.0).round() / 10.0,
+                        spy_pct: ((spy_idx[last_i] - 100.0) * 10.0).round() / 10.0,
+                    });
+                }
+            }
+
+            let mut port_rets = Vec::new();
+            let mut spy_rets = Vec::new();
+            for w in port_idx.windows(2) {
+                if w[0] > 0.0 { port_rets.push((w[1] - w[0]) / w[0]); }
+            }
+            for w in spy_idx.windows(2) {
+                if w[0] > 0.0 { spy_rets.push((w[1] - w[0]) / w[0]); }
+            }
+            let n_r = port_rets.len().max(1) as f64;
+            let mean_p = port_rets.iter().sum::<f64>() / n_r;
+            let var_p = port_rets.iter().map(|r| (r - mean_p).powi(2)).sum::<f64>() / n_r;
+            let ann_vol = var_p.sqrt() * 252.0_f64.sqrt();
+            let ann_ret = mean_p * 252.0;
+            let sharpe = if ann_vol > 0.005 { ((ann_ret - 0.04) / ann_vol * 100.0).round() / 100.0 } else { 0.0 };
+
+            let mut peak = 100.0_f64;
+            let mut max_dd = 0.0_f64;
+            for v in &port_idx {
+                if *v > peak { peak = *v; }
+                let dd = ((peak - *v) / peak) * 100.0;
+                if dd > max_dd { max_dd = dd; }
+            }
+
+            let beta = if port_rets.len() >= 5 && spy_rets.len() == port_rets.len() {
+                let mean_s = spy_rets.iter().sum::<f64>() / n_r;
+                let var_s = spy_rets.iter().map(|s| (s - mean_s).powi(2)).sum::<f64>() / n_r;
+                let cov: f64 = port_rets.iter().zip(spy_rets.iter()).map(|(p, s)| (p - mean_p) * (s - mean_s)).sum::<f64>() / n_r;
+                if var_s > 1e-8 { ((cov / var_s) * 100.0).round() / 100.0 } else { 1.0 }
+            } else {
+                1.0
+            };
+
+            (series, (ann_vol * 1000.0).round() / 10.0, sharpe, (max_dd * 10.0).round() / 10.0, beta)
+        } else {
+            (Vec::new(), 0.0, 0.0, 0.0, 1.0)
         }
     };
 
@@ -203,12 +392,14 @@ pub fn compute_portfolio_analytics(db: &Database) -> Result<PortfolioAnalytics> 
     let mut drift_rows = Vec::new();
     for ac in all_classes {
         let actual_val = by_class.get(&ac).copied().unwrap_or(Decimal::ZERO);
-        let actual_pct = ((actual_val.to_f64().unwrap_or(0.0) / mv_f) * 1000.0).round() / 10.0;
+        let actual_pct = if mv_f < 0.01 { 0.0 } else { ((actual_val.to_f64().unwrap_or(0.0) / denom_mv) * 1000.0).round() / 10.0 };
         let target_pct = targets.get(&ac).copied().unwrap_or(0.0);
         let drift_pct = ((actual_pct - target_pct) * 10.0).round() / 10.0;
-        let delta_usd_f = ((target_pct - actual_pct) / 100.0 * mv_f).round();
+        let delta_usd_f = if mv_f < 0.01 { 0.0 } else { ((target_pct - actual_pct) / 100.0 * mv_f).round() };
         let rebalance_delta_usd = Decimal::from(delta_usd_f as i64);
-        let rebalance_action = if drift_pct.abs() < 2.0 {
+        let rebalance_action = if mv_f < 0.01 {
+            "No Holdings".into()
+        } else if drift_pct.abs() < 2.0 {
             "On Target".into()
         } else if delta_usd_f > 0.0 {
             format!("Buy +${delta_usd_f:.0}")
@@ -229,7 +420,7 @@ pub fn compute_portfolio_analytics(db: &Database) -> Result<PortfolioAnalytics> 
     let mut sector_breakdown: Vec<SectorBreakdown> = by_sector
         .into_iter()
         .map(|(sector, mv)| {
-            let weight_pct = ((mv.to_f64().unwrap_or(0.0) / mv_f) * 1000.0).round() / 10.0;
+            let weight_pct = if mv_f < 0.01 { 0.0 } else { ((mv.to_f64().unwrap_or(0.0) / denom_mv) * 1000.0).round() / 10.0 };
             SectorBreakdown {
                 sector,
                 market_value: mv.round_dp(2),
@@ -251,7 +442,45 @@ pub fn compute_portfolio_analytics(db: &Database) -> Result<PortfolioAnalytics> 
         weighted_expense_ratio_pct: weighted_er,
         est_annual_fee_drag: est_fee.round_dp(2),
         benchmark_spy_ytd_pct,
+        benchmark_has_live_data,
+        top1_weight_pct,
+        top3_weight_pct,
+        hhi_score,
+        concentration_warnings,
+        volatility_pct,
+        sharpe_ratio,
+        max_drawdown_pct,
+        beta_vs_spy,
+        benchmark_series,
         drift_rows,
         sector_breakdown,
     })
+}
+
+#[cfg(test)]
+mod v160_analytics_tests {
+    use super::*;
+    use mimirwell_core::{Account, AccountType, TaxBucket};
+
+    #[test]
+    fn analytics_no_nan_on_empty_and_computes_concentration_risk() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_allocation_target("US Equity", 60.0).unwrap();
+        let empty = compute_portfolio_analytics(&db).unwrap();
+        assert!(!empty.benchmark_has_live_data);
+        assert_eq!(empty.benchmark_spy_ytd_pct, 0.0);
+        assert!(empty.drift_rows.iter().all(|r| !r.actual_pct.is_nan() && !r.drift_pct.is_nan()));
+
+        db.upsert_account(&Account {
+            id: "inv1".into(), parent_id: None, name: "Brokerage".into(),
+            account_type: AccountType::Asset, tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(), owner: "Joint".into(), is_liquid: true,
+            asset_category: "Investments".into(), linked_asset_id: None,
+            hidden: false, closed: false, beneficiary: String::new(),
+        }).unwrap();
+        db.upsert_holding("inv1", "VTI", "US Equity", "Broad", Decimal::from(100), Decimal::from(20000), Decimal::from(250), 0.03, 1.4).unwrap();
+        let pop = compute_portfolio_analytics(&db).unwrap();
+        assert_eq!(pop.top1_weight_pct, 100.0);
+        assert_eq!(pop.hhi_score, 10_000.0);
+    }
 }

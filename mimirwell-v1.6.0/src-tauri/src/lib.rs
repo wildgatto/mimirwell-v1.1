@@ -1,6 +1,6 @@
 use mimirwell_ai::{
-    ask_wealth_assistant_with_config, extract_receipt_details_with_image,
-    generate_stock_thesis_with_config, AiThesisCard,
+    ask_wealth_assistant_with_tools, extract_receipt_details_with_image,
+    generate_stock_thesis_with_config, AiThesisCard, ReadOnlyFinanceToolHost,
 };
 use mimirwell_core::{
     gnucash_import, io_ofx_csv, simplefin, AccountTreeNode, BudgetStatus, CashflowForecastPoint,
@@ -8,9 +8,9 @@ use mimirwell_core::{
     RecurringBill, SavingsGoal, ScreenerResult, WatchlistItem,
 };
 use mimirwell_market::{
-    compute_portfolio_analytics, find_tlh_candidates, run_quantitative_screener,
-    simulate_pre_trade, PortfolioAnalytics, PreTradeRequest, PreTradeSimulation,
-    ScreenerWeights, TlhCandidate,
+    compute_portfolio_analytics, fetch_yahoo_chart_technicals, find_tlh_candidates,
+    run_quantitative_screener, simulate_pre_trade, PortfolioAnalytics, PreTradeRequest,
+    PreTradeSimulation, ScreenerWeights, TlhCandidate,
 };
 use mimirwell_planner::{
     compare_debt_payoff, run_retirement_simulation, DebtAccountInput, DebtPayoffComparison,
@@ -26,8 +26,11 @@ use tauri::State;
 
 #[tauri::command]
 fn get_ai_config(state: State<'_, AppState>) -> Result<mimirwell_core::models::AiConfig, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.get_ai_config().map_err(|e| e.to_string())
+    let mut cfg = db.get_ai_config().map_err(|e| e.to_string())?;
+    cfg.api_key = Database::mask_secret(&cfg.api_key);
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -35,16 +38,31 @@ fn save_ai_config(
     state: State<'_, AppState>,
     config: mimirwell_core::models::AiConfig,
 ) -> Result<(), String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.save_ai_config(&config).map_err(|e| e.to_string())
 }
 
+fn resolve_ai_config_with_stored_secret(
+    state: &State<'_, AppState>,
+    mut config: mimirwell_core::models::AiConfig,
+) -> Result<mimirwell_core::models::AiConfig, String> {
+    if config.api_key.trim().starts_with("••••") {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        config.api_key = db.get_ai_config().map(|c| c.api_key).unwrap_or_default();
+    }
+    Ok(config)
+}
+
 #[tauri::command]
 async fn test_ai_connection(
+    state: State<'_, AppState>,
     config: mimirwell_core::models::AiConfig,
 ) -> Result<mimirwell_core::models::AiTestResult, String> {
+    require_unlocked(&state)?;
+    let eff = resolve_ai_config_with_stored_secret(&state, config)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let client = mimirwell_ai::provider::AiClient::new(config)?;
+        let client = mimirwell_ai::provider::AiClient::new(eff)?;
         Ok(client.test_connection())
     })
     .await
@@ -53,10 +71,13 @@ async fn test_ai_connection(
 
 #[tauri::command]
 async fn list_ai_models(
+    state: State<'_, AppState>,
     config: mimirwell_core::models::AiConfig,
 ) -> Result<Vec<String>, String> {
+    require_unlocked(&state)?;
+    let eff = resolve_ai_config_with_stored_secret(&state, config)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let client = mimirwell_ai::provider::AiClient::new(config)?;
+        let client = mimirwell_ai::provider::AiClient::new(eff)?;
         client.list_models()
     })
     .await
@@ -156,6 +177,7 @@ fn apply_ai_categories(
     context_account_id: Option<String>,
     items: Vec<mimirwell_core::models::AiCategoryApplyItem>,
 ) -> Result<mimirwell_core::models::AiCategoryApplyResult, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.apply_ai_categories(context_account_id.as_deref(), &items)
         .map_err(|e| e.to_string())
@@ -181,12 +203,14 @@ fn default_db_path() -> PathBuf {
 
 #[tauri::command]
 fn get_command_center(state: State<AppState>, owner_filter: Option<String>) -> Result<CommandCenterSummary, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.get_command_center_summary(owner_filter.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn get_account_tree(state: State<AppState>, include_hidden: bool, owner_filter: Option<String>) -> Result<Vec<AccountTreeNode>, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.get_account_tree(include_hidden, owner_filter.as_deref()).map_err(|e| e.to_string())
 }
@@ -212,6 +236,7 @@ fn delete_account(
 
 #[tauri::command]
 fn list_transactions(state: State<AppState>, account_id: Option<String>, include_subaccounts: bool, search: Option<String>) -> Result<Vec<mimirwell_core::Transaction>, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.list_transactions(account_id.as_deref(), include_subaccounts, search.as_deref()).map_err(|e| e.to_string())
 }
@@ -225,6 +250,7 @@ fn get_account_register(
     date_from: Option<String>,
     date_to: Option<String>,
 ) -> Result<Vec<mimirwell_core::RegisterRow>, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.get_account_register_filtered(
         account_id.as_deref(),
@@ -243,6 +269,7 @@ fn create_transaction(
     description: String,
     splits: Vec<mimirwell_core::SplitInput>,
 ) -> Result<String, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.create_transaction_from_inputs(&date, &description, &splits)
         .map_err(|e| e.to_string())?;
@@ -258,6 +285,7 @@ fn update_transaction(
     fitid: Option<String>,
     splits: Vec<mimirwell_core::SplitInput>,
 ) -> Result<String, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.update_transaction_from_inputs(&id, &date, &description, fitid, &splits)
         .map_err(|e| e.to_string())?;
@@ -550,6 +578,121 @@ async fn generate_ai_thesis(
     Ok(card)
 }
 
+struct TauriToolHost {
+    db: Arc<Mutex<Database>>,
+}
+
+impl ReadOnlyFinanceToolHost for TauriToolHost {
+    fn execute_tool(&self, tool_name: &str, args: &serde_json::Value) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        match tool_name {
+            "get_accounts_and_net_worth" => {
+                let owner = args["owner"].as_str().filter(|o| *o != "All");
+                let s = db.get_command_center_summary(owner).map_err(|e| e.to_string())?;
+                let tree = db.get_account_tree(false, owner).map_err(|e| e.to_string())?;
+                let top_accts: Vec<String> = tree
+                    .iter()
+                    .filter(|n| !n.account.hidden)
+                    .take(25)
+                    .map(|n| format!("{} [{}]: ${}", n.full_path, n.account.account_type.as_str(), n.usd_rolled_up_balance))
+                    .collect();
+                Ok(format!(
+                    "NetWorth ${}, Liquid ${}, Debt ${}, Accounts: [{}]",
+                    s.net_worth, s.liquid_net_worth, s.total_liabilities, top_accts.join("; ")
+                ))
+            }
+            "get_cashflow_and_spending" => {
+                let months = args["months"].as_i64().unwrap_or(6).clamp(1, 24);
+                let sankey = db.get_cash_flow_sankey(months).map_err(|e| e.to_string())?;
+                let sts = db.get_safe_to_spend().ok();
+                let merchants = db.get_merchant_analytics(months).unwrap_or_default();
+                let exp_nodes: Vec<String> = sankey
+                    .nodes
+                    .iter()
+                    .filter(|n| n.group == "expense")
+                    .take(10)
+                    .map(|n| format!("{}: ${}", n.label, n.amount))
+                    .collect();
+                let top_m: Vec<String> = merchants.iter().take(8).map(|m| format!("{} (${})", m.merchant, m.total_spent)).collect();
+                Ok(format!(
+                    "{}M Income ${}, Expense ${}, NetSavings ${}. SafeToSpend/mo ${}. TopExpenseCats: [{}]. TopMerchants: [{}]",
+                    months,
+                    sankey.total_income,
+                    sankey.total_expenses,
+                    sankey.net_savings,
+                    sts.map(|v| v.safe_to_spend_monthly.to_string()).unwrap_or_default(),
+                    exp_nodes.join(", "),
+                    top_m.join(", ")
+                ))
+            }
+            "get_budgets_bills_debts_goals" => {
+                let budgets = db.list_budgets().unwrap_or_default();
+                let bills = db.list_recurring_bills().unwrap_or_default();
+                let debts = db.list_debt_items().unwrap_or_default();
+                let goals = db.list_goals().unwrap_or_default();
+                let b_str: Vec<String> = budgets.iter().take(12).map(|b| format!("{} {}/{} ({:.0}%)", b.account_name, b.actual_spent, b.monthly_limit, b.pct_used)).collect();
+                let d_str: Vec<String> = debts.iter().take(10).map(|d| format!("{} ${} @ {:.2}%", d.name, d.balance, d.apr_pct)).collect();
+                let g_str: Vec<String> = goals.iter().take(10).map(|g| format!("{} ${}/${} ({:.0}%)", g.name, g.current_amount, g.target_amount, g.progress_pct)).collect();
+                Ok(format!(
+                    "Budgets: [{}]; UpcomingBillsCount: {}; Debts: [{}]; Goals: [{}]",
+                    b_str.join(", "), bills.len(), d_str.join(", "), g_str.join(", ")
+                ))
+            }
+            "get_portfolio_lots_and_tlh" => {
+                let filter_t = args["ticker"].as_str().map(str::to_ascii_uppercase);
+                let mut holdings = db.list_holdings().unwrap_or_default();
+                holdings.sort_by(|a, b| b.market_value.cmp(&a.market_value));
+                let h_str: Vec<String> = holdings
+                    .iter()
+                    .filter(|h| filter_t.as_ref().map(|t| h.ticker.eq_ignore_ascii_case(t)).unwrap_or(true))
+                    .take(15)
+                    .map(|h| format!("{} [{}] MV ${} Basis ${} UG ${}", h.ticker, h.account_name, h.market_value, h.cost_basis, h.unrealized_gain))
+                    .collect();
+                let tlh = find_tlh_candidates(&db).unwrap_or_default();
+                let tlh_str: Vec<String> = tlh.iter().take(8).map(|c| format!("{} loss ${} (wash={})", c.ticker, c.unrealized_loss, c.wash_sale_conflict)).collect();
+                Ok(format!("Holdings: [{}]. TLH Candidates: [{}]", h_str.join("; "), tlh_str.join("; ")))
+            }
+            "search_transactions" => {
+                let q = args["query"].as_str().unwrap_or("");
+                let lim = args["limit"].as_u64().unwrap_or(20).min(50) as usize;
+                let rows = db.get_account_register_filtered(None, true, if q.is_empty() { None } else { Some(q) }, None, None).map_err(|e| e.to_string())?;
+                let out: Vec<String> = rows
+                    .into_iter()
+                    .take(lim)
+                    .map(|r| format!("{} | {} | ${} ({})", r.date, r.description, r.account_amount, r.transfer_summary))
+                    .collect();
+                Ok(format!("Matched transactions ({}): [{}]", out.len(), out.join(" ; ")))
+            }
+            "get_insurance_and_alerts" => {
+                let gaps = db.check_insurance_coverage_gaps().unwrap_or_default();
+                let alerts = db.detect_anomalies_and_duplicates().unwrap_or_default();
+                Ok(format!(
+                    "CoverageGaps: [{}]. RecentAnomalies: [{}]",
+                    gaps.iter().map(|g| format!("{}: {}", g.category, g.message)).collect::<Vec<_>>().join("; "),
+                    alerts.iter().take(6).map(|a| format!("{}: {}", a.title, a.detail)).collect::<Vec<_>>().join("; ")
+                ))
+            }
+            "simulate_retirement_what_if" => {
+                let s = db.get_command_center_summary(None).ok();
+                let inv = s.as_ref().map(|x| x.invested_assets.to_string().parse::<f64>().unwrap_or(500_000.0)).unwrap_or(500_000.0);
+                let spending = args["annual_spending"].as_f64().unwrap_or(88_000.0);
+                let res = run_retirement_simulation(&RetirementInput {
+                    taxable_balance: inv * 0.30,
+                    traditional_balance: inv * 0.50,
+                    roth_balance: inv * 0.20,
+                    annual_spending: spending,
+                    ..RetirementInput::default()
+                });
+                Ok(format!(
+                    "What-If Spend ${:.0}/yr -> MC Success {:.1}%, FIRE Target ${:.0}, CoastTarget ${:.0}, PeakRMD ${:.0}",
+                    spending, res.success_rate_pct, res.fire_number, res.coast_fire_target, res.peak_est_rmd
+                ))
+            }
+            other => Err(format!("Unknown read-only tool: {other}")),
+        }
+    }
+}
+
 #[tauri::command]
 async fn ask_ai(
     state: State<'_, AppState>,
@@ -558,40 +701,62 @@ async fn ask_ai(
     _ollama_url: Option<String>,
     _model: Option<String>,
 ) -> Result<String, String> {
-    let (ctx, cfg) = {
+    require_unlocked(&state)?;
+    let (ctx, cfg, parsed_hist) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let s = db.get_command_center_summary(None).map_err(|e| e.to_string())?;
         let p = compute_portfolio_analytics(&db).map_err(|e| e.to_string())?;
         let budgets = db.list_budgets().unwrap_or_default();
         let bills = db.list_recurring_bills().unwrap_or_default();
-        let holdings = db.list_holdings().unwrap_or_default();
+        let mut holdings = db.list_holdings().unwrap_or_default();
+        holdings.sort_by(|a, b| b.market_value.cmp(&a.market_value));
         let tlh = find_tlh_candidates(&db).unwrap_or_default();
+        let sankey = db.get_cash_flow_sankey(3).ok();
         let cfg = db.get_ai_config().map_err(|e| e.to_string())?;
-        let top_cats: Vec<String> = s.category_breakdown.iter().take(6).map(|c| format!("{}: ${} ({:.1}%)", c.category, c.amount, c.pct)).collect();
+        let exp_cats: Vec<String> = sankey
+            .as_ref()
+            .map(|sk| {
+                sk.nodes
+                    .iter()
+                    .filter(|n| n.group == "expense")
+                    .take(6)
+                    .map(|n| format!("{}: ${}", n.label, n.amount))
+                    .collect()
+            })
+            .unwrap_or_default();
         let top_holdings: Vec<String> = holdings.iter().take(8).map(|h| format!("{} ${} (gain ${})", h.ticker, h.market_value, h.unrealized_gain)).collect();
         let over_budgets: Vec<String> = budgets.iter().filter(|b| b.pct_used > 90.0).map(|b| format!("{} ({:.0}%)", b.account_name, b.pct_used)).collect();
-        let hist_part = history.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|h| format!("\nPrior Conversation:\n{h}")).unwrap_or_default();
+        let mut parsed_hist: Vec<(String, String)> = Vec::new();
+        if let Some(raw_h) = history.as_deref() {
+            for line in raw_h.lines() {
+                if let Some((r, txt)) = line.split_once(':') {
+                    parsed_hist.push((r.trim().to_string(), txt.trim().to_string()));
+                }
+            }
+        }
         let ctx = format!(
             "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo.\n\
              YTD Realized Gains: ST ${}, LT ${}. TLH Candidates: {}.\n\
-             Portfolio: MV ${}, Basis ${}, Unrealized ${}, Est Div ${}/yr (Yield {:.2}%), Weighted ER {:.3}%.\n\
-             Top Categories: [{}]\n\
-             Top Holdings: [{}]\n\
-             Upcoming Bills: {} tracked | Budgets >90%: [{}]{}",
+             Portfolio: MV ${}, Basis ${}, Unrealized ${}, Est Div ${}/yr (Yield {:.2}%), Weighted ER {:.3}%, Top1 {:.1}%, Sharpe {:.2}.\n\
+             3M Expense Categories: [{}]\n\
+             Largest Holdings: [{}]\n\
+             Upcoming Bills: {} tracked | Budgets >90%: [{}]",
             s.net_worth, s.liquid_net_worth, s.illiquid_net_worth, s.total_liabilities,
             s.savings_rate_pct, s.emergency_runway_months,
             s.ytd_realized_st, s.ytd_realized_lt, tlh.len(),
-            p.total_market_value, p.total_cost_basis, p.total_unrealized_gain, p.est_annual_dividends, p.portfolio_yield_pct, p.weighted_expense_ratio_pct,
-            top_cats.join(", "),
+            p.total_market_value, p.total_cost_basis, p.total_unrealized_gain, p.est_annual_dividends, p.portfolio_yield_pct, p.weighted_expense_ratio_pct, p.top1_weight_pct, p.sharpe_ratio,
+            exp_cats.join(", "),
             top_holdings.join(", "),
             bills.len(),
             over_budgets.join(", "),
-            hist_part
         );
-        (ctx, cfg)
+        (ctx, cfg, parsed_hist)
+    };
+    let host = TauriToolHost {
+        db: Arc::clone(&state.db),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        ask_wealth_assistant_with_config(&question, &ctx, &cfg)
+        ask_wealth_assistant_with_tools(&question, &ctx, &parsed_hist, &host, &cfg)
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))
@@ -623,6 +788,7 @@ fn simulate_trade(state: State<AppState>, req: PreTradeRequest) -> Result<PreTra
 
 #[tauri::command]
 fn commit_trade(state: State<AppState>, account_id: String, ticker: String, asset_class: String, action: String, shares: String, price: String) -> Result<String, String> {
+    require_unlocked(&state)?;
     let sh = Decimal::from_str(shares.trim()).map_err(|_| "Invalid share count".to_string())?;
     let px = Decimal::from_str(price.trim()).map_err(|_| "Invalid share price".to_string())?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -763,6 +929,7 @@ fn import_statement(
     target_account_id: String,
     offset_account_id: String,
 ) -> Result<String, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let p = std::path::Path::new(path.trim());
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -787,6 +954,7 @@ fn create_starter_accounts(state: State<AppState>) -> Result<String, String> {
 
 #[tauri::command]
 fn load_demo_data(state: State<AppState>) -> Result<String, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.seed_demo_data().map_err(|e| e.to_string())?;
     Ok("Loaded generic demo book.".into())
@@ -859,12 +1027,16 @@ async fn run_backup(state: State<'_, AppState>, dir: String) -> Result<String, S
 async fn restore_backup(state: State<'_, AppState>, path: String) -> Result<String, String> {
     require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || {
+    let (res, has_lock) = tauri::async_runtime::spawn_blocking(move || -> Result<(String, bool), String> {
         let mut db = db_arc.lock().map_err(|e| e.to_string())?;
-        db.restore_from_backup(std::path::Path::new(path.trim())).map_err(|e| e.to_string())
+        let r = db.restore_from_backup(std::path::Path::new(path.trim())).map_err(|e| e.to_string())?;
+        let locked = db.is_vault_locked();
+        Ok((r, locked))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    state.vault_unlocked.store(!has_lock, Ordering::SeqCst);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -883,12 +1055,16 @@ async fn export_encrypted_backup(state: State<'_, AppState>, path: String, passp
 async fn restore_encrypted_backup(state: State<'_, AppState>, path: String, passphrase: String) -> Result<String, String> {
     require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || {
+    let (res, has_lock) = tauri::async_runtime::spawn_blocking(move || -> Result<(String, bool), String> {
         let mut db = db_arc.lock().map_err(|e| e.to_string())?;
-        db.restore_encrypted_backup(std::path::Path::new(path.trim()), &passphrase).map_err(|e| e.to_string())
+        let r = db.restore_encrypted_backup(std::path::Path::new(path.trim()), &passphrase).map_err(|e| e.to_string())?;
+        let locked = db.is_vault_locked();
+        Ok((r, locked))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    state.vault_unlocked.store(!has_lock, Ordering::SeqCst);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -936,8 +1112,13 @@ fn list_ticker_price_history(
 
 #[tauri::command]
 fn get_quote_settings(state: State<AppState>) -> Result<mimirwell_core::QuoteSettings, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.get_quote_settings().map_err(|e| e.to_string())
+    let mut cfg = db.get_quote_settings().map_err(|e| e.to_string())?;
+    cfg.finnhub_api_key = Database::mask_secret(&cfg.finnhub_api_key);
+    cfg.alpha_vantage_api_key = Database::mask_secret(&cfg.alpha_vantage_api_key);
+    cfg.twelve_data_api_key = Database::mask_secret(&cfg.twelve_data_api_key);
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -945,8 +1126,13 @@ fn save_quote_settings(
     state: State<AppState>,
     settings: mimirwell_core::QuoteSettings,
 ) -> Result<mimirwell_core::QuoteSettings, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.save_quote_settings(&settings).map_err(|e| e.to_string())
+    let mut saved = db.save_quote_settings(&settings).map_err(|e| e.to_string())?;
+    saved.finnhub_api_key = Database::mask_secret(&saved.finnhub_api_key);
+    saved.alpha_vantage_api_key = Database::mask_secret(&saved.alpha_vantage_api_key);
+    saved.twelve_data_api_key = Database::mask_secret(&saved.twelve_data_api_key);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -956,12 +1142,19 @@ async fn test_single_quote(
     exchange: Option<String>,
     settings_override: Option<mimirwell_core::QuoteSettings>,
 ) -> Result<mimirwell_core::QuoteFetchResult, String> {
+    require_unlocked(&state)?;
+    let stored = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_quote_settings().map_err(|e| e.to_string())?
+    };
     let cfg = match settings_override {
-        Some(c) => c,
-        None => {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.get_quote_settings().map_err(|e| e.to_string())?
+        Some(mut c) => {
+            if c.finnhub_api_key.trim().starts_with("••••") { c.finnhub_api_key = stored.finnhub_api_key; }
+            if c.alpha_vantage_api_key.trim().starts_with("••••") { c.alpha_vantage_api_key = stored.alpha_vantage_api_key; }
+            if c.twelve_data_api_key.trim().starts_with("••••") { c.twelve_data_api_key = stored.twelve_data_api_key; }
+            c
         }
+        None => stored,
     };
     let ex = exchange.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1285,6 +1478,7 @@ fn dispose_tax_lots(
     method: String,
     specific_lot_id: Option<String>,
 ) -> Result<Vec<mimirwell_core::LotDisposalRecord>, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let sh = Decimal::from_str(shares_to_sell.trim()).map_err(|e| e.to_string())?;
     let pr = Decimal::from_str(sale_price.trim()).map_err(|e| e.to_string())?;
@@ -1730,6 +1924,7 @@ fn delete_alert_rule(state: State<AppState>, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn export_bills_ics(state: State<AppState>, path: String) -> Result<String, String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     mimirwell_core::io_ofx_csv::export_bills_ics(&db, std::path::Path::new(path.trim()))
         .map_err(|e| e.to_string())
@@ -2005,6 +2200,81 @@ async fn run_budget_health_audit(state: State<'_, AppState>) -> Result<mimirwell
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_monthly_cashflow_bars(state: State<AppState>, months: i64) -> Result<Vec<mimirwell_core::MonthlyCashflowBar>, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_monthly_cashflow_bars(months).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_net_worth_attribution(state: State<AppState>) -> Result<mimirwell_core::NetWorthAttribution, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_net_worth_attribution().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn project_dividends(state: State<AppState>) -> Result<Vec<mimirwell_core::DividendProjectionRow>, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.project_dividends().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_fx_rate_history(state: State<AppState>, currency: Option<String>) -> Result<Vec<(String, String, f64)>, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_fx_rate_history(currency.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_form_8949(state: State<AppState>, year: i32, format: String, path: String) -> Result<String, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    mimirwell_core::reports::export_financial_report(&db, "form8949", &format, year, std::path::Path::new(path.trim()))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_budget_mode(state: State<AppState>) -> Result<String, String> {
+    require_unlocked(&state)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(db.get_setting("budget_mode").ok().flatten().unwrap_or_else(|| "flexible".into()))
+}
+
+#[tauri::command]
+async fn refresh_screener_technicals(state: State<'_, AppState>) -> Result<usize, String> {
+    require_unlocked(&state)?;
+    let snaps = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.list_market_snapshots().map_err(|e| e.to_string())?
+    };
+    let fetched = tauri::async_runtime::spawn_blocking(move || {
+        let mut updates = Vec::new();
+        for mut s in snaps.into_iter().take(25) {
+            if let Some(tech) = fetch_yahoo_chart_technicals(&s.ticker, 10) {
+                s.price = tech.price;
+                s.rsi_14 = tech.rsi_14;
+                s.momentum_6m_pct = tech.momentum_6m_pct;
+                s.sma_200_ratio = tech.sma_200_ratio;
+                updates.push(s);
+            }
+        }
+        updates
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let count = fetched.len();
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    for s in fetched {
+        let _ = db.upsert_market_snapshot(&s);
+    }
+    let _ = run_quantitative_screener(&db, ScreenerWeights::default());
+    Ok(count)
+}
+
 pub fn run() {
     let db = Database::open(default_db_path()).expect("Failed to open MimirWell SQLite database");
     let _ = db.process_due_recurring_bills();
@@ -2052,6 +2322,7 @@ pub fn run() {
             list_sinking_funds, upsert_sinking_fund, delete_sinking_fund,
             get_safe_to_spend, get_cash_flow_calendar, get_merchant_analytics, get_household_summary,
             list_account_match_candidates, import_receipt_to_ledger, run_budget_health_audit,
+            get_monthly_cashflow_bars, get_net_worth_attribution, project_dividends, list_fx_rate_history, export_form_8949, refresh_screener_technicals, get_budget_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MimirWell Tauri application");

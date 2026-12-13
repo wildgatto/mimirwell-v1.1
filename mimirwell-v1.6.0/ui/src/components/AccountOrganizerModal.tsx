@@ -60,7 +60,7 @@ export const AccountOrganizerModal: React.FC<Props> = ({ accounts, onClose, onRe
   };
 
   return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 1500, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Smart Account Organizer" style={{ zIndex: 1500 }}>
       <div className="card" style={{ width: 'min(980px, 95vw)', maxHeight: '85vh', overflowY: 'auto' }}>
         <div className="header-row" style={{ marginBottom: 12 }}>
           <div>

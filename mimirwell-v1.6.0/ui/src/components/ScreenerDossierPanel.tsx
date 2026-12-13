@@ -35,6 +35,21 @@ export const ScreenerDossierPanel: React.FC<Props> = ({
   const [divYield, setDivYield] = useState('1.5');
   const [thesisLoading, setThesisLoading] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [techBusy, setTechBusy] = useState(false);
+
+  const handleRefreshTechnicals = async () => {
+    setTechBusy(true);
+    try {
+      const cnt = await api.refreshScreenerTechnicals();
+      const rows = await api.listScreenerResults();
+      setScreener(rows);
+      notify(`Refreshed technicals (RSI-14 / 200d SMA / 6m momentum) for ${cnt} ticker(s).`);
+    } catch (e) {
+      notify(`Technical refresh failed: ${e}`);
+    } finally {
+      setTechBusy(false);
+    }
+  };
 
   const handleRunScreener = async () => {
     setRunning(true);
@@ -104,15 +119,18 @@ export const ScreenerDossierPanel: React.FC<Props> = ({
       <div className="card">
         <div className="header-row" style={{ marginBottom: 10 }}>
           <h2 style={{ margin: 0 }}>Quantitative Recommendation Queue</h2>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button className="btn btn-sm" onClick={handleSyncTickers}>Sync from Ticker DB</button>
+            <button className="btn btn-sm" disabled={techBusy} onClick={handleRefreshTechnicals}>
+              {techBusy ? 'Fetching...' : 'Fetch Technicals'}
+            </button>
             <button className="btn btn-sm btn-primary" disabled={running} onClick={handleRunScreener}>
               {running ? 'Running...' : 'Run Screener'}
             </button>
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12, padding: 8, borderRadius: 6, background: 'rgba(255,255,255,0.03)' }}>
+        <div className="surface-tint" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12, padding: 8 }}>
           <input value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="Ticker (e.g. MSFT)" style={{ width: 110 }} />
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Company Name" style={{ width: 140 }} />
           <input value={sector} onChange={(e) => setSector(e.target.value)} placeholder="Sector" style={{ width: 110 }} />

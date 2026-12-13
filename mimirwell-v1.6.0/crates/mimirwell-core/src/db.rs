@@ -19,9 +19,11 @@ impl Database {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
+                crate::restrict_dir_perms(parent);
             }
         }
-        let conn = Connection::open(path)?;
+        let conn = Connection::open(path.as_ref())?;
+        crate::restrict_file_perms(path.as_ref());
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
         let db = Self { conn };
         db.init_schema()?;
@@ -81,6 +83,13 @@ impl Database {
             self.ensure_column("splits", "currency", "TEXT NOT NULL DEFAULT 'USD'")?;
             self.ensure_column("splits", "base_amount", "TEXT")?;
         }
+        if from_version > 0 && from_version < 22 {
+            self.ensure_column("budgets", "period", "TEXT NOT NULL DEFAULT 'Monthly'")?;
+            self.ensure_column("lot_disposals", "acquired_date", "TEXT NOT NULL DEFAULT ''")?;
+            self.ensure_column("lot_disposals", "lot_id", "TEXT")?;
+            self.ensure_column("lot_disposals", "wash_sale_disallowed", "TEXT NOT NULL DEFAULT '0'")?;
+            self.ensure_column("lot_disposals", "form_8949_box", "TEXT NOT NULL DEFAULT ''")?;
+        }
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC);
              CREATE INDEX IF NOT EXISTS idx_transactions_needs_review ON transactions(needs_review);
@@ -90,7 +99,7 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_lot_disposals_acct_date ON lot_disposals(account_id, disposed_date);
              CREATE INDEX IF NOT EXISTS idx_receipts_tx ON receipt_attachments(transaction_id);
              CREATE INDEX IF NOT EXISTS idx_fx_hist ON fx_rate_history(currency, as_of_date DESC);
-             PRAGMA user_version = 21;",
+             PRAGMA user_version = 22;",
         )?;
         Ok(())
     }
@@ -436,6 +445,15 @@ impl Database {
         })
     }
 
+    pub fn mask_secret(s: &str) -> String {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let tail: String = trimmed.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("••••{tail}")
+    }
+
     pub fn get_ai_config(&self) -> Result<AiConfig> {
         let mut stmt = self.conn.prepare(
             "SELECT enabled, provider, base_url, model, api_key, timeout_secs, allow_auto_create_accounts
@@ -443,12 +461,13 @@ impl Database {
         )?;
         let mut rows = stmt.query([])?;
         if let Some(row) = rows.next()? {
+            let stored_key: String = row.get(4)?;
             Ok(AiConfig {
                 enabled: row.get::<_, i64>(0)? != 0,
                 provider: row.get(1)?,
                 base_url: row.get(2)?,
                 model: row.get(3)?,
-                api_key: row.get(4)?,
+                api_key: Self::unseal_secret_value(&stored_key),
                 timeout_secs: row.get::<_, i64>(5)?.max(5) as u64,
                 allow_auto_create_accounts: row.get::<_, i64>(6)? != 0,
             })
@@ -458,6 +477,13 @@ impl Database {
     }
 
     pub fn save_ai_config(&self, cfg: &AiConfig) -> Result<()> {
+        let incoming = cfg.api_key.trim();
+        let effective_key = if incoming.starts_with("••••") {
+            self.get_ai_config().map(|c| c.api_key).unwrap_or_default()
+        } else {
+            incoming.to_string()
+        };
+        let sealed_key = Self::seal_secret_value(&effective_key);
         self.conn.execute(
             "INSERT INTO ai_settings (id, enabled, provider, base_url, model, api_key, timeout_secs, allow_auto_create_accounts, updated_at)
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
@@ -475,7 +501,7 @@ impl Database {
                 cfg.provider.trim(),
                 cfg.base_url.trim().trim_end_matches('/'),
                 cfg.model.trim(),
-                cfg.api_key.trim(),
+                sealed_key,
                 cfg.timeout_secs.max(5) as i64,
                 if cfg.allow_auto_create_accounts { 1 } else { 0 },
             ],
@@ -603,7 +629,11 @@ impl Database {
                 proceeds TEXT NOT NULL,
                 cost_basis TEXT NOT NULL,
                 realized_gain TEXT NOT NULL,
-                is_long_term INTEGER NOT NULL
+                is_long_term INTEGER NOT NULL,
+                acquired_date TEXT NOT NULL DEFAULT '',
+                lot_id TEXT,
+                wash_sale_disallowed TEXT NOT NULL DEFAULT '0',
+                form_8949_box TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS allocation_targets (
@@ -854,19 +884,30 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let val = if key == "simplefin_access_url" || key.ends_with("_secret") || key.ends_with("_token") {
+            Self::seal_secret_value(value)
+        } else {
+            value.to_string()
+        };
         self.conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
+            params![key, val],
         )?;
         Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let val = self
+        let val: Option<String> = self
             .conn
             .query_row("SELECT value FROM app_settings WHERE key = ?1", params![key], |r| r.get(0))
             .ok();
-        Ok(val)
+        Ok(val.map(|v| {
+            if key == "simplefin_access_url" || key.ends_with("_secret") || key.ends_with("_token") {
+                Self::unseal_secret_value(&v)
+            } else {
+                v
+            }
+        }))
     }
 
     pub fn get_fx_rate(&self, currency: &str) -> f64 {
@@ -1253,15 +1294,31 @@ impl Database {
                         if first_error.is_none() { first_error = Some(e.to_string()); }
                         continue;
                     }
+                    let s_acct = d.amount;
+                    let target_cur: String = tx
+                        .query_row("SELECT currency FROM accounts WHERE id = ?1", params![target_account_id], |r| r.get(0))
+                        .unwrap_or_else(|_| "USD".into());
+                    let off_cur: String = tx
+                        .query_row("SELECT currency FROM accounts WHERE id = ?1", params![&row_offset_id], |r| r.get(0))
+                        .unwrap_or_else(|_| "USD".into());
+                    let b1 = self.convert_to_base_currency_on_date(s_acct, &target_cur, &d.date);
+                    let off_amt = if target_cur.eq_ignore_ascii_case(&off_cur) {
+                        -s_acct
+                    } else {
+                        let off_rate = self.get_fx_rate(&off_cur).max(1e-9);
+                        let raw_off = -(b1.to_f64().unwrap_or(0.0) / off_rate);
+                        Decimal::from_str(&format!("{raw_off:.2}")).unwrap_or(-s_acct)
+                    };
+                    let b2 = self.convert_to_base_currency_on_date(off_amt, &off_cur, &d.date);
                     let s1 = tx.execute(
-                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'C')",
-                        params![Uuid::new_v4().to_string(), tx_id, target_account_id, d.amount.to_string(), d.memo],
+                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'C', ?6, ?7)",
+                        params![Uuid::new_v4().to_string(), tx_id, target_account_id, s_acct.to_string(), d.memo, target_cur, b1.to_string()],
                     );
                     let s2 = tx.execute(
-                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'N')",
-                        params![Uuid::new_v4().to_string(), tx_id, row_offset_id, (-d.amount).to_string(), d.memo],
+                        "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'N', ?6, ?7)",
+                        params![Uuid::new_v4().to_string(), tx_id, row_offset_id, off_amt.to_string(), d.memo, off_cur, b2.to_string()],
                     );
                     if let Err(e) = s1.and(s2) {
                         failed += 1;
@@ -1314,15 +1371,14 @@ impl Database {
         Ok(())
     }
 
-    pub fn insert_transaction_with_review(&self, tx_in: &Transaction, needs_review: bool) -> Result<()> {
-        if tx_in.splits.len() < 2 {
+    fn validate_split_currencies(&self, tx_date: &str, splits: &[Split]) -> Result<(Vec<String>, Vec<String>)> {
+        if splits.len() < 2 {
             return Err(LedgerError::InvalidInput(
                 "A double-entry transaction requires at least 2 splits.".into(),
             ));
         }
-
-        let mut currencies = Vec::with_capacity(tx_in.splits.len());
-        for s in &tx_in.splits {
+        let mut currencies = Vec::with_capacity(splits.len());
+        for s in splits {
             let cur: String = self
                 .conn
                 .query_row("SELECT currency FROM accounts WHERE id = ?1", params![&s.account_id], |r| r.get(0))
@@ -1332,20 +1388,20 @@ impl Database {
         let first_cur = currencies.first().map(|s| s.as_str()).unwrap_or("USD");
         let is_multi_currency = currencies.iter().any(|c| !c.eq_ignore_ascii_case(first_cur));
 
-        let mut base_amounts = Vec::with_capacity(tx_in.splits.len());
+        let mut base_amounts = Vec::with_capacity(splits.len());
         if !is_multi_currency {
-            let sum: Decimal = tx_in.splits.iter().map(|s| s.amount).sum();
+            let sum: Decimal = splits.iter().map(|s| s.amount).sum();
             if !sum.is_zero() {
                 return Err(LedgerError::UnbalancedTransaction(sum.to_string()));
             }
-            for (i, s) in tx_in.splits.iter().enumerate() {
-                let b = self.convert_to_base_currency_on_date(s.amount, &currencies[i], &tx_in.date);
+            for (i, s) in splits.iter().enumerate() {
+                let b = self.convert_to_base_currency_on_date(s.amount, &currencies[i], tx_date);
                 base_amounts.push(b.to_string());
             }
         } else {
             let mut base_sum = Decimal::ZERO;
-            for (i, s) in tx_in.splits.iter().enumerate() {
-                let b = self.convert_to_base_currency_on_date(s.amount, &currencies[i], &tx_in.date);
+            for (i, s) in splits.iter().enumerate() {
+                let b = self.convert_to_base_currency_on_date(s.amount, &currencies[i], tx_date);
                 base_sum += b;
                 base_amounts.push(b.to_string());
             }
@@ -1355,24 +1411,43 @@ impl Database {
                 )));
             }
         }
-
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO transactions (id, date, description, fitid, needs_review) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![tx_in.id, tx_in.date, tx_in.description, tx_in.fitid, needs_review as i32],
-        )?;
-        for (i, s) in tx_in.splits.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![s.id, tx_in.id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state, currencies[i], base_amounts[i]],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        Ok((currencies, base_amounts))
     }
 
-    fn parse_split_inputs(&self, tx_id: &str, inputs: &[SplitInput]) -> Result<Vec<Split>> {
+    fn with_savepoint<T>(&self, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        match f() {
+            Ok(v) => {
+                self.conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn insert_transaction_with_review(&self, tx_in: &Transaction, needs_review: bool) -> Result<()> {
+        let (currencies, base_amounts) = self.validate_split_currencies(&tx_in.date, &tx_in.splits)?;
+
+        self.with_savepoint("sp_ins_tx", || {
+            self.conn.execute(
+                "INSERT INTO transactions (id, date, description, fitid, needs_review) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![tx_in.id, tx_in.date, tx_in.description, tx_in.fitid, needs_review as i32],
+            )?;
+            for (i, s) in tx_in.splits.iter().enumerate() {
+                self.conn.execute(
+                    "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![s.id, tx_in.id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state, currencies[i], base_amounts[i]],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn parse_split_inputs(&self, tx_id: &str, tx_date: &str, inputs: &[SplitInput]) -> Result<(Vec<Split>, Vec<String>, Vec<String>)> {
         if inputs.len() < 2 {
             return Err(LedgerError::InvalidInput(
                 "A double-entry transaction requires at least 2 splits.".into(),
@@ -1409,11 +1484,8 @@ impl Database {
                 reconcile_state: rec,
             });
         }
-        let sum: Decimal = splits.iter().map(|s| s.amount).sum();
-        if !sum.is_zero() {
-            return Err(LedgerError::UnbalancedTransaction(sum.to_string()));
-        }
-        Ok(splits)
+        let (currencies, base_amounts) = self.validate_split_currencies(tx_date, &splits)?;
+        Ok((splits, currencies, base_amounts))
     }
 
     pub fn create_transaction_from_inputs(
@@ -1428,7 +1500,7 @@ impl Database {
             return Err(LedgerError::InvalidInput("Date and description are required.".into()));
         }
         let tx_id = uuid::Uuid::new_v4().to_string();
-        let splits = self.parse_split_inputs(&tx_id, inputs)?;
+        let (splits, _, _) = self.parse_split_inputs(&tx_id, d, inputs)?;
         let tx = Transaction {
             id: tx_id.clone(),
             date: d.to_string(),
@@ -1463,7 +1535,7 @@ impl Database {
                 "Transaction contains reconciled ('R') splits. Un-reconcile it before editing.".into(),
             ));
         }
-        let splits = self.parse_split_inputs(tx_id, inputs)?;
+        let (splits, currencies, base_amounts) = self.parse_split_inputs(tx_id, d, inputs)?;
         let tx = self.conn.unchecked_transaction()?;
         let updated = tx.execute(
             "UPDATE transactions SET date = ?1, description = ?2, fitid = COALESCE(?3, fitid) WHERE id = ?4",
@@ -1473,11 +1545,11 @@ impl Database {
             return Err(LedgerError::InvalidInput(format!("Transaction '{tx_id}' not found.")));
         }
         tx.execute("DELETE FROM splits WHERE transaction_id = ?1", params![tx_id])?;
-        for s in &splits {
+        for (i, s) in splits.iter().enumerate() {
             tx.execute(
-                "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![s.id, tx_id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state],
+                "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![s.id, tx_id, s.account_id, s.amount.to_string(), s.memo, s.reconcile_state, currencies[i], base_amounts[i]],
             )?;
         }
         tx.commit()?;
@@ -1498,7 +1570,23 @@ impl Database {
             )?;
         }
         if count > 0 {
-            let bal = self.account_direct_balance(account_id);
+            let mut rec_stmt = tx.prepare(
+                "SELECT amount FROM splits WHERE account_id = ?1 AND UPPER(reconcile_state) = 'R'",
+            )?;
+            let mut rec_bal: Decimal = rec_stmt
+                .query_map(params![account_id], |r| r.get::<_, String>(0))?
+                .flatten()
+                .filter_map(|s| Decimal::from_str(&s).ok())
+                .sum();
+            drop(rec_stmt);
+            let is_credit_norm = self
+                .conn
+                .query_row("SELECT account_type FROM accounts WHERE id = ?1", params![account_id], |r| r.get::<_, String>(0))
+                .map(|t| matches!(t.as_str(), "Liability" | "Income" | "Equity"))
+                .unwrap_or(false);
+            if is_credit_norm {
+                rec_bal = -rec_bal;
+            }
             let now = Utc::now();
             let _ = tx.execute(
                 "INSERT INTO reconciliation_sessions (id, account_id, statement_date, ending_balance, cleared_count, created_at)
@@ -1507,7 +1595,7 @@ impl Database {
                     Uuid::new_v4().to_string(),
                     account_id,
                     now.format("%Y-%m-%d").to_string(),
-                    bal.round_dp(2).to_string(),
+                    rec_bal.round_dp(2).to_string(),
                     count as i64,
                     now.to_rfc3339()
                 ],
@@ -1688,7 +1776,7 @@ impl Database {
             let sql = if q.is_some() || df.is_some() || dt.is_some() {
                 "SELECT id, date, description, fitid, needs_review FROM transactions ORDER BY date DESC, id DESC"
             } else {
-                "SELECT id, date, description, fitid, needs_review FROM transactions ORDER BY date DESC, id DESC LIMIT 500"
+                "SELECT id, date, description, fitid, needs_review FROM transactions ORDER BY date DESC, id DESC LIMIT 2000"
             };
             let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt
@@ -2438,11 +2526,14 @@ impl Database {
             |r| {
                 let pjson: String = r.get(0)?;
                 let providers: Vec<String> = serde_json::from_str(&pjson).unwrap_or_else(|_| QuoteSettings::default().providers);
+                let fk: String = r.get(1)?;
+                let ak: String = r.get(2)?;
+                let tk: String = r.get(3)?;
                 Ok(QuoteSettings {
                     providers,
-                    finnhub_api_key: r.get(1)?,
-                    alpha_vantage_api_key: r.get(2)?,
-                    twelve_data_api_key: r.get(3)?,
+                    finnhub_api_key: Self::unseal_secret_value(&fk),
+                    alpha_vantage_api_key: Self::unseal_secret_value(&ak),
+                    twelve_data_api_key: Self::unseal_secret_value(&tk),
                     enable_scraping: r.get::<_, i32>(4).unwrap_or(1) != 0,
                     timeout_secs: r.get::<_, i64>(5).unwrap_or(12).clamp(3, 60) as u64,
                     updated_at: r.get(6)?,
@@ -2457,6 +2548,12 @@ impl Database {
     }
 
     pub fn save_quote_settings(&self, cfg: &QuoteSettings) -> Result<QuoteSettings> {
+        let existing = self.get_quote_settings().unwrap_or_default();
+        let resolve_key = |incoming: &str, prev: &str| -> String {
+            let tr = incoming.trim();
+            let plain = if tr.starts_with("••••") { prev } else { tr };
+            Self::seal_secret_value(plain)
+        };
         let providers = if cfg.providers.is_empty() {
             QuoteSettings::default().providers
         } else {
@@ -2478,9 +2575,9 @@ impl Database {
                updated_at = excluded.updated_at",
             params![
                 pjson,
-                cfg.finnhub_api_key.trim(),
-                cfg.alpha_vantage_api_key.trim(),
-                cfg.twelve_data_api_key.trim(),
+                resolve_key(&cfg.finnhub_api_key, &existing.finnhub_api_key),
+                resolve_key(&cfg.alpha_vantage_api_key, &existing.alpha_vantage_api_key),
+                resolve_key(&cfg.twelve_data_api_key, &existing.twelve_data_api_key),
                 if cfg.enable_scraping { 1 } else { 0 },
                 timeout as i64,
                 &now_iso,
@@ -3024,7 +3121,6 @@ impl Database {
 
     // Budgets
     pub fn list_budgets(&self) -> Result<Vec<BudgetStatus>> {
-        let _ = self.ensure_column("budgets", "period", "TEXT NOT NULL DEFAULT 'Monthly'");
         let ym_prefix = format!("{}%", Utc::now().format("%Y-%m"));
         let mut stmt = self.conn.prepare(
             "SELECT b.id, b.account_id, a.name, b.monthly_limit, b.rollover, COALESCE(b.period, 'Monthly')
@@ -3041,26 +3137,41 @@ impl Database {
             ))
         })?;
         let mut sstmt = self.conn.prepare(
-            "SELECT s.amount FROM splits s JOIN transactions t ON t.id = s.transaction_id WHERE s.account_id = ?1 AND t.date LIKE ?2",
+            "SELECT a.currency, s.amount, t.date FROM splits s JOIN transactions t ON t.id = s.transaction_id JOIN accounts a ON a.id = s.account_id WHERE s.account_id = ?1 AND t.date LIKE ?2",
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, acct_id, name, limit, rollover, period) = row?;
+            let (id, acct_id, name, base_limit, rollover, period) = row?;
+            let monthly_equiv = match period.trim().to_ascii_lowercase().as_str() {
+                "weekly" => (base_limit * Decimal::from_str("4.3333").unwrap_or(Decimal::from(4))).round_dp(2),
+                "biweekly" => (base_limit * Decimal::from_str("2.1667").unwrap_or(Decimal::from(2))).round_dp(2),
+                "semimonthly" => (base_limit * Decimal::from(2)).round_dp(2),
+                "quarterly" => (base_limit / Decimal::from(3)).round_dp(2),
+                "annual" | "yearly" => (base_limit / Decimal::from(12)).round_dp(2),
+                _ => base_limit.round_dp(2),
+            };
             let acct_ids = self.get_descendant_ids(&acct_id)?;
             let mut actual = Decimal::ZERO;
             for aid in acct_ids {
-                let sum: Decimal = sstmt
-                    .query_map(params![&aid, &ym_prefix], |r| r.get::<_, String>(0))?
-                    .flatten()
-                    .filter_map(|s| Decimal::from_str(&s).ok())
-                    .sum();
-                actual += sum;
+                let items = sstmt
+                    .query_map(params![&aid, &ym_prefix], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    })?
+                    .flatten();
+                for (cur, amt_s, dt) in items {
+                    let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+                    actual += self.convert_to_base_currency_on_date(amt, &cur, &dt);
+                }
             }
             let actual = actual.max(Decimal::ZERO).round_dp(2);
-            let rem = (limit - actual).round_dp(2);
-            let pct = if limit.is_zero() { 0.0 } else { ((actual.to_f64().unwrap_or(0.0) / limit.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0 };
+            let rem = (monthly_equiv - actual).round_dp(2);
+            let pct = if monthly_equiv.is_zero() {
+                0.0
+            } else {
+                ((actual.to_f64().unwrap_or(0.0) / monthly_equiv.to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0
+            };
             out.push(BudgetStatus {
-                id, account_id: acct_id, account_name: name, monthly_limit: limit,
+                id, account_id: acct_id, account_name: name, monthly_limit: monthly_equiv,
                 rollover, period, actual_spent: actual, remaining: rem, pct_used: pct,
             });
         }
@@ -4169,19 +4280,34 @@ impl Database {
             .collect();
         category_breakdown.sort_by(|a, b| b.amount.cmp(&a.amount));
 
-        // Savings rate & emergency runway from recurring bills
+        // Savings rate & emergency runway from recurring bills, falling back to 90-day actual ledger burn
         let bills = self.list_recurring_bills()?;
         let monthly_income: f64 = bills.iter().filter(|b| b.is_income).map(|b| b.amount.to_f64().unwrap_or(0.0) * (30.0 / b.cadence_days.max(1) as f64)).sum();
-        let monthly_spend: f64 = bills.iter().filter(|b| !b.is_income).map(|b| b.amount.to_f64().unwrap_or(0.0) * (30.0 / b.cadence_days.max(1) as f64)).sum();
+        let mut monthly_spend: f64 = bills.iter().filter(|b| !b.is_income).map(|b| b.amount.to_f64().unwrap_or(0.0) * (30.0 / b.cadence_days.max(1) as f64)).sum();
+        if monthly_spend <= 0.01 {
+            let cutoff_90 = (Utc::now().date_naive() - Duration::days(90)).format("%Y-%m-%d").to_string();
+            let mut exp_stmt = self.conn.prepare(
+                "SELECT a.currency, s.amount, t.date FROM splits s JOIN transactions t ON t.id = s.transaction_id JOIN accounts a ON a.id = s.account_id WHERE a.account_type = 'Expense' AND t.date >= ?1",
+            )?;
+            let exp_90: Decimal = exp_stmt
+                .query_map(params![cutoff_90], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                .flatten()
+                .map(|(cur, amt_s, dt)| {
+                    let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO).abs();
+                    self.convert_to_base_currency_on_date(amt, &cur, &dt)
+                })
+                .sum();
+            monthly_spend = (exp_90.to_f64().unwrap_or(0.0)) / 3.0;
+        }
         let savings_rate_pct = if monthly_income > 0.0 {
             (((monthly_income - monthly_spend) / monthly_income) * 1000.0).round() / 10.0
         } else {
             0.0
         };
-        let emergency_runway_months = if monthly_spend > 0.0 {
+        let emergency_runway_months = if monthly_spend > 0.01 {
             ((liquid_cash.to_f64().unwrap_or(0.0) / monthly_spend) * 10.0).round() / 10.0
         } else {
-            12.0
+            0.0
         };
 
         let (ytd_st, ytd_lt) = self.get_ytd_realized_gains()?;
@@ -4259,6 +4385,7 @@ impl Database {
             return Ok(0);
         }
         let f = std::fs::File::create(dest_tgz)?;
+        crate::restrict_file_perms(dest_tgz);
         let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
         use std::io::Write;
         for p in &files {
@@ -4324,7 +4451,9 @@ impl Database {
                 break;
             }
             let out_path = receipts_dir.join(safe_name);
-            std::fs::write(out_path, &buf[pos..pos + sz])?;
+            crate::restrict_dir_perms(receipts_dir);
+            std::fs::write(&out_path, &buf[pos..pos + sz])?;
+            crate::restrict_file_perms(&out_path);
             count += 1;
             let rem = sz % 512;
             pos += sz + if rem == 0 { 0 } else { 512 - rem };
@@ -4334,10 +4463,12 @@ impl Database {
 
     pub fn backup_to_directory<P: AsRef<Path>>(&self, dir: P, keep_latest: usize) -> Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
+        crate::restrict_dir_perms(dir.as_ref());
         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
         let dest = dir.as_ref().join(format!("mimirwell_backup_{stamp}.db"));
         let sql = format!("VACUUM INTO '{}'", dest.to_string_lossy().replace('\'', "''"));
         self.conn.execute(&sql, [])?;
+        crate::restrict_file_perms(&dest);
 
         // Bundle receipt attachments alongside DB snapshot
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -4385,6 +4516,7 @@ impl Database {
             backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
         }
         let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
+        self.init_schema()?;
 
         let mut receipts_note = String::new();
         if let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
@@ -4434,7 +4566,159 @@ impl Database {
         out
     }
 
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn pbkdf2_hmac_sha256(pass: &[u8], salt: &[u8], rounds: usize) -> [u8; 32] {
+        // PBKDF2-HMAC-SHA256 (32-byte key output = single block)
+        let mut key_block = [0u8; 32];
+        if pass.len() <= 32 {
+            key_block[..pass.len()].copy_from_slice(pass);
+        } else {
+            key_block = Self::sha256_bytes(pass);
+        }
+        let mut s_blk = Vec::with_capacity(salt.len() + 4);
+        s_blk.extend_from_slice(salt);
+        s_blk.extend_from_slice(&1u32.to_be_bytes());
+        let mut u = Self::hmac_sha256(&key_block, &s_blk);
+        let mut acc = u;
+        for _ in 1..rounds {
+            u = Self::hmac_sha256(&key_block, &u);
+            for (dst, src) in acc.iter_mut().zip(u.iter()) {
+                *dst ^= *src;
+            }
+        }
+        acc
+    }
+
+    fn local_vault_key() -> [u8; 32] {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let app_dir = PathBuf::from(home).join(".local/share/mimirwell");
+        let key_path = app_dir.join(".vault.key");
+        if let Ok(bytes) = std::fs::read(&key_path) {
+            if bytes.len() >= 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes[..32]);
+                crate::restrict_file_perms(&key_path);
+                return out;
+            }
+        }
+        let _ = std::fs::create_dir_all(&app_dir);
+        crate::restrict_dir_perms(&app_dir);
+        let mut raw = [0u8; 32];
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        raw[..16].copy_from_slice(u1.as_bytes());
+        raw[16..].copy_from_slice(u2.as_bytes());
+        let key = Self::sha256_bytes(&raw);
+        let _ = std::fs::write(&key_path, key);
+        crate::restrict_file_perms(&key_path);
+        key
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for i in (0..hex.len()).step_by(2) {
+            let b = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+            out.push(b);
+        }
+        Some(out)
+    }
+
+    fn seal_secret_value(plain: &str) -> String {
+        let trimmed = plain.trim();
+        if trimmed.is_empty() || trimmed.starts_with("enc1:") {
+            return trimmed.to_string();
+        }
+        let master = Self::local_vault_key();
+        let salt = *Uuid::new_v4().as_bytes();
+        let mut enc_in = Vec::with_capacity(32 + 16 + 4);
+        enc_in.extend_from_slice(&master);
+        enc_in.extend_from_slice(&salt);
+        enc_in.extend_from_slice(b"SEC1");
+        let enc_key = Self::sha256_bytes(&enc_in);
+        let ct = Self::xor_ctr_stream(&enc_key, trimmed.as_bytes());
+        let mut mac_payload = Vec::with_capacity(16 + ct.len());
+        mac_payload.extend_from_slice(&salt);
+        mac_payload.extend_from_slice(&ct);
+        let mac = Self::hmac_sha256(&master, &mac_payload);
+        format!("enc1:{}:{}:{}", Self::hex_encode(&salt), Self::hex_encode(&ct), Self::hex_encode(&mac))
+    }
+
+    fn unseal_secret_value(stored: &str) -> String {
+        let Some(rest) = stored.strip_prefix("enc1:") else {
+            return stored.to_string();
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return String::new();
+        }
+        let (Some(salt), Some(ct), Some(mac)) = (
+            Self::hex_decode(parts[0]),
+            Self::hex_decode(parts[1]),
+            Self::hex_decode(parts[2]),
+        ) else {
+            return String::new();
+        };
+        let master = Self::local_vault_key();
+        let mut mac_payload = Vec::with_capacity(salt.len() + ct.len());
+        mac_payload.extend_from_slice(&salt);
+        mac_payload.extend_from_slice(&ct);
+        let expected_mac = Self::hmac_sha256(&master, &mac_payload);
+        if !Self::constant_time_eq(&expected_mac, &mac) {
+            return String::new();
+        }
+        let mut enc_in = Vec::with_capacity(32 + salt.len() + 4);
+        enc_in.extend_from_slice(&master);
+        enc_in.extend_from_slice(&salt);
+        enc_in.extend_from_slice(b"SEC1");
+        let enc_key = Self::sha256_bytes(&enc_in);
+        let pt = Self::xor_ctr_stream(&enc_key, &ct);
+        String::from_utf8(pt).unwrap_or_default()
+    }
+
+    fn private_staging_dir() -> Result<PathBuf> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let base = if home == "." || !Path::new(&home).exists() {
+            std::env::temp_dir().join("mimirwell_private_stage")
+        } else {
+            PathBuf::from(home).join(".local/share/mimirwell/.tmp_stage")
+        };
+        std::fs::create_dir_all(&base)?;
+        crate::restrict_dir_perms(&base);
+        Ok(base)
+    }
+
     fn derive_enc_mac_keys(salt: &[u8; 16], passphrase: &str) -> ([u8; 32], [u8; 32]) {
+        let k = Self::pbkdf2_hmac_sha256(passphrase.as_bytes(), salt, 100_000);
+        let mut enc_in = [0u8; 36];
+        enc_in[..32].copy_from_slice(&k);
+        enc_in[32..].copy_from_slice(b"ENC1");
+        let enc_key = Self::sha256_bytes(&enc_in);
+
+        let mut mac_in = [0u8; 36];
+        mac_in[..32].copy_from_slice(&k);
+        mac_in[32..].copy_from_slice(b"MAC1");
+        let mac_key = Self::sha256_bytes(&mac_in);
+        (enc_key, mac_key)
+    }
+
+    fn derive_enc_mac_keys_legacy_v1(salt: &[u8; 16], passphrase: &str) -> ([u8; 32], [u8; 32]) {
         let mut seed = Vec::with_capacity(16 + 1 + passphrase.len());
         seed.extend_from_slice(salt);
         seed.push(b':');
@@ -4455,21 +4739,44 @@ impl Database {
         (enc_key, mac_key)
     }
 
-    /// Exports an authenticated, gzip-compressed, passphrase-encrypted `.mwbak` archive.
+    /// Exports an authenticated, gzip-compressed, passphrase-encrypted `.mwbak` archive (SQLite + receipts).
     pub fn export_encrypted_backup<P: AsRef<Path>>(&self, dest_path: P, passphrase: &str) -> Result<String> {
         let trimmed = passphrase.trim();
         if trimmed.len() < 4 {
             return Err(LedgerError::InvalidInput("Passphrase must be at least 4 characters.".into()));
         }
-        let tmp_db = std::env::temp_dir().join(format!("mw_enc_{}.db", Uuid::new_v4()));
+        let stage = Self::private_staging_dir()?;
+        let tmp_db = stage.join(format!("mw_enc_{}.db", Uuid::new_v4()));
+        let tmp_tgz = stage.join(format!("mw_rec_{}.tar.gz", Uuid::new_v4()));
         let sql = format!("VACUUM INTO '{}'", tmp_db.to_string_lossy().replace('\'', "''"));
-        self.conn.execute(&sql, [])?;
-        let raw_db = std::fs::read(&tmp_db)?;
-        let _ = std::fs::remove_file(&tmp_db);
+        let vaccum_res = self.conn.execute(&sql, []);
+        let raw_db = match vaccum_res {
+            Ok(_) => {
+                crate::restrict_file_perms(&tmp_db);
+                let data = std::fs::read(&tmp_db);
+                let _ = std::fs::remove_file(&tmp_db);
+                data?
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_db);
+                return Err(e.into());
+            }
+        };
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let receipts_dir = PathBuf::from(home).join(".local/share/mimirwell/receipts");
+        let _ = Self::pack_receipts_tar_gz(&receipts_dir, &tmp_tgz);
+        let receipts_tgz = std::fs::read(&tmp_tgz).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp_tgz);
 
         use std::io::Write;
+        let mut inner_bundle = Vec::with_capacity(8 + raw_db.len() + receipts_tgz.len());
+        inner_bundle.extend_from_slice(&(raw_db.len() as u64).to_le_bytes());
+        inner_bundle.extend_from_slice(&raw_db);
+        inner_bundle.extend_from_slice(&receipts_tgz);
+
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(&raw_db)?;
+        gz.write_all(&inner_bundle)?;
         let compressed = gz.finish()?;
 
         let salt = *Uuid::new_v4().as_bytes();
@@ -4477,7 +4784,7 @@ impl Database {
         let ct = Self::xor_ctr_stream(&enc_key, &compressed);
 
         let mut mac_payload = Vec::with_capacity(6 + 16 + ct.len());
-        mac_payload.extend_from_slice(b"MWBAK1");
+        mac_payload.extend_from_slice(b"MWBAK2");
         mac_payload.extend_from_slice(&salt);
         mac_payload.extend_from_slice(&ct);
         let tag = Self::hmac_sha256(&mac_key, &mac_payload);
@@ -4486,34 +4793,67 @@ impl Database {
         file_bytes.extend_from_slice(&mac_payload);
         file_bytes.extend_from_slice(&tag);
         std::fs::write(dest_path.as_ref(), file_bytes)?;
-        Ok(format!("Encrypted backup written to {}", dest_path.as_ref().display()))
+        crate::restrict_file_perms(dest_path.as_ref());
+        Ok(format!("Encrypted backup (DB + receipts) written to {}", dest_path.as_ref().display()))
     }
 
-    /// Verifies HMAC, decrypts, decompresses, and atomically restores an `.mwbak` encrypted backup.
+    /// Verifies HMAC, decrypts, decompresses, and atomically restores an `.mwbak` encrypted backup (`MWBAK2` or legacy `MWBAK1`).
     pub fn restore_encrypted_backup<P: AsRef<Path>>(&mut self, src_path: P, passphrase: &str) -> Result<String> {
         let bytes = std::fs::read(src_path.as_ref())?;
-        if bytes.len() < 6 + 16 + 32 || &bytes[..6] != b"MWBAK1" {
-            return Err(LedgerError::InvalidInput("Invalid encrypted backup header (expected .mwbak MWBAK1).".into()));
+        if bytes.len() < 6 + 16 + 32 || (&bytes[..6] != b"MWBAK2" && &bytes[..6] != b"MWBAK1") {
+            return Err(LedgerError::InvalidInput("Invalid encrypted backup header (expected .mwbak MWBAK2/MWBAK1).".into()));
         }
+        let is_v2 = &bytes[..6] == b"MWBAK2";
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&bytes[6..22]);
         let ct = &bytes[22..bytes.len() - 32];
         let tag = &bytes[bytes.len() - 32..];
-        let (enc_key, mac_key) = Self::derive_enc_mac_keys(&salt, passphrase.trim());
+        let trimmed = passphrase.trim();
+        let (enc_key, mac_key) = if is_v2 {
+            Self::derive_enc_mac_keys(&salt, trimmed)
+        } else {
+            Self::derive_enc_mac_keys_legacy_v1(&salt, trimmed)
+        };
         let calc_tag = Self::hmac_sha256(&mac_key, &bytes[..bytes.len() - 32]);
-        if calc_tag != tag {
+        if !Self::constant_time_eq(&calc_tag, tag) {
             return Err(LedgerError::InvalidInput("Wrong passphrase or corrupted encrypted backup.".into()));
         }
         let compressed = Self::xor_ctr_stream(&enc_key, ct);
         use std::io::Read;
         let mut gz = flate2::read::GzDecoder::new(&compressed[..]);
-        let mut raw_db = Vec::new();
-        gz.read_to_end(&mut raw_db)?;
+        let mut payload = Vec::new();
+        gz.read_to_end(&mut payload)?;
 
-        let tmp_db = std::env::temp_dir().join(format!("mw_dec_{}.db", Uuid::new_v4()));
+        let (raw_db, receipts_tgz): (&[u8], &[u8]) = if is_v2 {
+            if payload.len() < 8 {
+                return Err(LedgerError::InvalidInput("Truncated MWBAK2 payload.".into()));
+            }
+            let db_len = u64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8])) as usize;
+            if 8 + db_len > payload.len() {
+                return Err(LedgerError::InvalidInput("Corrupted MWBAK2 length prefix.".into()));
+            }
+            (&payload[8..8 + db_len], &payload[8 + db_len..])
+        } else {
+            (&payload[..], &[])
+        };
+
+        let stage = Self::private_staging_dir()?;
+        let tmp_db = stage.join(format!("mw_dec_{}.db", Uuid::new_v4()));
         std::fs::write(&tmp_db, raw_db)?;
+        crate::restrict_file_perms(&tmp_db);
         let res = self.restore_from_backup(&tmp_db);
         let _ = std::fs::remove_file(&tmp_db);
+
+        if res.is_ok() && !receipts_tgz.is_empty() {
+            let tmp_tgz = stage.join(format!("mw_dec_rec_{}.tar.gz", Uuid::new_v4()));
+            if std::fs::write(&tmp_tgz, receipts_tgz).is_ok() {
+                crate::restrict_file_perms(&tmp_tgz);
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                let receipts_dir = PathBuf::from(home).join(".local/share/mimirwell/receipts");
+                let _ = Self::unpack_receipts_tar_gz(&tmp_tgz, &receipts_dir);
+                let _ = std::fs::remove_file(&tmp_tgz);
+            }
+        }
         res
     }
 
@@ -4690,6 +5030,7 @@ impl Database {
             self.conn.execute(&sql, [])?;
         }
         self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let _ = self.conn.execute("INSERT OR IGNORE INTO fx_rates (currency, usd_rate) VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066)", []);
         self.set_auto_seed_disabled(true)?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         Ok(())
@@ -4899,6 +5240,19 @@ impl Database {
             }
         }
 
+        let is_avg_cost = method.eq_ignore_ascii_case("avgcost");
+        let pooled_avg_cb = if is_avg_cost {
+            let total_sh: Decimal = lots.iter().map(|(_, _, r, _)| *r).sum();
+            let total_cb: Decimal = lots.iter().map(|(_, _, r, cb)| *r * *cb).sum();
+            if total_sh > Decimal::ZERO {
+                Some((total_cb / total_sh).round_dp(4))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if method.eq_ignore_ascii_case("specific_id") {
             if let Some(target_id) = specific_lot_id {
                 lots.retain(|(id, _, _, _)| id == target_id);
@@ -4937,32 +5291,34 @@ impl Database {
             .query_row("SELECT name FROM accounts WHERE id = ?1", params![account_id.trim()], |r| r.get(0))
             .unwrap_or_else(|_| account_id.to_string());
 
-        let tx = self.conn.unchecked_transaction()?;
-        let mut remaining_to_sell = shares_to_sell;
-        let mut created = Vec::new();
+        self.with_savepoint("sp_disp_lots", || {
+            let mut remaining_to_sell = shares_to_sell;
+            let mut created = Vec::new();
 
-        for (lot_id, acq_date, lot_rem, cb_per_share) in lots {
-            if remaining_to_sell <= Decimal::ZERO {
-                break;
-            }
-            let take = remaining_to_sell.min(lot_rem);
-            let new_rem = (lot_rem - take).round_dp(6);
-            tx.execute(
-                "UPDATE tax_lots SET remaining_shares = ?1 WHERE id = ?2",
-                params![new_rem.to_string(), lot_id],
-            )?;
+            for (lot_id, acq_date, lot_rem, cb_per_share) in lots {
+                if remaining_to_sell <= Decimal::ZERO {
+                    break;
+                }
+                let take = remaining_to_sell.min(lot_rem);
+                let new_rem = (lot_rem - take).round_dp(6);
+                self.conn.execute(
+                    "UPDATE tax_lots SET remaining_shares = ?1 WHERE id = ?2",
+                    params![new_rem.to_string(), lot_id],
+                )?;
 
+            let eff_cb_per_share = pooled_avg_cb.unwrap_or(cb_per_share);
             let proceeds = (take * sale_price).round_dp(2);
-            let cost_basis = (take * cb_per_share).round_dp(2);
+            let cost_basis = (take * eff_cb_per_share).round_dp(2);
             let realized_gain = (proceeds - cost_basis).round_dp(2);
             let is_long_term = chrono::NaiveDate::parse_from_str(&acq_date, "%Y-%m-%d")
                 .map(|d| (disp_date - d).num_days() > 365)
                 .unwrap_or(false);
+            let f8949_box = if is_long_term { "D".to_string() } else { "A".to_string() };
 
             let disp_id = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO lot_disposals (id, account_id, ticker, disposed_date, shares, proceeds, cost_basis, realized_gain, is_long_term)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            self.conn.execute(
+                "INSERT INTO lot_disposals (id, account_id, ticker, disposed_date, shares, proceeds, cost_basis, realized_gain, is_long_term, acquired_date, lot_id, wash_sale_disallowed, form_8949_box)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '0', ?12)",
                 params![
                     disp_id,
                     account_id.trim(),
@@ -4973,6 +5329,9 @@ impl Database {
                     cost_basis.to_string(),
                     realized_gain.to_string(),
                     is_long_term as i32,
+                    acq_date,
+                    lot_id,
+                    f8949_box,
                 ],
             )?;
             created.push(LotDisposalRecord {
@@ -4986,17 +5345,22 @@ impl Database {
                 cost_basis,
                 realized_gain,
                 is_long_term,
+                acquired_date: acq_date,
+                lot_id: Some(lot_id),
+                wash_sale_disallowed: Decimal::ZERO,
+                form_8949_box: f8949_box,
             });
             remaining_to_sell -= take;
         }
-        tx.commit()?;
         Ok(created)
+        })
     }
 
     pub fn list_lot_disposals(&self, year: Option<i32>) -> Result<Vec<LotDisposalRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT d.id, d.account_id, COALESCE(a.name, d.account_id), d.ticker,
-                    d.disposed_date, d.shares, d.proceeds, d.cost_basis, d.realized_gain, d.is_long_term
+                    d.disposed_date, d.shares, d.proceeds, d.cost_basis, d.realized_gain, d.is_long_term,
+                    COALESCE(d.acquired_date, ''), d.lot_id, COALESCE(d.wash_sale_disallowed, '0'), COALESCE(d.form_8949_box, '')
              FROM lot_disposals d
              LEFT JOIN accounts a ON a.id = d.account_id
              ORDER BY d.disposed_date DESC"
@@ -5013,17 +5377,26 @@ impl Database {
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, i32>(9)? != 0,
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
             ))
         })?;
         let prefix = year.map(|y| format!("{y:04}-"));
         let mut out = Vec::new();
         for row in rows {
-            let (id, account_id, account_name, ticker, disposed_date, sh_s, pr_s, cb_s, rg_s, is_lt) = row?;
+            let (id, account_id, account_name, ticker, disposed_date, sh_s, pr_s, cb_s, rg_s, is_lt, acquired_date, lot_id, wash_s, box_s) = row?;
             if let Some(ref p) = prefix {
                 if !disposed_date.starts_with(p) {
                     continue;
                 }
             }
+            let form_8949_box = if box_s.trim().is_empty() {
+                if is_lt { "D".into() } else { "A".into() }
+            } else {
+                box_s
+            };
             out.push(LotDisposalRecord {
                 id,
                 account_id,
@@ -5035,6 +5408,10 @@ impl Database {
                 cost_basis: Decimal::from_str(&cb_s).unwrap_or(Decimal::ZERO),
                 realized_gain: Decimal::from_str(&rg_s).unwrap_or(Decimal::ZERO),
                 is_long_term: is_lt,
+                acquired_date,
+                lot_id,
+                wash_sale_disallowed: Decimal::from_str(&wash_s).unwrap_or(Decimal::ZERO),
+                form_8949_box,
             });
         }
         Ok(out)
@@ -5044,6 +5421,7 @@ impl Database {
         let year_prefix = format!("{year:04}-");
         let mut dividend_income = Decimal::ZERO;
         let mut interest_income = Decimal::ZERO;
+        let mut ordinary_income_yr = Decimal::ZERO;
 
         let mut stmt = self.conn.prepare(
             "SELECT a.name, t.description, s.amount
@@ -5066,10 +5444,38 @@ impl Database {
                 dividend_income += amt;
             } else if lc.contains("interest") || lc.contains("int ") || lc.contains("apy") {
                 interest_income += amt;
+            } else {
+                ordinary_income_yr += amt;
             }
         }
 
-        let disposals = self.list_lot_disposals(Some(year))?;
+        // Compute multi-year capital loss carryforward up to `year` ($3,000/yr ordinary deduction limit)
+        let all_disposals = self.list_lot_disposals(None)?;
+        let mut by_prior_yr: std::collections::BTreeMap<i32, Decimal> = std::collections::BTreeMap::new();
+        for d in &all_disposals {
+            if let Ok(dy) = d.disposed_date.chars().take(4).collect::<String>().parse::<i32>() {
+                if dy < year {
+                    *by_prior_yr.entry(dy).or_insert(Decimal::ZERO) += d.realized_gain;
+                }
+            }
+        }
+        let mut carry_loss = Decimal::ZERO;
+        let cap_ord_limit = Decimal::from(3000);
+        for (_py, net_yr) in by_prior_yr {
+            let combined = net_yr - carry_loss;
+            if combined < Decimal::ZERO {
+                let loss_mag = -combined;
+                let used_ord = loss_mag.min(cap_ord_limit);
+                carry_loss = (loss_mag - used_ord).max(Decimal::ZERO);
+            } else {
+                carry_loss = Decimal::ZERO;
+            }
+        }
+
+        let disposals: Vec<LotDisposalRecord> = all_disposals
+            .into_iter()
+            .filter(|d| d.disposed_date.starts_with(&year_prefix))
+            .collect();
         let mut st = Decimal::ZERO;
         let mut lt = Decimal::ZERO;
         for d in &disposals {
@@ -5079,13 +5485,37 @@ impl Database {
                 st += d.realized_gain;
             }
         }
+        let gross_total = (st + lt).round_dp(2);
+        let after_carry = gross_total - carry_loss;
+        let (ordinary_income_offset, next_year_loss_carryforward, net_taxable_gain_loss) = if after_carry < Decimal::ZERO {
+            let mag = -after_carry;
+            let ord = mag.min(cap_ord_limit).round_dp(2);
+            let next_cf = (mag - ord).max(Decimal::ZERO).round_dp(2);
+            (ord, next_cf, (-ord).round_dp(2))
+        } else {
+            (Decimal::ZERO, Decimal::ZERO, after_carry.round_dp(2))
+        };
+
+        // 3.8% NIIT estimate (Form 8960): 3.8% of min(NII, max(0, est_MAGI - $250,000 MFJ threshold))
+        let nii = (dividend_income + interest_income + net_taxable_gain_loss.max(Decimal::ZERO)).max(Decimal::ZERO);
+        let est_magi = ordinary_income_yr + nii - ordinary_income_offset;
+        let niit_threshold = Decimal::from(250_000);
+        let magi_excess = (est_magi - niit_threshold).max(Decimal::ZERO);
+        let niit_base = nii.min(magi_excess);
+        let niit_38_est = (niit_base * Decimal::from_str("0.038").unwrap_or(Decimal::ZERO)).round_dp(2);
+
         Ok(AnnualTaxSummary {
             year,
             dividend_income: dividend_income.round_dp(2),
             interest_income: interest_income.round_dp(2),
             short_term_realized_gain: st.round_dp(2),
             long_term_realized_gain: lt.round_dp(2),
-            total_realized_gain: (st + lt).round_dp(2),
+            total_realized_gain: gross_total,
+            loss_carryforward_applied: carry_loss.round_dp(2),
+            ordinary_income_offset,
+            next_year_loss_carryforward,
+            net_taxable_gain_loss,
+            niit_38_est,
             disposals,
         })
     }
@@ -5405,33 +5835,30 @@ impl Database {
         for row in rows {
             let (bid, aid, aname, lim_s, rollover) = row?;
             let assigned = Decimal::from_str(&lim_s).unwrap_or(Decimal::ZERO).round_dp(2);
-
-            let spent_str: String = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
-                     FROM splits s
-                     JOIN transactions t ON t.id = s.transaction_id
-                     WHERE s.account_id = ?1 AND t.date LIKE ?2",
-                    params![aid, format!("{ym_prefix}%")],
-                    |r| r.get::<_, f64>(0).map(|v| format!("{v:.2}")),
-                )
-                .unwrap_or_else(|_| "0.00".into());
-            let spent = Decimal::from_str(&spent_str).unwrap_or(Decimal::ZERO).max(Decimal::ZERO).round_dp(2);
+            let acct_ids = self.get_descendant_ids(&aid).unwrap_or_else(|_| HashSet::from([aid.clone()]));
+            let sum_cur = |ym: &str| -> Decimal {
+                let mut total = Decimal::ZERO;
+                if let Ok(mut st) = self.conn.prepare(
+                    "SELECT a.currency, s.amount, t.date FROM splits s JOIN transactions t ON t.id = s.transaction_id JOIN accounts a ON a.id = s.account_id WHERE s.account_id = ?1 AND t.date LIKE ?2",
+                ) {
+                    let like_p = format!("{ym}%");
+                    for sub_id in &acct_ids {
+                        if let Ok(iter) = st.query_map(params![sub_id, &like_p], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                        }) {
+                            for (cur, amt_s, dt) in iter.flatten() {
+                                let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+                                total += self.convert_to_base_currency_on_date(amt, &cur, &dt);
+                            }
+                        }
+                    }
+                }
+                total.max(Decimal::ZERO).round_dp(2)
+            };
+            let spent = sum_cur(&ym_prefix);
 
             let rollover_in = if rollover {
-                let prior_spent_str: String = self
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
-                         FROM splits s
-                         JOIN transactions t ON t.id = s.transaction_id
-                         WHERE s.account_id = ?1 AND t.date LIKE ?2",
-                        params![aid, format!("{prior_prefix}%")],
-                        |r| r.get::<_, f64>(0).map(|v| format!("{v:.2}")),
-                    )
-                    .unwrap_or_else(|_| "0.00".into());
-                let prior_spent = Decimal::from_str(&prior_spent_str).unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+                let prior_spent = sum_cur(&prior_prefix);
                 (assigned - prior_spent).max(Decimal::ZERO).round_dp(2)
             } else {
                 Decimal::ZERO
@@ -5633,6 +6060,13 @@ impl Database {
             if existing_holding_accts.contains(&a.id) {
                 continue;
             }
+            let has_disposal_history: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM lot_disposals WHERE account_id = ?1", params![&a.id], |r| r.get(0))
+                .unwrap_or(0);
+            if has_disposal_history > 0 {
+                continue;
+            }
             let bal = split_balances.get(&a.id).copied().unwrap_or(Decimal::ZERO).round_dp(2);
             if bal <= Decimal::ZERO {
                 continue;
@@ -5643,7 +6077,12 @@ impl Database {
                 .filter(|t| !t.is_empty())
                 .last()
                 .unwrap_or("CASH");
-            let is_ticker = candidate_sym.len() >= 2
+            let is_reserved_word = matches!(
+                candidate_sym,
+                "IRA" | "HSA" | "ROTH" | "ETF" | "CD" | "MMF" | "401K" | "403B" | "USD" | "CAD" | "EUR" | "GBP" | "CASH"
+            );
+            let is_ticker = !is_reserved_word
+                && candidate_sym.len() >= 2
                 && candidate_sym.len() <= 5
                 && candidate_sym.chars().all(|c| c.is_ascii_uppercase());
             let (ticker, asset_class, sector) = if is_ticker {
@@ -5843,6 +6282,7 @@ impl Database {
         notes: &str,
     ) -> Result<ReceiptAttachment> {
         std::fs::create_dir_all(receipts_dir)?;
+        crate::restrict_dir_perms(receipts_dir);
         let orig_name = source_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -5860,6 +6300,7 @@ impl Database {
         }.to_string();
         let dest = receipts_dir.join(format!("{id}_{orig_name}"));
         std::fs::copy(source_path, &dest)?;
+        crate::restrict_file_perms(&dest);
         let stored_path = dest.to_string_lossy().to_string();
         let created_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
         self.conn.execute(
@@ -6369,7 +6810,8 @@ impl Database {
     }
 
     fn hash_passphrase(salt: &str, passphrase: &str) -> String {
-        format!("v2:{}", Self::hash_passphrase_rounds(salt, passphrase, 100_000))
+        let dk = Self::pbkdf2_hmac_sha256(passphrase.as_bytes(), salt.as_bytes(), 100_000);
+        format!("pbkdf2:{}", Self::hex_encode(&dk))
     }
 
     pub fn is_vault_locked(&self) -> bool {
@@ -6403,10 +6845,18 @@ impl Database {
             return true;
         }
         let trimmed = passphrase.trim();
-        if let Some(hex) = expected.strip_prefix("v2:") {
-            Self::hash_passphrase_rounds(&salt, trimmed, 100_000) == hex
-        } else if Self::hash_passphrase_rounds(&salt, trimmed, 2048) == expected {
-            // Transparently upgrade legacy 2048-round hashes to 100k rounds on unlock
+        if let Some(hex) = expected.strip_prefix("pbkdf2:") {
+            let dk = Self::pbkdf2_hmac_sha256(trimmed.as_bytes(), salt.as_bytes(), 100_000);
+            Self::constant_time_eq(Self::hex_encode(&dk).as_bytes(), hex.as_bytes())
+        } else if let Some(hex) = expected.strip_prefix("v2:") {
+            let calc = Self::hash_passphrase_rounds(&salt, trimmed, 100_000);
+            if Self::constant_time_eq(calc.as_bytes(), hex.as_bytes()) {
+                let _ = self.set_setting("vault_passphrase_hash", &Self::hash_passphrase(&salt, trimmed));
+                true
+            } else {
+                false
+            }
+        } else if Self::constant_time_eq(Self::hash_passphrase_rounds(&salt, trimmed, 2048).as_bytes(), expected.as_bytes()) {
             let _ = self.set_setting("vault_passphrase_hash", &Self::hash_passphrase(&salt, trimmed));
             true
         } else {
@@ -7098,6 +7548,21 @@ impl Database {
 
     /// Atomically posts a balanced double-entry investment transaction and keeps `holdings` and `tax_lots`/`lot_disposals` synchronized.
     pub fn record_investment_trade(&self, req: &InvestmentTradeRequest) -> Result<InvestmentTradeResult> {
+        self.conn.execute_batch("SAVEPOINT mw_trade;")?;
+        let res = self.record_investment_trade_inner(req);
+        match res {
+            Ok(val) => {
+                let _ = self.conn.execute_batch("RELEASE SAVEPOINT mw_trade;");
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT mw_trade; RELEASE SAVEPOINT mw_trade;");
+                Err(e)
+            }
+        }
+    }
+
+    fn record_investment_trade_inner(&self, req: &InvestmentTradeRequest) -> Result<InvestmentTradeResult> {
         let ticker = req.ticker.trim().to_ascii_uppercase();
         if ticker.is_empty() {
             return Err(LedgerError::InvalidInput("Ticker symbol is required.".into()));
@@ -7243,6 +7708,7 @@ impl Database {
                     .filter(|l| l.account_id == req.account_id && l.ticker.eq_ignore_ascii_case(&ticker))
                     .map(|l| l.remaining_shares)
                     .sum();
+                let mut disposed_cost_basis = Decimal::ZERO;
                 if open_lot_shares >= req.shares {
                     let method = req.lot_method.as_deref().unwrap_or("fifo");
                     let disposals = self.dispose_tax_lots(
@@ -7256,11 +7722,14 @@ impl Database {
                     )?;
                     lots_disposed = disposals.len();
                     realized_gain = disposals.iter().map(|d| d.realized_gain).sum::<Decimal>().round_dp(2);
+                    disposed_cost_basis = disposals.iter().map(|d| d.cost_basis).sum::<Decimal>().round_dp(2);
                 }
 
                 let rem_shares = (h.shares - req.shares).max(Decimal::ZERO).round_dp(6);
                 let rem_basis = if h.shares.is_zero() || rem_shares.is_zero() {
                     Decimal::ZERO
+                } else if lots_disposed > 0 {
+                    (h.cost_basis - disposed_cost_basis).max(Decimal::ZERO).round_dp(2)
                 } else {
                     (h.cost_basis * (rem_shares / h.shares)).round_dp(2)
                 };
@@ -7385,6 +7854,156 @@ impl Database {
             }
             other => Err(LedgerError::InvalidInput(format!("Unsupported investment action: {other}"))),
         }
+    }
+
+    pub fn list_fx_rate_history(&self, currency: Option<&str>) -> Result<Vec<(String, String, f64)>> {
+        let mut out = Vec::new();
+        if let Some(c) = currency.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT currency, as_of_date, usd_rate FROM fx_rate_history WHERE UPPER(currency) = UPPER(?1) ORDER BY as_of_date DESC LIMIT 90",
+            )?;
+            for r in stmt.query_map(params![c.trim()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT currency, as_of_date, usd_rate FROM fx_rate_history ORDER BY as_of_date DESC, currency ASC LIMIT 200",
+            )?;
+            for r in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_monthly_cashflow_bars(&self, months: i64) -> Result<Vec<MonthlyCashflowBar>> {
+        let n = months.clamp(1, 24);
+        let today = Utc::now().date_naive();
+        let cutoff = (today - Duration::days(n * 31)).format("%Y-%m-%d").to_string();
+        let mut by_month: std::collections::BTreeMap<String, (Decimal, Decimal)> = std::collections::BTreeMap::new();
+        for offset in (0..n).rev() {
+            let d = today - Duration::days(offset * 30);
+            by_month.entry(d.format("%Y-%m").to_string()).or_insert((Decimal::ZERO, Decimal::ZERO));
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT substr(t.date, 1, 7) AS ym, a.account_type, a.currency, s.amount, t.date
+             FROM splits s
+             JOIN transactions t ON t.id = s.transaction_id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE a.account_type IN ('Income', 'Expense') AND t.date >= ?1",
+        )?;
+        for r in stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?.flatten() {
+            let (ym, atype, cur, amt_s, dt) = r;
+            let raw = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            let usd = self.convert_to_base_currency_on_date(raw, &cur, &dt);
+            let entry = by_month.entry(ym).or_insert((Decimal::ZERO, Decimal::ZERO));
+            if atype == "Income" {
+                entry.0 += -usd;
+            } else {
+                entry.1 += usd;
+            }
+        }
+        Ok(by_month
+            .into_iter()
+            .map(|(month, (inc, exp))| {
+                let inc_c = inc.max(Decimal::ZERO).round_dp(2);
+                let exp_c = exp.max(Decimal::ZERO).round_dp(2);
+                MonthlyCashflowBar {
+                    month,
+                    income: inc_c,
+                    expense: exp_c,
+                    net_savings: (inc_c - exp_c).round_dp(2),
+                }
+            })
+            .collect())
+    }
+
+    pub fn get_net_worth_attribution(&self) -> Result<NetWorthAttribution> {
+        let hist = self.list_net_worth_history()?;
+        let summary = self.get_command_center_summary(None)?;
+        let end_nw = summary.net_worth.round_dp(2);
+        let today_str = Utc::now().format("%Y-%m-%d").to_string();
+        let (start_date, start_nw) = hist
+            .iter()
+            .rev()
+            .nth(1)
+            .or_else(|| hist.first())
+            .map(|p| (p.date.clone(), p.net_worth.round_dp(2)))
+            .unwrap_or_else(|| (today_str.clone(), end_nw));
+        let total_change = (end_nw - start_nw).round_dp(2);
+        let pct_change = if start_nw.abs() > Decimal::ONE {
+            ((total_change.to_f64().unwrap_or(0.0) / start_nw.abs().to_f64().unwrap_or(1.0)) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let bars = self.get_monthly_cashflow_bars(1)?;
+        let cash_savings_est = bars.last().map(|b| b.net_savings).unwrap_or(Decimal::ZERO);
+        let unrealized_inv: Decimal = self.list_holdings()?.into_iter().map(|h| h.unrealized_gain).sum();
+        let market_gain_est = if total_change.is_zero() {
+            Decimal::ZERO
+        } else {
+            (total_change - cash_savings_est).round_dp(2).min(unrealized_inv.max(total_change))
+        };
+        let debt_paydown_est = if let Some(prev) = hist.iter().rev().nth(1) {
+            (prev.total_liabilities - summary.total_liabilities).max(Decimal::ZERO).round_dp(2)
+        } else {
+            Decimal::ZERO
+        };
+        Ok(NetWorthAttribution {
+            start_date,
+            end_date: today_str,
+            start_net_worth: start_nw,
+            end_net_worth: end_nw,
+            total_change,
+            pct_change,
+            market_gain_est,
+            cash_savings_est,
+            debt_paydown_est,
+        })
+    }
+
+    pub fn project_dividends(&self) -> Result<Vec<DividendProjectionRow>> {
+        let holdings = self.list_holdings()?;
+        let mut out = Vec::new();
+        for h in holdings {
+            if h.ticker == "CASH" || h.dividend_yield_pct <= 0.0 || h.market_value <= Decimal::ZERO {
+                continue;
+            }
+            let annual = h.est_annual_dividend.round_dp(2);
+            let monthly = (annual / Decimal::from(12)).round_dp(2);
+            let qualified_pct = if h.tax_bucket == TaxBucket::Taxable && !h.asset_class.to_ascii_lowercase().contains("bond") && !h.sector.to_ascii_lowercase().contains("reit") {
+                0.85
+            } else {
+                0.0
+            };
+            let est_qual = (annual * Decimal::from_str(&format!("{qualified_pct:.2}")).unwrap_or(Decimal::ZERO)).round_dp(2);
+            let cadence = if h.asset_class.to_ascii_lowercase().contains("bond") || h.ticker == "SGOV" || h.ticker == "BND" {
+                "Monthly"
+            } else {
+                "Quarterly"
+            }.to_string();
+            out.push(DividendProjectionRow {
+                ticker: h.ticker,
+                account_name: h.account_name,
+                tax_bucket: h.tax_bucket.as_str().to_string(),
+                annual_dividend: annual,
+                est_monthly_dividend: monthly,
+                yield_pct: h.dividend_yield_pct,
+                est_annual_qualified: est_qual,
+                cadence,
+            });
+        }
+        out.sort_by(|a, b| b.annual_dividend.cmp(&a.annual_dividend));
+        Ok(out)
     }
 
 }
@@ -8789,6 +9408,59 @@ mod v128_tests {
         assert!(db.restore_encrypted_backup(&bak_path, "WrongPass").is_err());
         db.restore_encrypted_backup(&bak_path, "StrongPass!99").unwrap();
         assert_eq!(db.list_accounts().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v160_avgcost_carryforward_niit_form8949_secrets_and_cashflow() {
+        let tmp_dir = std::env::temp_dir().join(format!("mw_v160_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        db.seed_demo_data().unwrap();
+
+        // 1) Sealed secrets preserve masked "••••" round-trips
+        let mut aicfg = db.get_ai_config().unwrap();
+        aicfg.api_key = "sk-secret-v160-9999".into();
+        db.save_ai_config(&aicfg).unwrap();
+        assert_eq!(Database::mask_secret("sk-secret-v160-9999"), "••••9999");
+        aicfg.api_key = "••••9999".into();
+        db.save_ai_config(&aicfg).unwrap();
+        assert_eq!(db.get_ai_config().unwrap().api_key, "sk-secret-v160-9999");
+
+        // 2) avgcost pooled basis & prior-year $3k loss carryforward + Form 8949 export
+        db.add_tax_lot("taxable_brok", "VOO", "2024-01-10", Decimal::from(10), Decimal::from(100)).unwrap();
+        db.add_tax_lot("taxable_brok", "VOO", "2025-02-10", Decimal::from(10), Decimal::from(200)).unwrap();
+        // Pooled avg cost = $150/sh -> disposing 10 shares at $50 yields -$1,000, wait let's dispose 10 at $50 -> -$1000, plus a 2025 loss of -$10,000
+        db.add_tax_lot("taxable_brok", "LOSSX", "2024-06-01", Decimal::from(100), Decimal::from(200)).unwrap();
+        let d25 = db.dispose_tax_lots("taxable_brok", "LOSSX", "2025-11-15", Decimal::from(100), Decimal::from(100), "fifo", None).unwrap();
+        assert_eq!(d25[0].realized_gain, Decimal::from(-10_000));
+
+        let avg_disp = db.dispose_tax_lots("taxable_brok", "VOO", "2026-06-01", Decimal::from(10), Decimal::from(160), "avgcost", None).unwrap();
+        assert_eq!(avg_disp[0].cost_basis, Decimal::from(1500));
+        assert_eq!(avg_disp[0].realized_gain, Decimal::from(100));
+
+        let tax25 = db.get_annual_tax_summary(2025).unwrap();
+        assert_eq!(tax25.ordinary_income_offset, Decimal::from(3000));
+        assert_eq!(tax25.next_year_loss_carryforward, Decimal::from(7000));
+
+        let tax26 = db.get_annual_tax_summary(2026).unwrap();
+        assert_eq!(tax26.loss_carryforward_applied, Decimal::from(7000));
+        assert!(tax26.next_year_loss_carryforward > Decimal::ZERO);
+
+        let f8949_csv = tmp_dir.join("f8949.csv");
+        crate::reports::export_financial_report(&db, "form8949", "csv", 2026, &f8949_csv).unwrap();
+        let csv_body = std::fs::read_to_string(&f8949_csv).unwrap();
+        assert!(csv_body.contains("VOO"));
+        assert!(csv_body.contains("2024-01-10"));
+
+        // 3) Monthly cashflow bars, net worth attribution, and dividend projection
+        let bars = db.get_monthly_cashflow_bars(6).unwrap();
+        assert!(!bars.is_empty());
+        let attr = db.get_net_worth_attribution().unwrap();
+        assert!(attr.end_net_worth != Decimal::ZERO);
+        let divs = db.project_dividends().unwrap();
+        assert!(!divs.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

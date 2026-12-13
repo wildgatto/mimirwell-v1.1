@@ -110,11 +110,122 @@ pub fn generate_stock_thesis(cand: &ScreenerResult, ollama_url: &str, model: &st
     generate_stock_thesis_with_config(cand, &cfg)
 }
 
+pub trait ReadOnlyFinanceToolHost {
+    fn execute_tool(&self, tool_name: &str, args: &serde_json::Value) -> Result<String, String>;
+}
+
+fn format_bounded_history(history: &[(String, String)]) -> String {
+    let start = history.len().saturating_sub(6);
+    let mut out = String::new();
+    for (role, text) in &history[start..] {
+        let clip: String = text.trim().chars().take(600).collect();
+        if !clip.is_empty() {
+            out.push_str(&format!("{role}: {clip}\n"));
+        }
+    }
+    out
+}
+
+pub fn ask_wealth_assistant_with_tools<H: ReadOnlyFinanceToolHost>(
+    question: &str,
+    context_summary: &str,
+    history: &[(String, String)],
+    host: &H,
+    cfg: &AiConfig,
+) -> String {
+    if !cfg.enabled || cfg.model.trim().is_empty() {
+        return format!(
+            "AI is currently disabled (enable in Vault & Data Hub -> AI Settings). Live snapshot for '{question}':\n{context_summary}"
+        );
+    }
+    let client = match AiClient::new(cfg.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            return format!(
+                "AI client unavailable. Live snapshot for '{question}':\n{context_summary}"
+            )
+        }
+    };
+
+    let tool_spec = concat!(
+        "Available read-only tools (call at most 1 per step):\n",
+        "- {\"tool\": \"get_accounts_and_net_worth\", \"args\": {\"owner\": \"All\"}}\n",
+        "- {\"tool\": \"get_cashflow_and_spending\", \"args\": {\"months\": 6}}\n",
+        "- {\"tool\": \"get_budgets_bills_debts_goals\", \"args\": {}}\n",
+        "- {\"tool\": \"get_portfolio_lots_and_tlh\", \"args\": {\"ticker\": null}}\n",
+        "- {\"tool\": \"search_transactions\", \"args\": {\"query\": \"...\", \"limit\": 20}}\n",
+        "- {\"tool\": \"get_insurance_and_alerts\", \"args\": {}}\n",
+        "- {\"tool\": \"simulate_retirement_what_if\", \"args\": {\"annual_spending\": 90000}}\n",
+        "Respond ONLY with JSON matching EITHER {\"tool\": \"...\", \"args\": {...}} OR {\"final_answer\": \"...\"}."
+    );
+    let sys = "You are MimirWell's personal CFO and wealth strategist. Verify facts using the read-only ledger/planner tools whenever exact accounts, transactions, tax lots, debts, or retirement projections are asked. Never fabricate balances.";
+    let hist_block = format_bounded_history(history);
+    let mut scratch = String::new();
+
+    for _step in 0..4 {
+        let prompt = format!(
+            "Household Financial Snapshot:\n{context_summary}\n\nRecent Chat:\n{hist_block}\nTool Findings:\n{scratch}\n\n{tool_spec}\n\nUser Question: {question}"
+        );
+        match client.complete_json(sys, &prompt) {
+            Ok(raw) => {
+                if let Some(obj) = extract_json_object(&raw) {
+                    if let Some(ans) = obj["final_answer"].as_str() {
+                        let clean = ans.trim();
+                        if !clean.is_empty() {
+                            return clean.to_string();
+                        }
+                    }
+                    if let Some(tool_name) = obj["tool"].as_str() {
+                        let args = obj.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let res_str = match host.execute_tool(tool_name, &args) {
+                            Ok(v) => v,
+                            Err(e) => format!("Tool error: {e}"),
+                        };
+                        let clipped: String = res_str.chars().take(2400).collect();
+                        scratch.push_str(&format!("[{tool_name}] -> {clipped}\n"));
+                        continue;
+                    }
+                }
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                    return trimmed.to_string();
+                }
+            }
+            Err(_) => {
+                if scratch.is_empty() {
+                    return format!(
+                        "AI provider ({} / {}) is currently unreachable. Here is your live snapshot for '{question}':\n{context_summary}",
+                        cfg.provider, cfg.model
+                    );
+                }
+                break;
+            }
+        }
+    }
+
+    let synth_prompt = format!(
+        "Household Context:\n{context_summary}\n\nRecent Chat:\n{hist_block}\nGathered Tool Data:\n{scratch}\n\nAnswer cleanly for the user (plain prose/bullets, concrete numbers): {question}"
+    );
+    if let Ok(ans) = client.complete(sys, &synth_prompt) {
+        let clean = ans.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    format!("Live snapshot + gathered details for '{question}':\n{context_summary}\n{scratch}")
+}
+
 pub fn ask_wealth_assistant_with_config(
     question: &str,
     context_summary: &str,
     cfg: &AiConfig,
 ) -> String {
+    struct NoopHost;
+    impl ReadOnlyFinanceToolHost for NoopHost {
+        fn execute_tool(&self, tool_name: &str, _: &serde_json::Value) -> Result<String, String> {
+            Err(format!("No tool host attached for {tool_name}"))
+        }
+    }
     let sys = "You are MimirWell's personal CFO and wealth strategist. Use the live household snapshot (net worth, cashflow, budgets, bills, holdings, tax lots, TLH) to answer accurately with concrete numbers and actionable next steps. Never invent balances not present in the context.";
     let usr = format!("Household Financial Context:\n{context_summary}\n\nUser Question: {question}");
 
@@ -133,6 +244,7 @@ pub fn ask_wealth_assistant_with_config(
         );
     }
 
+    let _ = NoopHost;
     format!(
         "AI is currently disabled (enable in Vault & Data Hub -> AI Settings). Live snapshot for '{question}':\n{context_summary}"
     )
@@ -283,4 +395,29 @@ pub fn run_budget_health_audit_with_config(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod ai_tool_host_tests {
+    use super::*;
+
+    #[test]
+    fn offline_tool_host_fallback_and_history_bounds_work() {
+        struct MockHost;
+        impl ReadOnlyFinanceToolHost for MockHost {
+            fn execute_tool(&self, tool_name: &str, _args: &serde_json::Value) -> Result<String, String> {
+                Ok(format!("mock_data_for_{tool_name}"))
+            }
+        }
+        let hist: Vec<(String, String)> = (0..10)
+            .map(|i| ("User".into(), format!("Message {i}")))
+            .collect();
+        let bounded = format_bounded_history(&hist);
+        assert!(!bounded.contains("Message 0"));
+        assert!(bounded.contains("Message 9"));
+
+        let reply = ask_wealth_assistant_with_tools("Net worth?", "NetWorth $500k", &hist, &MockHost, &AiConfig::default());
+        assert!(reply.contains("AI is currently disabled"));
+        assert_eq!(MockHost.execute_tool("get_accounts_and_net_worth", &serde_json::json!({})).unwrap(), "mock_data_for_get_accounts_and_net_worth");
+    }
 }

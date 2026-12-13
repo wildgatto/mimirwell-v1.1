@@ -14,6 +14,8 @@ pub struct PreTradeRequest {
     pub shares: Decimal,
     pub price: Decimal,
     pub estimated_magi_before: f64,
+    #[serde(default)]
+    pub lot_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,11 +149,30 @@ pub fn simulate_pre_trade(db: &Database, req: &PreTradeRequest) -> Result<PreTra
             );
         }
     } else {
-        // Estimate realized gain using FIFO tax_lots first, then holding average cost
-        let acct_lots: Vec<_> = lots
+        // Estimate realized gain using selected lot_method across tax_lots first, then holding average cost
+        let mut acct_lots: Vec<_> = lots
             .iter()
             .filter(|l| l.account_id == req.account_id && l.ticker.eq_ignore_ascii_case(&sym))
             .collect();
+        let method = req.lot_method.as_deref().unwrap_or("fifo").trim().to_ascii_lowercase();
+        let avg_cb_opt = if method == "avgcost" && !acct_lots.is_empty() {
+            let sh_sum: Decimal = acct_lots.iter().map(|l| l.remaining_shares).sum();
+            let cb_sum: Decimal = acct_lots.iter().map(|l| l.remaining_shares * l.cost_basis_per_share).sum();
+            if sh_sum > Decimal::ZERO { Some((cb_sum / sh_sum).round_dp(4)) } else { None }
+        } else {
+            None
+        };
+        match method.as_str() {
+            "lifo" => acct_lots.sort_by(|a, b| b.acquired_date.cmp(&a.acquired_date)),
+            "hifo" => acct_lots.sort_by(|a, b| b.cost_basis_per_share.cmp(&a.cost_basis_per_share)),
+            "mintax" => acct_lots.sort_by(|a, b| {
+                let la = req.price < a.cost_basis_per_share;
+                let lb = req.price < b.cost_basis_per_share;
+                let rk = |loss: bool, lt: bool| if loss { 0 } else if lt { 1 } else { 2 };
+                rk(la, a.is_long_term).cmp(&rk(lb, b.is_long_term)).then_with(|| b.cost_basis_per_share.cmp(&a.cost_basis_per_share))
+            }),
+            _ => acct_lots.sort_by(|a, b| a.acquired_date.cmp(&b.acquired_date)),
+        }
         if !acct_lots.is_empty() {
             let mut rem = req.shares;
             let mut basis_sum = Decimal::ZERO;
@@ -161,7 +182,7 @@ pub fn simulate_pre_trade(db: &Database, req: &PreTradeRequest) -> Result<PreTra
                     break;
                 }
                 let take = rem.min(l.remaining_shares);
-                basis_sum += take * l.cost_basis_per_share;
+                basis_sum += take * avg_cb_opt.unwrap_or(l.cost_basis_per_share);
                 covered += take;
                 rem -= take;
             }
@@ -334,6 +355,7 @@ mod v140_wash_sale_tests {
             shares: Decimal::from(5),
             price: Decimal::from(250),
             estimated_magi_before: 140_000.0,
+            lot_method: Some("fifo".into()),
         }).unwrap();
         assert!(sim.wash_sale_risk);
         assert!(sim.wash_sale_note.contains("ITOT"));
@@ -352,6 +374,7 @@ mod v140_wash_sale_tests {
             shares: Decimal::from(2),
             price: Decimal::from(252),
             estimated_magi_before: 140_000.0,
+            lot_method: None,
         }).unwrap();
         assert!(buy_sim.wash_sale_risk);
     }

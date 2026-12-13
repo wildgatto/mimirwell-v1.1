@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { Account, ReceiptAttachment, api } from '../api';
+import { Account, ReceiptAttachment, api, fmtUsd } from '../api';
+import { ConfirmDialog, ConfirmDialogState } from './ConfirmDialog';
 
 interface Props {
   accounts: Account[];
@@ -22,6 +23,7 @@ export const ReceiptsPanel: React.FC<Props> = ({ accounts, receipts, onRefresh, 
   const [amount, setAmount] = useState('');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmDlg, setConfirmDlg] = useState<ConfirmDialogState | null>(null);
 
   const pickFile = async () => {
     try {
@@ -152,11 +154,20 @@ export const ReceiptsPanel: React.FC<Props> = ({ accounts, receipts, onRefresh, 
                   <td>
                     <button
                       className="btn btn-sm"
-                      onClick={async () => {
-                        await api.deleteReceipt(r.id);
-                        await onRefresh();
-                        onToast('Receipt deleted.');
-                      }}
+                      onClick={() =>
+                        setConfirmDlg({
+                          title: 'Delete Receipt Attachment',
+                          message: `Remove "${r.file_name}" from receipt storage? The ledger transaction will remain intact.`,
+                          confirmLabel: 'Delete Receipt',
+                          danger: true,
+                          onConfirm: async () => {
+                            await api.deleteReceipt(r.id);
+                            setConfirmDlg(null);
+                            await onRefresh();
+                            onToast('Receipt deleted.');
+                          },
+                        })
+                      }
                     >Delete</button>
                   </td>
                 </tr>
@@ -165,6 +176,7 @@ export const ReceiptsPanel: React.FC<Props> = ({ accounts, receipts, onRefresh, 
           </table>
         )}
       </div>
+      <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </div>
   );
 };

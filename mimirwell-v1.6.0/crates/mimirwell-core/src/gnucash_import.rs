@@ -57,7 +57,7 @@ fn parse_rational(s: &str) -> Decimal {
         }
         let d_num = Decimal::from(num);
         let d_den = Decimal::from(den);
-        (d_num / d_den).round_dp(2)
+        (d_num / d_den).round_dp(6)
     } else {
         s.trim().parse::<Decimal>().unwrap_or(Decimal::ZERO)
     }
@@ -182,7 +182,7 @@ pub fn import_gnucash_file(
                     name: a.name.clone(),
                     account_type: AccountType::from_str(&a.acct_type),
                     tax_bucket: infer_tax_bucket(&a.name),
-                    currency: "USD".into(),
+                    currency: if a.commodity_id.trim().is_empty() { "USD".into() } else { a.commodity_id.clone() },
                     owner: "Joint".into(),
                     is_liquid: true,
                     asset_category: infer_asset_category(&a.acct_type, &a.name),
@@ -203,6 +203,7 @@ pub fn import_gnucash_file(
     let mut placeholder_created = false;
     let placeholder_id = "gnc_closed_equity".to_string();
     let mut sec_shares: HashMap<String, (Decimal, Decimal)> = HashMap::new(); // account_guid -> (shares, cost_basis)
+    let mut imported_lots: Vec<(String, String, String, Decimal, Decimal)> = Vec::new();
 
     for t in raw_txs {
         if t.splits.len() < 2 {
@@ -232,7 +233,7 @@ pub fn import_gnucash_file(
             placeholder_created = true;
         }
         let sum: Decimal = t.splits.iter().map(|s| s.value).sum();
-        if !sum.is_zero() {
+        if !sum.round_dp(2).is_zero() {
             continue;
         }
         for s in &t.splits {
@@ -241,6 +242,16 @@ pub fn import_gnucash_file(
                     let e = sec_shares.entry(s.account_guid.clone()).or_insert((Decimal::ZERO, Decimal::ZERO));
                     e.0 += s.quantity;
                     e.1 += s.value;
+                    if s.quantity > Decimal::ZERO && s.value > Decimal::ZERO {
+                        let px = (s.value / s.quantity).round_dp(4);
+                        imported_lots.push((
+                            s.account_guid.clone(),
+                            cmdty.to_ascii_uppercase(),
+                            t.date.clone(),
+                            s.quantity.round_dp(6),
+                            px,
+                        ));
+                    }
                 }
             }
         }
@@ -281,6 +292,9 @@ pub fn import_gnucash_file(
                 let _ = db.update_symbol_price_with_source(&sym.to_ascii_uppercase(), px, "gnucash_pricedb", false);
             }
         }
+    }
+    for (aid, sym, acq_date, sh, px) in imported_lots {
+        let _ = db.add_tax_lot(&aid, &sym, &acq_date, sh, px);
     }
 
     let _ = db.sync_investment_portfolios();
@@ -390,11 +404,7 @@ fn parse_sqlite(path: &Path) -> Result<(Vec<RawAccount>, Vec<RawTx>, HashMap<Str
     let mut tstmt = conn.prepare("SELECT guid, post_date, description FROM transactions")?;
     for r in tstmt.query_map([], |r| {
         let raw_date: String = r.get(1)?;
-        let date = if raw_date.len() >= 10 {
-            raw_date[0..10].to_string()
-        } else {
-            raw_date
-        };
+        let date: String = raw_date.chars().take(10).collect();
         Ok(RawTx {
             guid: r.get(0)?,
             date,

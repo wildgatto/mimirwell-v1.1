@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { api, AccountInvestmentRollup, AccountTreeNode, Holding } from '../api';
+import { ConfirmDialog, ConfirmDialogState } from './ConfirmDialog';
 
 interface Props {
   accounts: AccountTreeNode[];
@@ -28,6 +29,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
   const [acctParentId, setAcctParentId] = useState<string>('');
   const [acctCategory, setAcctCategory] = useState<string>('Investments');
   const [acctBucket, setAcctBucket] = useState<string>('Taxable');
+  const [confirmDlg, setConfirmDlg] = useState<ConfirmDialogState | null>(null);
   const [acctName, setAcctName] = useState<string>('');
 
   const [showHoldingForm, setShowHoldingForm] = useState(false);
@@ -264,7 +266,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
         </div>
 
         {showNewInvAcct && (
-          <div style={{ padding: 10, marginBottom: 12, borderRadius: 8, background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <div className="surface-tint" style={{ padding: 10, marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <input
               placeholder="New Investment Account Name (e.g. Brokerage, 401k)"
               value={newInvName}
@@ -361,20 +363,27 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
                               {isEditing ? 'Cancel' : 'Edit'}
                             </button>
                             <button
-                              className="btn btn-sm"
-                              style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.4)' }}
+                              className="btn btn-sm btn-danger"
                               title={`Delete ${acctNode.account.name} and its transactions`}
-                              onClick={async () => {
-                                if (!window.confirm(`Delete account "${acctNode.account.name}" and all its transactions?`)) return;
-                                try {
-                                  const msg = await api.deleteAccount(acctNode.account.id, true);
-                                  if (editingAccountId === acctNode.account.id) setEditingAccountId(null);
-                                  await onRefresh();
-                                  notify(msg);
-                                } catch (e) {
-                                  notify(`${e}`);
-                                }
-                              }}
+                              onClick={() =>
+                                setConfirmDlg({
+                                  title: 'Delete Investment Account',
+                                  message: `Delete account "${acctNode.account.name}" and all its transactions? This cannot be undone.`,
+                                  confirmLabel: 'Delete Account',
+                                  danger: true,
+                                  onConfirm: async () => {
+                                    try {
+                                      const msg = await api.deleteAccount(acctNode.account.id, true);
+                                      if (editingAccountId === acctNode.account.id) setEditingAccountId(null);
+                                      setConfirmDlg(null);
+                                      await onRefresh();
+                                      notify(msg);
+                                    } catch (e) {
+                                      notify(`${e}`);
+                                    }
+                                  },
+                                })
+                              }
                             >
                               Delete
                             </button>
@@ -384,7 +393,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
                     </tr>
                     {positionsAcctId === r.account_id && (
                       <tr>
-                        <td colSpan={7} style={{ background: 'rgba(56, 189, 248, 0.05)', padding: 10 }}>
+                        <td colSpan={7} style={{ background: 'var(--sky-soft)', padding: 10 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                             <strong style={{ fontSize: 12 }}>Edit Position Counts — {r.account_name}</strong>
                             <button className="btn btn-sm" onClick={() => setPositionsAcctId(null)}>Close</button>
@@ -459,7 +468,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
                     )}
                     {isEditing && acctNode && (
                       <tr>
-                        <td colSpan={7} style={{ background: 'rgba(255,255,255,0.03)', padding: 10 }}>
+                        <td colSpan={7} style={{ background: 'var(--surface-tint)', padding: 10 }}>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                             <input
                               value={acctName}
@@ -527,7 +536,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
         </div>
 
         {showHoldingForm && (
-          <div style={{ padding: 12, marginBottom: 12, borderRadius: 8, background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)' }}>
+          <div className="surface-tint" style={{ padding: 12, marginBottom: 12 }}>
             <div className="header-row" style={{ marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
               <strong>{editHoldingId ? `Edit Position (${hTicker})` : 'Add New Security Position'}</strong>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexWrap: 'wrap' }}>
@@ -643,15 +652,24 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
                     <button className="btn btn-sm" onClick={() => openEditHolding(h)}>Edit</button>
                     <button
                       className="btn btn-sm"
-                      onClick={async () => {
-                        try {
-                          await api.deleteHolding(h.id);
-                          await onRefresh();
-                          notify(`Deleted ${h.ticker} position.`);
-                        } catch (e) {
-                          notify(`${e}`);
-                        }
-                      }}
+                      onClick={() =>
+                        setConfirmDlg({
+                          title: 'Delete Position',
+                          message: `Delete ${h.ticker} position (${h.shares} shares)?`,
+                          confirmLabel: 'Delete Position',
+                          danger: true,
+                          onConfirm: async () => {
+                            try {
+                              await api.deleteHolding(h.id);
+                              setConfirmDlg(null);
+                              await onRefresh();
+                              notify(`Deleted ${h.ticker} position.`);
+                            } catch (e) {
+                              notify(`${e}`);
+                            }
+                          },
+                        })
+                      }
                     >
                       Del
                     </button>
@@ -662,6 +680,7 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
           </tbody>
         </table>
       </div>
+      <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </div>
   );
 };

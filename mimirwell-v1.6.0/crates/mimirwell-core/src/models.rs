@@ -535,6 +535,14 @@ pub struct LotDisposalRecord {
     pub cost_basis: Decimal,
     pub realized_gain: Decimal,
     pub is_long_term: bool,
+    #[serde(default)]
+    pub acquired_date: String,
+    #[serde(default)]
+    pub lot_id: Option<String>,
+    #[serde(default)]
+    pub wash_sale_disallowed: Decimal,
+    #[serde(default)]
+    pub form_8949_box: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,6 +624,16 @@ pub struct AnnualTaxSummary {
     pub short_term_realized_gain: Decimal,
     pub long_term_realized_gain: Decimal,
     pub total_realized_gain: Decimal,
+    #[serde(default)]
+    pub loss_carryforward_applied: Decimal,
+    #[serde(default)]
+    pub ordinary_income_offset: Decimal,
+    #[serde(default)]
+    pub next_year_loss_carryforward: Decimal,
+    #[serde(default)]
+    pub net_taxable_gain_loss: Decimal,
+    #[serde(default)]
+    pub niit_38_est: Decimal,
     pub disposals: Vec<LotDisposalRecord>,
 }
 
@@ -1058,4 +1076,37 @@ pub struct ReconciliationSession {
     pub ending_balance: Decimal,
     pub cleared_count: usize,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonthlyCashflowBar {
+    pub month: String,
+    pub income: Decimal,
+    pub expense: Decimal,
+    pub net_savings: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetWorthAttribution {
+    pub start_date: String,
+    pub end_date: String,
+    pub start_net_worth: Decimal,
+    pub end_net_worth: Decimal,
+    pub total_change: Decimal,
+    pub pct_change: f64,
+    pub market_gain_est: Decimal,
+    pub cash_savings_est: Decimal,
+    pub debt_paydown_est: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DividendProjectionRow {
+    pub ticker: String,
+    pub account_name: String,
+    pub tax_bucket: String,
+    pub annual_dividend: Decimal,
+    pub est_monthly_dividend: Decimal,
+    pub yield_pct: f64,
+    pub est_annual_qualified: Decimal,
+    pub cadence: String,
 }

@@ -199,22 +199,22 @@ export const CustomDashboardPanel: React.FC<Props> = ({
         const liqPoly = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(parseFloat(p.liquid_net_worth) || 0).toFixed(1)}`).join(' ');
         return (
           <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 155, display: 'block' }}>
-            <polyline fill="none" stroke="#10b981" strokeWidth="2.5" points={nwPoly} />
-            <polyline fill="none" stroke="#38bdf8" strokeWidth="2" strokeDasharray="4 3" points={liqPoly} />
-            <text x={padL - 6} y={padT + 8} textAnchor="end" fontSize="10" fill="#94a3b8">{fmtUsd(maxV)}</text>
-            <text x={padL - 6} y={H - padB} textAnchor="end" fontSize="10" fill="#94a3b8">{fmtUsd(minV)}</text>
-            <text x={padL} y={H - 6} fontSize="10" fill="#94a3b8">{pts[0].date}</text>
-            <text x={W - padR} y={H - 6} textAnchor="end" fontSize="10" fill="#94a3b8">{pts[pts.length - 1].date}</text>
+            <polyline fill="none" stroke="var(--emerald)" strokeWidth="2.5" points={nwPoly} />
+            <polyline fill="none" stroke="var(--sky)" strokeWidth="2" strokeDasharray="4 3" points={liqPoly} />
+            <text x={padL - 6} y={padT + 8} textAnchor="end" fontSize="10" fill="var(--muted)">{fmtUsd(maxV)}</text>
+            <text x={padL - 6} y={H - padB} textAnchor="end" fontSize="10" fill="var(--muted)">{fmtUsd(minV)}</text>
+            <text x={padL} y={H - 6} fontSize="10" fill="var(--muted)">{pts[0].date}</text>
+            <text x={W - padR} y={H - 6} textAnchor="end" fontSize="10" fill="var(--muted)">{pts[pts.length - 1].date}</text>
           </svg>
         );
       }
 
       case 'account_mix': {
         const rows = [
-          { label: 'Liquid Cash', val: parseFloat(summary.liquid_cash) || 0, color: '#38bdf8' },
-          { label: 'Invested Portfolio', val: parseFloat(summary.invested_assets) || 0, color: '#10b981' },
-          { label: 'Illiquid Assets', val: Math.max(0, parseFloat(summary.illiquid_net_worth) || 0), color: '#a78bfa' },
-          { label: 'Total Liabilities', val: Math.abs(parseFloat(summary.total_liabilities) || 0), color: '#f43f5e' },
+          { label: 'Liquid Cash', val: parseFloat(summary.liquid_cash) || 0, color: 'var(--sky)' },
+          { label: 'Invested Portfolio', val: parseFloat(summary.invested_assets) || 0, color: 'var(--emerald)' },
+          { label: 'Illiquid Assets', val: Math.max(0, parseFloat(summary.illiquid_net_worth) || 0), color: 'var(--violet)' },
+          { label: 'Total Liabilities', val: Math.abs(parseFloat(summary.total_liabilities) || 0), color: 'var(--rose)' },
         ];
         const maxVal = Math.max(1, ...rows.map((r) => r.val));
         return (
@@ -225,7 +225,7 @@ export const CustomDashboardPanel: React.FC<Props> = ({
                   <span>{r.label}</span>
                   <span className="tabular">{fmtUsd(r.val)}</span>
                 </div>
-                <div style={{ height: 8, background: 'rgba(148,163,184,0.16)', borderRadius: 4, overflow: 'hidden' }}>
+                <div className="gauge-bar" style={{ height: 8 }}>
                   <div style={{ width: `${Math.min(100, (r.val / maxVal) * 100)}%`, height: '100%', background: r.color }} />
                 </div>
               </div>
@@ -249,11 +249,11 @@ export const CustomDashboardPanel: React.FC<Props> = ({
         const poly = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(parseFloat(p.projected_balance) || 0).toFixed(1)}`).join(' ');
         return (
           <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 135, display: 'block' }}>
-            <polyline fill="none" stroke="#38bdf8" strokeWidth="2.2" points={poly} />
-            <text x={padL - 4} y={padT + 8} textAnchor="end" fontSize="9" fill="#94a3b8">{fmtUsd(maxV)}</text>
-            <text x={padL - 4} y={H - padB} textAnchor="end" fontSize="9" fill="#94a3b8">{fmtUsd(minV)}</text>
-            <text x={padL} y={H - 5} fontSize="9" fill="#94a3b8">{pts[0].date}</text>
-            <text x={W - padR} y={H - 5} textAnchor="end" fontSize="9" fill="#94a3b8">{pts[pts.length - 1].date}</text>
+            <polyline fill="none" stroke="var(--sky)" strokeWidth="2.2" points={poly} />
+            <text x={padL - 4} y={padT + 8} textAnchor="end" fontSize="9" fill="var(--muted)">{fmtUsd(maxV)}</text>
+            <text x={padL - 4} y={H - padB} textAnchor="end" fontSize="9" fill="var(--muted)">{fmtUsd(minV)}</text>
+            <text x={padL} y={H - 5} fontSize="9" fill="var(--muted)">{pts[0].date}</text>
+            <text x={W - padR} y={H - 5} textAnchor="end" fontSize="9" fill="var(--muted)">{pts[pts.length - 1].date}</text>
           </svg>
         );
       }
@@ -285,8 +285,8 @@ export const CustomDashboardPanel: React.FC<Props> = ({
                   <span>{c.category}</span>
                   <span className="tabular">{fmtUsd(c.amount)} ({c.pct.toFixed(1)}%)</span>
                 </div>
-                <div style={{ height: 6, background: 'rgba(148,163,184,0.16)', borderRadius: 3 }}>
-                  <div style={{ width: `${Math.min(100, c.pct)}%`, height: '100%', background: '#f59e0b', borderRadius: 3 }} />
+                <div className="gauge-bar" style={{ height: 6 }}>
+                  <div style={{ width: `${Math.min(100, c.pct)}%`, height: '100%', background: 'var(--amber)', borderRadius: 3 }} />
                 </div>
               </div>
             ))}
@@ -312,8 +312,8 @@ export const CustomDashboardPanel: React.FC<Props> = ({
                     <span>{wl.name}</span>
                     <span className="tabular">{fmtUsd(spent)} / {fmtUsd(limit)}</span>
                   </div>
-                  <div style={{ height: 7, background: 'rgba(148,163,184,0.16)', borderRadius: 4 }}>
-                    <div style={{ width: `${pct}%`, height: '100%', background: pct > 95 ? '#f43f5e' : '#10b981', borderRadius: 4 }} />
+                  <div className="gauge-bar" style={{ height: 7 }}>
+                    <div style={{ width: `${pct}%`, height: '100%', background: pct > 95 ? 'var(--rose)' : 'var(--emerald)', borderRadius: 4 }} />
                   </div>
                 </div>
               );

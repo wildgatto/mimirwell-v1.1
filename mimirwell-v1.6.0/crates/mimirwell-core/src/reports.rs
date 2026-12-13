@@ -101,6 +101,7 @@ pub fn export_financial_report(
                 let html = wrap_printable_html("MimirWell — Net Worth Statement", &format!("Generated {generated}"), &body);
                 std::fs::write(path, html)?;
             }
+            crate::restrict_file_perms(path);
             Ok(format!("Net Worth Statement exported to {}", path.display()))
         }
         "pnl" => {
@@ -140,13 +141,123 @@ pub fn export_financial_report(
                 );
                 std::fs::write(path, html)?;
             }
+            crate::restrict_file_perms(path);
             Ok(format!("Income & Expense P&L exported to {}", path.display()))
+        }
+        "form8949" | "form_8949" => {
+            let tax = db.get_annual_tax_summary(year)?;
+            if is_csv {
+                let mut wtr = csv::Writer::from_path(path)?;
+                wtr.write_record([
+                    "Part",
+                    "Box",
+                    "Description (1a)",
+                    "Date Acquired (1b)",
+                    "Date Sold (1c)",
+                    "Proceeds (1d)",
+                    "Cost Basis (1e)",
+                    "Adj Code (1f)",
+                    "Adjustment (1g)",
+                    "Gain or Loss (1h)",
+                    "Account",
+                ])?;
+                for d in &tax.disposals {
+                    let part = if d.is_long_term { "Part II (Long-Term)" } else { "Part I (Short-Term)" };
+                    let box_c = if d.form_8949_box.is_empty() {
+                        if d.is_long_term { "D" } else { "A" }
+                    } else {
+                        d.form_8949_box.as_str()
+                    };
+                    let desc = format!("{} sh {}", d.shares.round_dp(4), d.ticker);
+                    let acq = if d.acquired_date.is_empty() { "VARIOUS" } else { d.acquired_date.as_str() };
+                    let adj_code = if !d.wash_sale_disallowed.is_zero() { "W" } else { "" };
+                    let adj_amt = d.wash_sale_disallowed.to_string();
+                    let pr = d.proceeds.to_string();
+                    let cb = d.cost_basis.to_string();
+                    let rg = d.realized_gain.to_string();
+                    wtr.write_record([
+                        part,
+                        box_c,
+                        desc.as_str(),
+                        acq,
+                        d.disposed_date.as_str(),
+                        pr.as_str(),
+                        cb.as_str(),
+                        adj_code,
+                        adj_amt.as_str(),
+                        rg.as_str(),
+                        d.account_name.as_str(),
+                    ])?;
+                }
+                wtr.flush()?;
+            } else {
+                let st_rows: Vec<_> = tax.disposals.iter().filter(|d| !d.is_long_term).collect();
+                let lt_rows: Vec<_> = tax.disposals.iter().filter(|d| d.is_long_term).collect();
+                let render_part = |title: &str, rows: Vec<&crate::models::LotDisposalRecord>| -> String {
+                    let mut s = format!(
+                        "<h2>{title}</h2><table><thead><tr><th>Box</th><th>Description (1a)</th><th>Acquired (1b)</th><th>Sold (1c)</th><th class='num'>Proceeds (1d)</th><th class='num'>Cost Basis (1e)</th><th>Code</th><th class='num'>Wash Adj (1g)</th><th class='num'>Gain/Loss (1h)</th></tr></thead><tbody>"
+                    );
+                    if rows.is_empty() {
+                        s.push_str("<tr><td colspan='9'>No disposals in this category.</td></tr>");
+                    } else {
+                        for d in &rows {
+                            let box_c = if d.form_8949_box.is_empty() {
+                                if d.is_long_term { "D" } else { "A" }
+                            } else {
+                                d.form_8949_box.as_str()
+                            };
+                            let acq = if d.acquired_date.is_empty() { "VARIOUS" } else { d.acquired_date.as_str() };
+                            let code = if !d.wash_sale_disallowed.is_zero() { "W" } else { "—" };
+                            s.push_str(&format!(
+                                "<tr><td>{}</td><td><b>{}</b> ({} sh)</td><td>{}</td><td>{}</td><td class='num'>${}</td><td class='num'>${}</td><td>{}</td><td class='num'>${}</td><td class='num'>${}</td></tr>",
+                                html_escape(box_c),
+                                html_escape(&d.ticker),
+                                d.shares.round_dp(4),
+                                html_escape(acq),
+                                html_escape(&d.disposed_date),
+                                d.proceeds,
+                                d.cost_basis,
+                                code,
+                                d.wash_sale_disallowed,
+                                d.realized_gain
+                            ));
+                        }
+                    }
+                    s.push_str("</tbody></table>");
+                    s
+                };
+                let body = format!(
+                    "<div class='kpi-row'>
+                      <div class='kpi'><div class='lbl'>Short-Term Net</div><div class='val'>${}</div></div>
+                      <div class='kpi'><div class='lbl'>Long-Term Net</div><div class='val'>${}</div></div>
+                      <div class='kpi'><div class='lbl'>Ord. Income Offset ($3k Cap)</div><div class='val'>${}</div></div>
+                      <div class='kpi'><div class='lbl'>Loss Carryforward to {}</div><div class='val'>${}</div></div>
+                      <div class='kpi'><div class='lbl'>Est. 3.8% NIIT (Form 8960)</div><div class='val'>${}</div></div>
+                    </div>{}{}",
+                    tax.short_term_realized_gain,
+                    tax.long_term_realized_gain,
+                    tax.ordinary_income_offset,
+                    year + 1,
+                    tax.next_year_loss_carryforward,
+                    tax.niit_38_est,
+                    render_part("Part I — Short-Term Capital Gains &amp; Losses (Held &le; 1 Year)", st_rows),
+                    render_part("Part II — Long-Term Capital Gains &amp; Losses (Held &gt; 1 Year)", lt_rows)
+                );
+                let html = wrap_printable_html(
+                    &format!("MimirWell — {year} IRS Form 8949 / Schedule D Worksheet"),
+                    &format!("Tax Lot Disposals, $3k Loss Cap & Carryforward | Generated {generated}"),
+                    &body,
+                );
+                std::fs::write(path, html)?;
+            }
+            crate::restrict_file_perms(path);
+            Ok(format!("Form 8949 ({year}) exported to {}", path.display()))
         }
         _ => {
             let tax = db.get_annual_tax_summary(year)?;
             if is_csv {
                 let mut wtr = csv::Writer::from_path(path)?;
-                wtr.write_record(["Date", "Account", "Ticker", "Shares", "Proceeds", "CostBasis", "RealizedGain", "Term"])?;
+                wtr.write_record(["Date", "Account", "Ticker", "Shares", "Proceeds", "CostBasis", "RealizedGain", "Term", "AcquiredDate", "Form8949Box"])?;
                 for d in &tax.disposals {
                     let sh = d.shares.to_string();
                     let pr = d.proceeds.to_string();
@@ -161,6 +272,8 @@ pub fn export_financial_report(
                         cb.as_str(),
                         rg.as_str(),
                         if d.is_long_term { "Long-Term" } else { "Short-Term" },
+                        d.acquired_date.as_str(),
+                        d.form_8949_box.as_str(),
                     ])?;
                 }
                 wtr.flush()?;
@@ -171,17 +284,21 @@ pub fn export_financial_report(
                       <div class='kpi'><div class='lbl'>Interest Income</div><div class='val'>${}</div></div>
                       <div class='kpi'><div class='lbl'>Short-Term Realized</div><div class='val'>${}</div></div>
                       <div class='kpi'><div class='lbl'>Long-Term Realized</div><div class='val'>${}</div></div>
+                      <div class='kpi'><div class='lbl'>Ord. Loss Offset / Carryfwd</div><div class='val'>${} / ${}</div></div>
+                      <div class='kpi'><div class='lbl'>Est. 3.8% NIIT</div><div class='val'>${}</div></div>
                     </div>
                     <h2>Realized Capital Gains &amp; Lot Disposals ({year})</h2>
-                    <table><thead><tr><th>Date</th><th>Account</th><th>Ticker</th><th class='num'>Shares</th><th class='num'>Proceeds</th><th class='num'>Cost Basis</th><th class='num'>Realized Gain</th><th>Term</th></tr></thead><tbody>",
-                    tax.dividend_income, tax.interest_income, tax.short_term_realized_gain, tax.long_term_realized_gain
+                    <table><thead><tr><th>Date</th><th>Account</th><th>Ticker</th><th>Acquired</th><th>Box</th><th class='num'>Shares</th><th class='num'>Proceeds</th><th class='num'>Cost Basis</th><th class='num'>Realized Gain</th><th>Term</th></tr></thead><tbody>",
+                    tax.dividend_income, tax.interest_income, tax.short_term_realized_gain, tax.long_term_realized_gain, tax.ordinary_income_offset, tax.next_year_loss_carryforward, tax.niit_38_est
                 );
                 for d in &tax.disposals {
                     body.push_str(&format!(
-                        "<tr><td>{}</td><td>{}</td><td><b>{}</b></td><td class='num'>{}</td><td class='num'>${}</td><td class='num'>${}</td><td class='num'>${}</td><td>{}</td></tr>",
+                        "<tr><td>{}</td><td>{}</td><td><b>{}</b></td><td>{}</td><td>{}</td><td class='num'>{}</td><td class='num'>${}</td><td class='num'>${}</td><td class='num'>${}</td><td>{}</td></tr>",
                         html_escape(&d.disposed_date),
                         html_escape(&d.account_name),
                         html_escape(&d.ticker),
+                        html_escape(if d.acquired_date.is_empty() { "VARIOUS" } else { &d.acquired_date }),
+                        html_escape(if d.form_8949_box.is_empty() { if d.is_long_term { "D" } else { "A" } } else { &d.form_8949_box }),
                         d.shares,
                         d.proceeds,
                         d.cost_basis,
@@ -190,16 +307,17 @@ pub fn export_financial_report(
                     ));
                 }
                 if tax.disposals.is_empty() {
-                    body.push_str("<tr><td colspan='8'>No lot disposals recorded for this tax year.</td></tr>");
+                    body.push_str("<tr><td colspan='10'>No lot disposals recorded for this tax year.</td></tr>");
                 }
                 body.push_str("</tbody></table>");
                 let html = wrap_printable_html(
                     &format!("MimirWell — {year} Annual Tax Summary"),
-                    &format!("Dividends, Interest & Realized Gains | Generated {generated}"),
+                    &format!("Dividends, Interest, Realized Gains, Loss Carryforward & NIIT | Generated {generated}"),
                     &body,
                 );
                 std::fs::write(path, html)?;
             }
+            crate::restrict_file_perms(path);
             Ok(format!("Annual Tax Summary ({year}) exported to {}", path.display()))
         }
     }
@@ -254,5 +372,6 @@ pub fn export_advisor_html_snapshot(db: &Database, path: &Path) -> Result<String
     }
     html.push_str("</table></body></html>");
     std::fs::write(path, html)?;
+    crate::restrict_file_perms(path);
     Ok(format!("Read-only advisor snapshot exported to {}", path.display()))
 }

@@ -25,6 +25,7 @@ pub fn export_splits_csv(db: &Database, path: &Path) -> Result<usize> {
         }
     }
     wtr.flush()?;
+    crate::restrict_file_perms(path);
     Ok(rows)
 }
 
@@ -73,6 +74,7 @@ pub fn export_ice_binder_markdown(db: &Database, path: &Path) -> Result<String> 
     }
 
     std::fs::write(path, &md)?;
+    crate::restrict_file_perms(path);
     Ok(format!("ICE Estate Binder exported to {}", path.display()))
 }
 
@@ -166,11 +168,7 @@ pub fn import_ofx_file(
         let amt_s = extract("TRNAMT");
         let name = extract("NAME");
         let dt = extract("DTPOSTED");
-        let date = if dt.len() >= 8 {
-            format!("{}-{}-{}", &dt[0..4], &dt[4..6], &dt[6..8])
-        } else {
-            "2026-12-10".into()
-        };
+        let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| "2026-12-10".into());
         let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
         if amt.is_zero() {
             continue;
@@ -238,8 +236,10 @@ fn parse_csv_line(line: &str) -> Vec<String> {
 
 fn normalize_csv_date(raw: &str) -> Option<String> {
     let s = raw.trim().split_whitespace().next()?;
-    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
-        return Some(s[..10].to_string());
+    let head10: String = s.chars().take(10).collect();
+    let b = head10.as_bytes();
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b[0..4].iter().all(u8::is_ascii_digit) {
+        return Some(head10);
     }
     let sep = if s.contains('/') { '/' } else if s.contains('-') { '-' } else { return None };
     let parts: Vec<&str> = s.split(sep).collect();
@@ -289,11 +289,24 @@ pub fn import_csv_mapped(
     mapping: &crate::models::CsvColumnMapping,
 ) -> Result<usize> {
     let raw = std::fs::read_to_string(path)?;
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(clean_raw.as_bytes());
     let mut imported = 0usize;
     let start_idx = if mapping.has_header { 1 } else { 0 };
+    let mut seen_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
-    for (line_no, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate().skip(start_idx) {
-        let cols = parse_csv_line(line);
+    for (row_idx, rec_res) in rdr.records().enumerate() {
+        if row_idx < start_idx {
+            continue;
+        }
+        let rec = match rec_res {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let cols: Vec<String> = rec.iter().map(|s| s.trim().to_string()).collect();
         let date_raw = match cols.get(mapping.date_col) {
             Some(v) => v,
             None => continue,
@@ -342,7 +355,9 @@ pub fn import_csv_mapped(
         }
 
         let tx_id = uuid::Uuid::new_v4().to_string();
-        let fitid = format!("csv:{target_account_id}:{line_no}:{date}:{amt}:{description}");
+        let sig = format!("{target_account_id}:{date}:{amt}:{description}");
+        let occ = seen_counts.entry(sig.clone()).and_modify(|c| *c += 1).or_insert(1);
+        let fitid = format!("csv:{sig}#{occ}");
         let tx = Transaction {
             id: tx_id.clone(),
             date,
@@ -415,16 +430,38 @@ fn parse_qif_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             memo.clear();
             continue;
         }
-        let (code, rest) = line.split_at(1);
-        match code {
-            "D" => date = rest.trim().to_string(),
-            "T" => amount = Decimal::from_str(&rest.replace(',', "")).unwrap_or(Decimal::ZERO),
-            "P" => payee = rest.trim().to_string(),
-            "M" => memo = rest.trim().to_string(),
-            _ => {}
+        let mut ch = line.chars();
+        if let Some(code_ch) = ch.next() {
+            let rest = ch.as_str().trim();
+            match code_ch {
+                'D' => date = rest.to_string(),
+                'T' => amount = Decimal::from_str(&rest.replace(',', "")).unwrap_or(Decimal::ZERO),
+                'P' => payee = rest.to_string(),
+                'M' => memo = rest.to_string(),
+                _ => {}
+            }
         }
     }
+    if !amount.is_zero() {
+        let norm_date = normalize_csv_date(&date).unwrap_or_else(|| date.clone());
+        rows.push(ParsedStatementRow {
+            date: norm_date,
+            description: if payee.is_empty() { "QIF Transaction".into() } else { payee },
+            amount,
+            memo,
+            fitid: None,
+        });
+    }
     Ok(rows)
+}
+
+fn format_ofx_yyyymmdd(dt: &str) -> Option<String> {
+    let digits: String = dt.trim().chars().filter(|c| c.is_ascii_digit()).take(8).collect();
+    if digits.len() == 8 {
+        Some(format!("{}-{}-{}", &digits[0..4], &digits[4..6], &digits[6..8]))
+    } else {
+        None
+    }
 }
 
 fn unescape_ofx_xml(s: &str) -> String {
@@ -469,11 +506,7 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
         let name = unescape_ofx_xml(&extract_ofx_field(chunk, "NAME"));
         let memo = unescape_ofx_xml(&extract_ofx_field(chunk, "MEMO"));
         let dt = extract_ofx_field(chunk, "DTPOSTED");
-        let date = if dt.len() >= 8 {
-            format!("{}-{}-{}", &dt[0..4], &dt[4..6], &dt[6..8])
-        } else {
-            chrono::Utc::now().format("%Y-%m-%d").to_string()
-        };
+        let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
         let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
         if amt.is_zero() {
             continue;
@@ -528,11 +561,7 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
                 let d1 = extract_ofx_field(chunk, "DTTRADE");
                 if d1.len() >= 8 { d1 } else { extract_ofx_field(chunk, "DTSETTLE") }
             };
-            let date = if dt.len() >= 8 {
-                format!("{}-{}-{}", &dt[0..4], &dt[4..6], &dt[6..8])
-            } else {
-                chrono::Utc::now().format("%Y-%m-%d").to_string()
-            };
+            let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
             let sec_id = extract_ofx_field(chunk, "UNIQUEID");
             let units_s = extract_ofx_field(chunk, "UNITS");
             let memo = unescape_ofx_xml(&extract_ofx_field(chunk, "MEMO"));
@@ -702,11 +731,7 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
         let amt_s = extract_ofx_tag_global(sec, "BALAMT");
         let dt_s = extract_ofx_tag_global(sec, "DTASOF");
         let bal = Decimal::from_str(&amt_s).ok();
-        let as_of = if dt_s.len() >= 8 {
-            Some(format!("{}-{}-{}", &dt_s[0..4], &dt_s[4..6], &dt_s[6..8]))
-        } else {
-            None
-        };
+        let as_of = format_ofx_yyyymmdd(&dt_s);
         (bal, as_of)
     } else {
         (None, None)
@@ -751,6 +776,7 @@ pub fn export_bills_ics(db: &Database, path: &Path) -> Result<String> {
     }
     ics.push_str("END:VCALENDAR\r\n");
     std::fs::write(path, ics)?;
+    crate::restrict_file_perms(path);
     Ok(format!("Bill calendar exported to {}", path.display()))
 }
 

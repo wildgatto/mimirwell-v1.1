@@ -271,7 +271,7 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
             marginBottom: 12,
             padding: 10,
             borderRadius: 8,
-            background: 'rgba(148, 163, 184, 0.08)',
+            background: 'var(--surface-tint)',
           }}
         >
           <input
@@ -404,7 +404,7 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
           </tbody>
         </table>
         {histSymbol && (
-          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid var(--border)', background: 'rgba(56, 189, 248, 0.05)' }}>
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--sky-soft)' }}>
             <TickerHistorySparkline symbol={histSymbol} points={histPoints} fmtUsd={(v) => `$${Number(v).toFixed(2)}`} />
           </div>
         )}
@@ -428,7 +428,7 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {settingsDirty && <span className="badge" style={{ background: 'rgba(245, 158, 11, 0.2)', color: '#f59e0b' }}>Unsaved Changes</span>}
+            {settingsDirty && <span className="badge badge-warn">Unsaved Changes</span>}
             <button className="btn btn-primary" disabled={savingSettings} onClick={handleSaveSettings}>
               {savingSettings ? 'Saving...' : 'Save Quote Settings'}
             </button>
@@ -561,7 +561,7 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
               </button>
             </div>
             {testResult && (
-              <div style={{ fontSize: 12, padding: 8, borderRadius: 6, background: 'rgba(148, 163, 184, 0.1)' }}>
+              <div className="surface-tint" style={{ fontSize: 12, padding: 8 }}>
                 <strong>{testResult.symbol}</strong>:{' '}
                 {testResult.price ? (
                   <span className="pos">${testResult.price} via {testResult.source}</span>

@@ -9,17 +9,17 @@ import {
   SinkingFund,
   SubscriptionTracker,
   api,
+  fmtUsd,
 } from '../api';
+import { MiniTrendSparkline, RadialScoreGauge } from './Charts';
+import { ConfirmDialog, ConfirmDialogState } from './ConfirmDialog';
 
 interface Props {
   onFilterMerchant: (merchant: string) => void;
   onToast: (msg: string) => void;
 }
 
-const fmt = (v: string | number) => {
-  const n = Number(v || 0);
-  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
-};
+const fmt = fmtUsd;
 
 export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToast }) => {
   const now = new Date();
@@ -32,6 +32,8 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
   const [calYear, setCalYear] = useState(now.getFullYear());
   const [calMonth, setCalMonth] = useState(now.getMonth() + 1);
   const [calDays, setCalDays] = useState<CalendarDay[]>([]);
+  const [selectedCalDay, setSelectedCalDay] = useState<CalendarDay | null>(null);
+  const [confirmDlg, setConfirmDlg] = useState<ConfirmDialogState | null>(null);
 
   const [detectedSubs, setDetectedSubs] = useState<DetectedSubscription[]>([]);
   const [trackers, setTrackers] = useState<SubscriptionTracker[]>([]);
@@ -129,10 +131,12 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
               <p style={{ color: 'var(--muted)', fontSize: 13 }}>Run an instant local audit (enhanced with AI if configured in Vault &amp; Data Hub).</p>
             ) : (
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
-                  <span style={{ fontSize: 24, fontWeight: 700 }}>{audit.score}/100</span>
-                  <strong>{audit.headline}</strong>
-                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>{audit.used_ai ? 'AI Enhanced' : 'Offline Heuristic'}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 12, flexWrap: 'wrap' }}>
+                  <RadialScoreGauge score={audit.score} label="Health" size={92} />
+                  <div>
+                    <div style={{ fontSize: 15, fontWeight: 700 }}>{audit.headline}</div>
+                    <span className="badge badge-buy" style={{ marginTop: 4 }}>{audit.used_ai ? 'AI Enhanced' : 'Offline Heuristic'}</span>
+                  </div>
                 </div>
                 {audit.strengths.length > 0 && (
                   <div style={{ marginBottom: 8 }}>
@@ -177,22 +181,63 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
               </div>
             ))}
             {Array.from({ length: new Date(calYear, calMonth - 1, 1).getDay() }).map((_, idx) => (
-              <div key={`pad-${idx}`} style={{ minHeight: 74, borderRadius: 6, background: 'rgba(148, 163, 184, 0.03)' }} />
+              <div key={`pad-${idx}`} style={{ minHeight: 74, borderRadius: 6, background: 'var(--surface-tint)' }} />
             ))}
             {calDays.map((d) => (
-              <div key={d.date} style={{ border: '1px solid var(--border)', borderRadius: 6, padding: 6, minHeight: 74, fontSize: 11 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+              <button
+                key={d.date}
+                type="button"
+                onClick={() => setSelectedCalDay(d)}
+                style={{
+                  textAlign: 'left',
+                  background: selectedCalDay?.date === d.date ? 'var(--sky-soft)' : 'var(--surface)',
+                  color: 'var(--text)',
+                  border: selectedCalDay?.date === d.date ? '1px solid var(--sky)' : '1px solid var(--border)',
+                  borderRadius: 6,
+                  padding: 6,
+                  minHeight: 74,
+                  fontSize: 11,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'flex-start',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', marginBottom: 4 }}>
                   <strong>{d.day}</strong>
                   <span className="tabular" style={{ color: 'var(--muted)' }}>{fmt(d.projected_balance)}</span>
                 </div>
-                {d.events.map((ev, i) => (
-                  <div key={i} style={{ color: ev.is_income ? 'var(--emerald)' : 'var(--rose)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {d.events.slice(0, 3).map((ev, i) => (
+                  <div key={i} style={{ color: ev.is_income ? 'var(--emerald)' : 'var(--rose)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', width: '100%' }}>
                     {ev.is_income ? '+' : '-'}{fmt(ev.amount)} {ev.title}
                   </div>
                 ))}
-              </div>
+                {d.events.length > 3 && <div style={{ color: 'var(--muted)', fontSize: 10 }}>+{d.events.length - 3} more</div>}
+              </button>
             ))}
           </div>
+          {selectedCalDay && (
+            <div className="surface-tint" style={{ marginTop: 12, padding: 12 }}>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                <strong>Scheduled Events for {selectedCalDay.date} — Projected Balance: {fmt(selectedCalDay.projected_balance)}</strong>
+                <button className="btn btn-sm" onClick={() => setSelectedCalDay(null)}>Close</button>
+              </div>
+              {selectedCalDay.events.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>No scheduled bills or income on this date.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {selectedCalDay.events.map((ev, i) => (
+                    <div key={i} className="row" style={{ justifyContent: 'space-between', fontSize: 12.5 }}>
+                      <span>{ev.title} <span className="badge badge-hold">{ev.category}</span></span>
+                      <strong className={ev.is_income ? 'pos tabular' : 'neg tabular'}>
+                        {ev.is_income ? '+' : '-'}{fmt(ev.amount)}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -251,7 +296,13 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
                     <td>{t.status}</td>
                     <td style={{ fontSize: 12 }}>{t.cancel_url || '—'}</td>
                     <td>
-                      <button className="btn btn-sm" onClick={async () => { await api.deleteSubscriptionTracker(t.id); loadAll(); }}>Delete</button>
+                      <button className="btn btn-sm btn-danger" onClick={() => setConfirmDlg({
+                        title: 'Delete Subscription Tracker',
+                        message: `Remove "${t.name}" tracker?`,
+                        confirmLabel: 'Delete',
+                        danger: true,
+                        onConfirm: async () => { await api.deleteSubscriptionTracker(t.id); setConfirmDlg(null); loadAll(); },
+                      })}>Delete</button>
                     </td>
                   </tr>
                 ))}
@@ -287,7 +338,13 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
                   <td className="tabular">{fmt(f.current_saved)} / {fmt(f.target_amount)}</td>
                   <td className="tabular">{f.target_date} ({f.months_remaining}m)</td>
                   <td className="tabular" style={{ color: 'var(--sky)' }}>{fmt(f.monthly_set_aside)}/mo</td>
-                  <td><button className="btn btn-sm" onClick={async () => { await api.deleteSinkingFund(f.id); loadAll(); }}>Delete</button></td>
+                  <td><button className="btn btn-sm btn-danger" onClick={() => setConfirmDlg({
+                    title: 'Delete Sinking Fund',
+                    message: `Remove sinking fund "${f.name}"?`,
+                    confirmLabel: 'Delete',
+                    danger: true,
+                    onConfirm: async () => { await api.deleteSinkingFund(f.id); setConfirmDlg(null); loadAll(); },
+                  })}>Delete</button></td>
                 </tr>
               ))}
             </tbody>
@@ -298,24 +355,34 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
       {subTab === 'merchants' && (
         <div className="card">
           <h2 style={{ marginTop: 0 }}>Top Merchants (12-Month Spend)</h2>
-          <table className="table">
-            <thead><tr><th>Merchant</th><th>12M Spend</th><th>Visits</th><th>Avg Ticket</th><th>Top Category</th><th>Last Seen</th><th></th></tr></thead>
-            <tbody>
-              {merchants.map((m, i) => (
-                <tr key={i}>
-                  <td>{m.merchant}</td>
-                  <td className="tabular">{fmt(m.total_spent)}</td>
-                  <td className="tabular">{m.visit_count}</td>
-                  <td className="tabular">{fmt(m.avg_ticket)}</td>
-                  <td>{m.top_category}</td>
-                  <td className="tabular">{m.last_date}</td>
-                  <td>
-                    <button className="btn btn-sm" onClick={() => onFilterMerchant(m.merchant)}>Filter Register</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          {merchants.length === 0 ? (
+            <div className="empty-state"><p style={{ margin: 0 }}>No expense merchant history in the last 12 months yet.</p></div>
+          ) : (
+            <table className="table">
+              <thead><tr><th>Merchant</th><th className="num">12M Spend</th><th className="num">Visits</th><th className="num">Avg Ticket</th><th>12M Trend</th><th>Top Category</th><th>Last Seen</th><th></th></tr></thead>
+              <tbody>
+                {merchants.map((m, i) => (
+                  <tr key={i}>
+                    <td>
+                      <div className="row" style={{ gap: 7 }}>
+                        <span className="avatar-chip">{m.merchant.slice(0, 2).toUpperCase()}</span>
+                        <strong>{m.merchant}</strong>
+                      </div>
+                    </td>
+                    <td className="num tabular">{fmt(m.total_spent)}</td>
+                    <td className="num tabular">{m.visit_count}</td>
+                    <td className="num tabular">{fmt(m.avg_ticket)}</td>
+                    <td><MiniTrendSparkline values={(m.monthly_trend || []).map(([, val]) => Number(val) || 0)} /></td>
+                    <td><span className="badge badge-hold">{m.top_category}</span></td>
+                    <td className="tabular">{m.last_date}</td>
+                    <td>
+                      <button className="btn btn-sm" onClick={() => onFilterMerchant(m.merchant)}>Filter Register</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
 
@@ -323,23 +390,24 @@ export const SpendingInsightsPanel: React.FC<Props> = ({ onFilterMerchant, onToa
         <div className="card">
           <h2 style={{ marginTop: 0 }}>Household Summary — Total Net Worth: {fmt(household.total_net_worth)}</h2>
           <table className="table">
-            <thead><tr><th>Owner</th><th>Accounts</th><th>Assets</th><th>Liabilities</th><th>Net Worth</th><th>Month Income</th><th>Month Spend</th></tr></thead>
+            <thead><tr><th>Owner</th><th className="num">Accounts</th><th className="num">Assets</th><th className="num">Liabilities</th><th className="num">Net Worth</th><th className="num">Month Income</th><th className="num">Month Spend</th></tr></thead>
             <tbody>
               {household.owners.map((o) => (
                 <tr key={o.owner}>
                   <td><strong>{o.owner}</strong></td>
-                  <td className="tabular">{o.account_count}</td>
-                  <td className="tabular">{fmt(o.assets)}</td>
-                  <td className="tabular">{fmt(o.liabilities)}</td>
-                  <td className="tabular" style={{ fontWeight: 600 }}>{fmt(o.net_worth)}</td>
-                  <td className="tabular" style={{ color: 'var(--emerald)' }}>{fmt(o.monthly_income)}</td>
-                  <td className="tabular" style={{ color: 'var(--rose)' }}>{fmt(o.monthly_spend)}</td>
+                  <td className="num tabular">{o.account_count}</td>
+                  <td className="num tabular">{fmt(o.assets)}</td>
+                  <td className="num tabular">{fmt(o.liabilities)}</td>
+                  <td className="num tabular" style={{ fontWeight: 600 }}>{fmt(o.net_worth)}</td>
+                  <td className="num tabular pos">{fmt(o.monthly_income)}</td>
+                  <td className="num tabular neg">{fmt(o.monthly_spend)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </div>
   );
 };

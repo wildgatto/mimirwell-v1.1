@@ -261,11 +261,14 @@ impl AiClient {
             Ok(resp) => resp
                 .into_json::<Value>()
                 .map_err(|e| format!("Invalid JSON response: {e}")),
-            Err(ureq::Error::Status(code, resp)) => Err(format!(
-                "HTTP {code}: {}",
-                resp.into_string().unwrap_or_default()
-            )),
-            Err(ureq::Error::Transport(t)) => Err(format!("Network error: {t}")),
+            Err(ureq::Error::Status(code, resp)) => {
+                let msg = resp.into_string().unwrap_or_default();
+                let short: String = msg.chars().take(400).collect();
+                Err(format!("HTTP {code}: {}", redact_pii_for_cloud(&short)))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(format!("Network error: {}", redact_pii_for_cloud(&t.to_string())))
+            }
         }
     }
 
@@ -278,7 +281,7 @@ impl AiClient {
             "model": self.cfg.model,
             "stream": false,
             "think": false,
-            "options": { "temperature": 0.1 },
+            "options": { "temperature": 0.1, "num_ctx": 8192 },
             "messages": [
                 { "role": "system", "content": sys },
                 { "role": "user", "content": usr }
@@ -363,10 +366,17 @@ pub fn redact_pii_for_cloud(input: &str) -> String {
     let mut i = 0;
 
     while i < n {
-        if i + 8 < n && chars[i..i + 8].iter().collect::<String>().eq_ignore_ascii_case("https://") {
-            let mut j = i + 8;
+        let is_https = i + 8 < n && chars[i..i + 8].iter().collect::<String>().eq_ignore_ascii_case("https://");
+        let is_http = !is_https && i + 7 < n && chars[i..i + 7].iter().collect::<String>().eq_ignore_ascii_case("http://");
+        if is_https || is_http {
+            let scheme_len = if is_https { 8 } else { 7 };
+            let scheme_out = if is_https { "https://[REDACTED]@" } else { "http://[REDACTED]@" };
+            let mut j = i + scheme_len;
             let mut at_pos = None;
-            while j < n && !chars[j].is_whitespace() && chars[j] != '/' && chars[j] != '"' {
+            while j < n
+                && !chars[j].is_whitespace()
+                && !matches!(chars[j], '/' | '"' | '\'' | '?' | '#' | ')' | '>' | ',')
+            {
                 if chars[j] == '@' {
                     at_pos = Some(j);
                     break;
@@ -374,7 +384,7 @@ pub fn redact_pii_for_cloud(input: &str) -> String {
                 j += 1;
             }
             if let Some(at) = at_pos {
-                out.push_str("https://[REDACTED]@");
+                out.push_str(scheme_out);
                 i = at + 1;
                 continue;
             }
@@ -430,7 +440,12 @@ pub fn redact_pii_for_cloud(input: &str) -> String {
                 i = j;
                 continue;
             }
-            if digit_count >= 6 {
+            let has_currency_prefix = matches!(out.chars().last(), Some('$' | '€' | '£'));
+            let is_decimal_money = !slice.contains('-')
+                && j + 1 < n
+                && chars[j] == '.'
+                && chars[j + 1].is_ascii_digit();
+            if digit_count >= 6 && !has_currency_prefix && !is_decimal_money {
                 out.push_str("[ACCT_ID]");
                 i = j;
                 continue;
@@ -449,13 +464,18 @@ mod pii_tests {
 
     #[test]
     fn redacts_urls_emails_ssns_and_account_numbers_preserving_dates_and_amounts() {
-        let raw = "Sync https://u123:secret@bridge.org user@example.com SSN 123-45-6789 Acct 4111-1111-1111-1111 on 2026-12-13 for $1234.56";
+        let raw = "Sync https://u123:secret@bridge.org and http://user2:pw2@local.test/v1?x=1 user@example.com SSN 123-45-6789 Acct 4111-1111-1111-1111 Num 98765432 on 2026-12-13 for $1234.56 and NetWorth $1624150.00 / $250000 and 1624150.50 USD";
         let scrubbed = redact_pii_for_cloud(raw);
         assert!(!scrubbed.contains("secret"));
+        assert!(!scrubbed.contains("pw2"));
         assert!(!scrubbed.contains("user@example.com"));
         assert!(!scrubbed.contains("123-45-6789"));
         assert!(!scrubbed.contains("4111-1111-1111-1111"));
+        assert!(!scrubbed.contains("98765432"));
         assert!(scrubbed.contains("2026-12-13"));
         assert!(scrubbed.contains("$1234.56"));
+        assert!(scrubbed.contains("$1624150.00"));
+        assert!(scrubbed.contains("$250000"));
+        assert!(scrubbed.contains("1624150.50"));
     }
 }

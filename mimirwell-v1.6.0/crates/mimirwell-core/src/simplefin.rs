@@ -16,7 +16,9 @@ fn scrub_url_credentials(msg: &str) -> String {
         out.push_str(&rest[..prefix_end]);
         let after = &rest[prefix_end..];
         let stop = after
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '"' || c == '\'')
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '?' | '#' | ')' | ']' | '>' | ',')
+            })
             .unwrap_or(after.len());
         let authority = &after[..stop];
         if let Some(at) = authority.find('@') {
@@ -29,6 +31,27 @@ fn scrub_url_credentials(msg: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn split_basic_auth_https_url(access_url: &str) -> Result<(String, Option<String>)> {
+    let trimmed = access_url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("https://") {
+        return Err(LedgerError::SimpleFin(
+            "Refusing non-HTTPS SimpleFIN access URL.".into(),
+        ));
+    }
+    let after = &trimmed[8..];
+    let slash_idx = after.find('/').unwrap_or(after.len());
+    let authority = &after[..slash_idx];
+    let path_tail = &after[slash_idx..];
+    if let Some(at) = authority.find('@') {
+        let creds = &authority[..at];
+        let host = &authority[at + 1..];
+        let auth_hdr = format!("Basic {}", STANDARD.encode(creds.as_bytes()));
+        Ok((format!("https://{host}{path_tail}"), Some(auth_hdr)))
+    } else {
+        Ok((trimmed.to_string(), None))
+    }
 }
 
 /// Exchanges a one-time base64 SimpleFIN Setup Token (from bridge.simplefin.org)
@@ -66,11 +89,14 @@ pub fn claim_setup_token(setup_token: &str) -> Result<String> {
 pub fn fetch_simplefin_payload(access_url: &str, days_back: i64) -> Result<serde_json::Value> {
     let now = chrono::Utc::now().timestamp();
     let start_date = now - (days_back.clamp(1, 90) * 86_400);
-    let base = access_url.trim().trim_end_matches('/');
-    let endpoint = format!("{base}/accounts?start-date={start_date}");
+    let (clean_base, auth_hdr) = split_basic_auth_https_url(access_url)?;
+    let endpoint = format!("{clean_base}/accounts?start-date={start_date}");
 
-    let resp = ureq::get(&endpoint)
-        .timeout(Duration::from_secs(25))
+    let mut req = ureq::get(&endpoint).timeout(Duration::from_secs(25));
+    if let Some(hdr) = auth_hdr {
+        req = req.set("Authorization", &hdr);
+    }
+    let resp = req
         .call()
         .map_err(|e| LedgerError::SimpleFin(scrub_url_credentials(&format!("SimpleFIN sync failed: {e}"))))?;
     let body: serde_json::Value = resp
@@ -107,12 +133,13 @@ pub fn apply_simplefin_payload(db: &Database, body: &serde_json::Value) -> Resul
         .collect();
     let mut accts_imported = 0usize;
     let mut txs_imported = 0usize;
+    let mut txs_failed = 0usize;
     let mut err_notes: Vec<String> = Vec::new();
     if let Some(errs) = body["errors"].as_array() {
         for err in errs.iter().take(3) {
             if let Some(s) = err.as_str() {
                 if !s.trim().is_empty() {
-                    err_notes.push(s.trim().to_string());
+                    err_notes.push(scrub_url_credentials(s.trim()));
                 }
             }
         }
@@ -212,15 +239,31 @@ pub fn apply_simplefin_payload(db: &Database, body: &serde_json::Value) -> Resul
                             },
                         ],
                     };
-                    if db.insert_transaction_with_review(&tx, matched_rule.is_none()).is_ok() {
-                        txs_imported += 1;
-                        let _ = db.match_and_advance_recurring_bill(&date, &final_desc, amt);
+                    match db.insert_transaction_with_review(&tx, matched_rule.is_none()) {
+                        Ok(_) => {
+                            txs_imported += 1;
+                            let _ = db.match_and_advance_recurring_bill(&date, &final_desc, amt);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if !msg.contains("Duplicate") && !msg.contains("UNIQUE constraint") {
+                                txs_failed += 1;
+                                if err_notes.len() < 3 {
+                                    err_notes.push(format!("{final_desc}: {msg}"));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    let fail_note = if txs_failed > 0 {
+        format!(" ({txs_failed} failed)")
+    } else {
+        String::new()
+    };
     let note = if err_notes.is_empty() {
         String::new()
     } else {
@@ -230,7 +273,7 @@ pub fn apply_simplefin_payload(db: &Database, body: &serde_json::Value) -> Resul
         accounts_imported: accts_imported,
         accounts_skipped: 0,
         transactions_imported: txs_imported,
-        message: format!("SimpleFIN synced {accts_imported} account(s) and {txs_imported} new transaction(s).{note}"),
+        message: format!("SimpleFIN synced {accts_imported} account(s) and {txs_imported} new transaction(s){fail_note}.{note}"),
     })
 }
 
@@ -238,4 +281,21 @@ pub fn apply_simplefin_payload(db: &Database, body: &serde_json::Value) -> Resul
 pub fn sync_simplefin(db: &Database, access_url: &str, days_back: i64) -> Result<ImportSummary> {
     let body = fetch_simplefin_payload(access_url, days_back)?;
     apply_simplefin_payload(db, &body)
+}
+
+#[cfg(test)]
+mod simplefin_v160_tests {
+    use super::*;
+
+    #[test]
+    fn splits_basic_auth_from_https_url_and_scrubs_errors() {
+        let (clean, auth) = split_basic_auth_https_url("https://alice:s3cr3t@bridge.simplefin.org/api").unwrap();
+        assert_eq!(clean, "https://bridge.simplefin.org/api");
+        assert!(auth.unwrap().starts_with("Basic "));
+        assert!(split_basic_auth_https_url("http://alice:pw@insecure.local").is_err());
+
+        let scrubbed = scrub_url_credentials("Failed GET https://u1:topsecret@bridge.org/accounts?k=1, err");
+        assert!(!scrubbed.contains("topsecret"));
+        assert!(scrubbed.contains("https://[REDACTED]@bridge.org"));
+    }
 }
