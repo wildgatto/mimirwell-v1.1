@@ -1,7 +1,7 @@
 # MimirWell Repository — AI Agent Entrypoint
 
 ## Active Version
-- **Current / Latest:** `mimirwell-v1.2.10/`
+- **Current / Latest:** `mimirwell-v1.2.12/`
 - **Archived (Read-Only):** `mimirwell-v1.1.0/`, `mimirwell-v1.1.1/`, `mimirwell-v1.1.2/`, `mimirwell-v1.1.3/`, `mimirwell-v1.1.4/`, `mimirwell-v1.1.5/`, `mimirwell-v1.1.6/`, `mimirwell-v1.1.7/`, `mimirwell-v1.1.8/`, `mimirwell-v1.1.9/`, `mimirwell-v1.2.0/`, `mimirwell-v1.2.1/`, `mimirwell-v1.2.2/`, `mimirwell-v1.2.3/`, `mimirwell-v1.2.4/`, `mimirwell-v1.2.5/` — do not modify archived version folders.
 
 ## Required Reading Before Editing
