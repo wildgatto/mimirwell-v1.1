@@ -1,6 +1,0 @@
-[Unit]
-Description=MimirWell Daily Atomic SQLite Backup
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/mimirwell-cli --backup-dir %h/GoogleDrive/gnucash/mimirwell_backups --keep-backups 14
