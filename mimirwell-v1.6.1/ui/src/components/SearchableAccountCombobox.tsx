@@ -42,7 +42,7 @@ export function SearchableAccountCombobox({
             n.account.currency.toLowerCase().includes(q),
         )
       : base;
-    return filtered.slice(0, 80);
+    return filtered.slice(0, 500);
   }, [nodes, filterFn, query]);
 
   useEffect(() => {
