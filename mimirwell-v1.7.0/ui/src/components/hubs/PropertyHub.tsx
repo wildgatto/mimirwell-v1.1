@@ -1,0 +1,577 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AccountTreeNode,
+  api,
+  fmtUsd,
+  PropertyAsset,
+  PropertyMaintenanceLog,
+  PropertySummary,
+  PropertyValuation,
+} from '../../api';
+
+const PROPERTY_TYPES = ['RealEstate', 'Vehicle', 'Equipment', 'Collectible', 'Other'];
+const PRICING_PROVIDERS = ['model', 'fhfa_index', 'kbb_est', 'zillow_est', 'manual'];
+const MAINT_CATEGORIES = ['Maintenance', 'Repair', 'Improvement', 'Tax', 'Insurance', 'Registration'];
+
+function emptyAsset(): PropertyAsset {
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    id: '',
+    name: '',
+    property_type: 'RealEstate',
+    identifier: '',
+    purchase_date: today,
+    purchase_price: '0',
+    current_value: '0',
+    loan_account_id: null,
+    asset_account_id: null,
+    annual_appreciation_pct: '3.5',
+    annual_tax_cost: '0',
+    annual_insurance_cost: '0',
+    annual_maintenance_budget: '0',
+    metric_value: null,
+    year_built_or_model: null,
+    auto_price_enabled: true,
+    pricing_provider: 'model',
+    last_valued_at: today,
+    notes: '',
+  };
+}
+
+export function PropertyHub({
+  tree,
+  notify,
+  onRefresh,
+}: {
+  tree: AccountTreeNode[];
+  notify: (msg: string) => void;
+  onRefresh: () => Promise<void>;
+}) {
+  const [assets, setAssets] = useState<PropertyAsset[]>([]);
+  const [summary, setSummary] = useState<PropertySummary | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [valuations, setValuations] = useState<PropertyValuation[]>([]);
+  const [maintenance, setMaintenance] = useState<PropertyMaintenanceLog[]>([]);
+  const [editing, setEditing] = useState<PropertyAsset | null>(null);
+  const [indexDelta, setIndexDelta] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [pricingLog, setPricingLog] = useState<
+    { ts: string; name: string; prev: string; next: string; delta: string; deltaPct: string; methodology: string }[]
+  >([]);
+
+  // Manual valuation form
+  const [manValDate, setManValDate] = useState(new Date().toISOString().slice(0, 10));
+  const [manValAmt, setManValAmt] = useState('');
+  const [manValNotes, setManValNotes] = useState('');
+
+  // Maintenance form
+  const [maintDate, setMaintDate] = useState(new Date().toISOString().slice(0, 10));
+  const [maintCat, setMaintCat] = useState('Maintenance');
+  const [maintDesc, setMaintDesc] = useState('');
+  const [maintCost, setMaintCost] = useState('');
+  const [maintVendor, setMaintVendor] = useState('');
+  const [maintCap, setMaintCap] = useState(false);
+
+  const liabilityAccts = useMemo(
+    () => tree.filter((a) => a.account.account_type === 'Liability'),
+    [tree]
+  );
+
+  const loadPropertyData = async () => {
+    try {
+      const [a, s] = await Promise.all([api.listPropertyAssets(), api.getPropertySummary()]);
+      setAssets(a);
+      setSummary(s);
+      if (selectedId && !a.some((x) => x.id === selectedId)) {
+        setSelectedId(null);
+      }
+    } catch (e) {
+      notify(`Failed to load properties: ${e}`);
+    }
+  };
+
+  const loadSelectedDetails = async (pid: string) => {
+    try {
+      const [vals, logs] = await Promise.all([
+        api.listPropertyValuations(pid),
+        api.listPropertyMaintenance(pid),
+      ]);
+      setValuations(vals);
+      setMaintenance(logs);
+    } catch (e) {
+      notify(`Failed to load property details: ${e}`);
+    }
+  };
+
+  useEffect(() => {
+    loadPropertyData();
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      loadSelectedDetails(selectedId);
+    } else {
+      setValuations([]);
+      setMaintenance([]);
+    }
+  }, [selectedId]);
+
+  const selectedAsset = useMemo(
+    () => assets.find((a) => a.id === selectedId) ?? null,
+    [assets, selectedId]
+  );
+
+  const handleSaveAsset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editing || !editing.name.trim()) {
+      notify('Property name is required.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await api.upsertPropertyAsset(editing);
+      setEditing(null);
+      setSelectedId(saved.id);
+      await loadPropertyData();
+      await onRefresh();
+      notify(`Saved property "${saved.name}".`);
+    } catch (err) {
+      notify(`${err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDynamicUpdate = async (propertyId?: string) => {
+    setBusy(true);
+    try {
+      const res = await api.runDynamicPropertyPricing(
+        propertyId ?? null,
+        null,
+        indexDelta.trim() ? indexDelta.trim() : null
+      );
+      await loadPropertyData();
+      if (selectedId) await loadSelectedDetails(selectedId);
+      if (res.length === 0) {
+        notify('No auto-priced properties were eligible (enable "Auto Dynamic Pricing" on an asset or click Reprice on a row).');
+      } else {
+        const ts = new Date().toLocaleTimeString();
+        const nameMap = new Map(assets.map((a) => [a.id, a.name]));
+        const entries = res.map((r) => ({
+          ts,
+          name: nameMap.get(r.property_id) ?? r.property_id,
+          prev: r.previous_value,
+          next: r.estimated_value,
+          delta: r.delta,
+          deltaPct: r.delta_pct,
+          methodology: r.methodology,
+        }));
+        setPricingLog((prev) => [...entries, ...prev].slice(0, 50));
+        const changed = res.filter((r) => Number(r.delta) !== 0).length;
+        notify(
+          changed > 0
+            ? `Updated dynamic pricing for ${changed} of ${res.length} asset(s).`
+            : `Evaluated ${res.length} asset(s) — 0 value changes (see Pricing Log below for details).`
+        );
+      }
+    } catch (err) {
+      notify(`${err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="kpi-grid">
+        <div className="kpi">
+          <div className="kpi-label">Gross Property Value</div>
+          <div className="kpi-value tabular">{fmtUsd(summary?.total_gross_value ?? '0')}</div>
+          <div className="kpi-sub">{summary?.total_count ?? 0} tracked assets</div>
+        </div>
+        <div className="kpi">
+          <div className="kpi-label">Linked Debt</div>
+          <div className="kpi-value tabular neg">{fmtUsd(summary?.total_linked_debt ?? '0')}</div>
+          <div className="kpi-sub">Mortgages & auto loans</div>
+        </div>
+        <div className="kpi">
+          <div className="kpi-label">Net Property Equity</div>
+          <div className="kpi-value tabular pos">{fmtUsd(summary?.total_net_equity ?? '0')}</div>
+          <div className="kpi-sub">Unrealized gain: {fmtUsd(summary?.total_unrealized_gain ?? '0')}</div>
+        </div>
+        <div className="kpi">
+          <div className="kpi-label">Annual Carrying Cost</div>
+          <div className="kpi-value tabular">{fmtUsd(summary?.total_annual_carrying_cost ?? '0')}</div>
+          <div className="kpi-sub">Logged maint: {fmtUsd(summary?.total_maintenance_spend ?? '0')}</div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+          <div>
+            <strong style={{ fontSize: 14 }}>Property & Physical Asset Portfolio</strong>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Track real estate, vehicles, equipment, and collectibles with dynamic appreciation/depreciation pricing.
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="number"
+              step="0.1"
+              placeholder="Market index Δ %"
+              title="Optional regional/market index adjustment percentage for dynamic pricing"
+              value={indexDelta}
+              onChange={(e) => setIndexDelta(e.target.value)}
+              style={{ width: 135 }}
+            />
+            <button
+              className="btn"
+              disabled={busy}
+              title="Import or sync Asset accounts under Property / Real Estate / Vehicles from your ledger"
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await api.syncPropertiesFromLedgerAccounts();
+                  await loadPropertyData();
+                  notify(`Synced from ledger: ${res.created_count} imported, ${res.updated_count} updated, ${res.linked_loans_count} loan(s) linked.`);
+                } catch (e) {
+                  notify(`${e}`);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Sync from Ledger
+            </button>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => handleDynamicUpdate()}
+            >
+              Run Dynamic Pricing (All)
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => setEditing(emptyAsset())}
+            >
+              + Add Property
+            </button>
+          </div>
+        </div>
+
+        {editing && (
+          <form onSubmit={handleSaveAsset} className="surface-tint" style={{ padding: 12, marginBottom: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+              <strong>{editing.id ? `Edit ${editing.name}` : 'New Property / Physical Asset'}</strong>
+              <button type="button" className="btn btn-sm" onClick={() => setEditing(null)}>Cancel</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+              <label>
+                Name *
+                <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} placeholder="e.g. Primary Home" required />
+              </label>
+              <label>
+                Type
+                <select
+                  value={editing.property_type}
+                  onChange={(e) => {
+                    const pt = e.target.value;
+                    const defRate = pt === 'RealEstate' ? '3.5' : pt === 'Vehicle' ? '-12.0' : pt === 'Equipment' ? '-10.0' : '2.0';
+                    const isDefaultRate = ['3.5', '-12.0', '-10.0', '2.0', '0', '0.0'].includes(editing.annual_appreciation_pct);
+                    setEditing({
+                      ...editing,
+                      property_type: pt,
+                      annual_appreciation_pct: !editing.id || isDefaultRate ? defRate : editing.annual_appreciation_pct,
+                    });
+                  }}
+                >
+                  {PROPERTY_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </label>
+              <label>
+                Address / VIN / Serial
+                <input value={editing.identifier} onChange={(e) => setEditing({ ...editing, identifier: e.target.value })} placeholder="Optional identifier" />
+              </label>
+              <label>
+                Purchase Date
+                <input type="date" value={editing.purchase_date} onChange={(e) => setEditing({ ...editing, purchase_date: e.target.value })} />
+              </label>
+              <label>
+                Purchase Price ($)
+                <input type="number" step="0.01" value={editing.purchase_price} onChange={(e) => setEditing({ ...editing, purchase_price: e.target.value })} />
+              </label>
+              <label>
+                Current Value ($)
+                <input type="number" step="0.01" value={editing.current_value} onChange={(e) => setEditing({ ...editing, current_value: e.target.value })} />
+              </label>
+              <label>
+                Annual Rate (% / yr)
+                <input type="number" step="0.1" value={editing.annual_appreciation_pct} onChange={(e) => setEditing({ ...editing, annual_appreciation_pct: e.target.value })} />
+              </label>
+              <label>
+                Pricing Provider
+                <select value={editing.pricing_provider} onChange={(e) => setEditing({ ...editing, pricing_provider: e.target.value })}>
+                  {PRICING_PROVIDERS.map((p) => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </label>
+              <label>
+                Linked Loan Account
+                <select value={editing.loan_account_id ?? ''} onChange={(e) => setEditing({ ...editing, loan_account_id: e.target.value || null })}>
+                  <option value="">None</option>
+                  {liabilityAccts.map((a) => <option key={a.account.id} value={a.account.id}>{a.full_path || a.account.name}</option>)}
+                </select>
+              </label>
+              <label>
+                {editing.property_type === 'Vehicle' ? 'Mileage' : 'Sq Ft / Size'}
+                <input
+                  type="number"
+                  value={editing.metric_value ?? ''}
+                  onChange={(e) => setEditing({ ...editing, metric_value: e.target.value ? parseInt(e.target.value, 10) : null })}
+                />
+              </label>
+              <label>
+                Year Built / Model Year
+                <input
+                  type="number"
+                  value={editing.year_built_or_model ?? ''}
+                  onChange={(e) => setEditing({ ...editing, year_built_or_model: e.target.value ? parseInt(e.target.value, 10) : null })}
+                />
+              </label>
+              <label>
+                Annual Property Tax ($)
+                <input type="number" step="0.01" value={editing.annual_tax_cost} onChange={(e) => setEditing({ ...editing, annual_tax_cost: e.target.value })} />
+              </label>
+              <label>
+                Annual Insurance ($)
+                <input type="number" step="0.01" value={editing.annual_insurance_cost} onChange={(e) => setEditing({ ...editing, annual_insurance_cost: e.target.value })} />
+              </label>
+              <label>
+                Annual Maint. Budget ($)
+                <input type="number" step="0.01" value={editing.annual_maintenance_budget} onChange={(e) => setEditing({ ...editing, annual_maintenance_budget: e.target.value })} />
+              </label>
+              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 18 }}>
+                <input type="checkbox" checked={editing.auto_price_enabled} onChange={(e) => setEditing({ ...editing, auto_price_enabled: e.target.checked })} />
+                Auto Dynamic Pricing
+              </label>
+            </div>
+            <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="submit" className="btn btn-primary" disabled={busy}>Save Property</button>
+            </div>
+          </form>
+        )}
+
+        {assets.length === 0 ? (
+          <div style={{ padding: 18, textAlign: 'center', color: 'var(--muted)' }}>
+            No properties tracked yet. Click <b>+ Add Property</b> to add a house, vehicle, or physical asset.
+          </div>
+        ) : (
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Identifier</th>
+                <th className="right">Purchase</th>
+                <th className="right">Current Value</th>
+                <th className="right">Rate %/yr</th>
+                <th>Last Valued</th>
+                <th className="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {assets.map((a) => (
+                <tr
+                  key={a.id}
+                  style={{ background: selectedId === a.id ? 'var(--sky-soft)' : undefined, cursor: 'pointer' }}
+                  onClick={() => setSelectedId(a.id)}
+                >
+                  <td><strong>{a.name}</strong></td>
+                  <td><span className="badge">{a.property_type}</span></td>
+                  <td style={{ color: 'var(--muted)' }}>{a.identifier || '—'}</td>
+                  <td className="right tabular">{fmtUsd(a.purchase_price)}</td>
+                  <td className="right tabular"><b>{fmtUsd(a.current_value)}</b></td>
+                  <td className="right tabular">{a.annual_appreciation_pct}%</td>
+                  <td>{a.last_valued_at || '—'}</td>
+                  <td className="right" style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
+                    <button className="btn btn-sm" disabled={busy} onClick={() => handleDynamicUpdate(a.id)}>Reprice</button>{' '}
+                    <button className="btn btn-sm" onClick={() => setEditing(a)}>Edit</button>{' '}
+                    <button
+                      className="btn btn-sm btn-danger"
+                      onClick={async () => {
+                        await api.deletePropertyAsset(a.id);
+                        await loadPropertyData();
+                        notify(`Deleted "${a.name}".`);
+                      }}
+                    >
+                      Del
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {pricingLog.length > 0 && (
+        <div className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <strong style={{ fontSize: 13 }}>Dynamic Pricing Pull Log ({pricingLog.length})</strong>
+            <button className="btn btn-sm" onClick={() => setPricingLog([])}>Clear Log</button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Asset</th>
+                <th className="right">Previous</th>
+                <th className="right">New Value</th>
+                <th className="right">Change</th>
+                <th>Details / Methodology</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pricingLog.map((entry, idx) => {
+                const d = Number(entry.delta);
+                return (
+                  <tr key={idx}>
+                    <td style={{ fontSize: 11, color: 'var(--muted)', whiteSpace: 'nowrap' }}>{entry.ts}</td>
+                    <td><strong>{entry.name}</strong></td>
+                    <td className="right tabular">{fmtUsd(entry.prev)}</td>
+                    <td className="right tabular"><b>{fmtUsd(entry.next)}</b></td>
+                    <td className={`right tabular ${d > 0 ? 'pos' : d < 0 ? 'neg' : ''}`}>
+                      {d > 0 ? '+' : ''}{fmtUsd(entry.delta)} ({entry.deltaPct}%)
+                    </td>
+                    <td style={{ fontSize: 11, color: 'var(--muted)' }}>{entry.methodology}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {selectedAsset && (
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+          <div className="card">
+            <strong style={{ fontSize: 13 }}>Valuation History — {selectedAsset.name}</strong>
+            <div style={{ display: 'flex', gap: 6, marginTop: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+              <input type="date" value={manValDate} onChange={(e) => setManValDate(e.target.value)} />
+              <input type="number" step="0.01" placeholder="Value ($)" value={manValAmt} onChange={(e) => setManValAmt(e.target.value)} style={{ width: 110 }} />
+              <input placeholder="Notes" value={manValNotes} onChange={(e) => setManValNotes(e.target.value)} style={{ flex: 1 }} />
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={async () => {
+                  if (!manValAmt) return;
+                  await api.recordPropertyValuation(selectedAsset.id, manValDate, manValAmt, 'Manual', manValNotes);
+                  setManValAmt('');
+                  setManValNotes('');
+                  await loadPropertyData();
+                  await loadSelectedDetails(selectedAsset.id);
+                  notify('Recorded manual valuation.');
+                }}
+              >
+                + Record
+              </button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Source</th>
+                  <th className="right">Value</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {valuations.map((v) => (
+                  <tr key={v.id}>
+                    <td>{v.valuation_date}</td>
+                    <td><span className="badge">{v.source}</span></td>
+                    <td className="right tabular">{fmtUsd(v.value)}</td>
+                    <td style={{ fontSize: 11, color: 'var(--muted)' }}>{v.notes || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="card">
+            <strong style={{ fontSize: 13 }}>Maintenance & Improvements — {selectedAsset.name}</strong>
+            <div style={{ display: 'flex', gap: 6, marginTop: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+              <input type="date" value={maintDate} onChange={(e) => setMaintDate(e.target.value)} />
+              <select value={maintCat} onChange={(e) => setMaintCat(e.target.value)}>
+                {MAINT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+              <input placeholder="Description" value={maintDesc} onChange={(e) => setMaintDesc(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
+              <input type="number" step="0.01" placeholder="Cost ($)" value={maintCost} onChange={(e) => setMaintCost(e.target.value)} style={{ width: 90 }} />
+              <input placeholder="Vendor" value={maintVendor} onChange={(e) => setMaintVendor(e.target.value)} style={{ width: 100 }} />
+              <label style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <input type="checkbox" checked={maintCap} onChange={(e) => setMaintCap(e.target.checked)} />
+                CapEx
+              </label>
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={async () => {
+                  if (!maintDesc.trim()) return;
+                  await api.addPropertyMaintenance({
+                    id: '',
+                    property_id: selectedAsset.id,
+                    service_date: maintDate,
+                    category: maintCat,
+                    description: maintDesc.trim(),
+                    cost: maintCost || '0',
+                    vendor: maintVendor.trim(),
+                    is_capital_improvement: maintCap,
+                  });
+                  setMaintDesc('');
+                  setMaintCost('');
+                  setMaintVendor('');
+                  setMaintCap(false);
+                  await loadPropertyData();
+                  await loadSelectedDetails(selectedAsset.id);
+                  notify('Added maintenance log.');
+                }}
+              >
+                + Log
+              </button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Category</th>
+                  <th>Description</th>
+                  <th className="right">Cost</th>
+                  <th className="right">Del</th>
+                </tr>
+              </thead>
+              <tbody>
+                {maintenance.map((m) => (
+                  <tr key={m.id}>
+                    <td>{m.service_date}</td>
+                    <td><span className="badge">{m.category}{m.is_capital_improvement ? ' (CapEx)' : ''}</span></td>
+                    <td>{m.description}{m.vendor ? ` — ${m.vendor}` : ''}</td>
+                    <td className="right tabular">{fmtUsd(m.cost)}</td>
+                    <td className="right">
+                      <button
+                        className="btn btn-sm btn-danger"
+                        onClick={async () => {
+                          await api.deletePropertyMaintenance(m.id);
+                          await loadPropertyData();
+                          await loadSelectedDetails(selectedAsset.id);
+                        }}
+                      >
+                        Del
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
