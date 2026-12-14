@@ -1,0 +1,9 @@
+[Unit]
+Description=Run MimirWell Quotes & Stock Screener weekdays at 17:35
+
+[Timer]
+OnCalendar=Mon..Fri 17:35:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
