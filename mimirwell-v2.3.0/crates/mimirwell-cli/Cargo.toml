@@ -1,0 +1,10 @@
+[package]
+name = "mimirwell-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mimirwell-core = { path = "../mimirwell-core" }
+mimirwell-market = { path = "../mimirwell-market" }
+clap.workspace = true
+serde_json.workspace = true
