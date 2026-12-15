@@ -1543,7 +1543,12 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
         });
     }
     let raw = std::fs::read_to_string(path)?;
-    let org = unescape_ofx_xml(&extract_ofx_tag_global(&raw, "ORG"));
+    let raw_org = unescape_ofx_xml(&extract_ofx_tag_global(&raw, "ORG"));
+    let org = if raw_org.eq_ignore_ascii_case("GWRS") || raw.to_ascii_lowercase().contains("<brokerid>gwrs.com") {
+        "Empower".to_string()
+    } else {
+        raw_org
+    };
     let acct_id = extract_ofx_tag_global(&raw, "ACCTID");
     let acct_type_raw = extract_ofx_tag_global(&raw, "ACCTTYPE").to_ascii_uppercase();
     let cur = extract_ofx_tag_global(&raw, "CURDEF");
@@ -1562,7 +1567,10 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
         ("Asset".to_string(), "Cash".to_string(), "Checking")
     };
 
-    let masked = if acct_id.len() >= 4 {
+    let acct_alnum: String = acct_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let masked = if acct_alnum.len() >= 4 {
+        format!("****{}", &acct_alnum[acct_alnum.len() - 4..])
+    } else if acct_id.len() >= 4 {
         format!("****{}", &acct_id[acct_id.len() - 4..])
     } else {
         acct_id.clone()

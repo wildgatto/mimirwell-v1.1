@@ -1709,9 +1709,10 @@ export function CashFlowHub({
         </div>
       )}
 
-      <PaycheckAuditPanel tree={tree} onRefresh={onRefresh} notify={notify} />
-      <RewardsSweepPanel tree={tree} onRefresh={onRefresh} notify={notify} />
-      <CashFlowRadarPanel />
+      {cashTab === 'register' && <PaycheckAuditPanel tree={tree} onRefresh={onRefresh} notify={notify} />}
+      {cashTab === 'rules' && <RewardsSweepPanel tree={tree} onRefresh={onRefresh} notify={notify} />}
+      {cashTab === 'forecast' && <CashFlowRadarPanel />}
+      {cashTab === 'budgets' && <EnvelopesAndReimbursementsPanel />}
 
       <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
       <StatementReconcileModal
@@ -1726,7 +1727,6 @@ export function CashFlowHub({
           loadRegister();
         }}
       />
-      <EnvelopesAndReimbursementsPanel />
     </>
   );
 }

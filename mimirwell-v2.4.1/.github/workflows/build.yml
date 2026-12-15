@@ -1,0 +1,65 @@
+name: Build MimirWell (Windows & Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Run Rust workspace tests
+        working-directory: mimirwell-v1.6.1
+        run: cargo test --workspace
+
+      - name: Install frontend dependencies & build UI
+        working-directory: mimirwell-v1.6.1
+        run: |
+          npm --prefix ui install
+          npm --prefix ui run build
+
+      - name: Build CLI release binary
+        working-directory: mimirwell-v1.6.1
+        run: cargo build --release -p mimirwell-cli
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Windows NSIS & MSI installers
+        if: matrix.platform == 'windows'
+        working-directory: mimirwell-v1.6.1
+        run: cargo tauri build --targets nsis,msi
+
+      - name: Build Linux bundles (.deb, .rpm, .AppImage)
+        if: matrix.platform == 'linux'
+        working-directory: mimirwell-v1.6.1
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: cargo tauri build

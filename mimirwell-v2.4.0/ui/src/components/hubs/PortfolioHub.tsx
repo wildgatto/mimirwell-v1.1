@@ -1316,10 +1316,10 @@ export function PortfolioHub({
         </div>
       )}
 
-      <PortfolioRiskPanel notify={notify} />
-      <EquityCompPanel notify={notify} />
+      {portTab === 'allocation' && <PortfolioRiskPanel notify={notify} />}
+      {portTab === 'holdings' && <EquityCompPanel notify={notify} />}
       {portTab === 'screener' && <PortfolioXRayPanel />}
-      <AssetLocationAndAltsPanel />
+      {portTab === 'taxlots' && <AssetLocationAndAltsPanel />}
 
       <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </>

@@ -55,6 +55,9 @@ export function autoMatchTargetAccount(
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((w) => w.length >= 3 && !STOPWORDS.has(w));
+  if (orgWords.includes('gwrs') && !orgWords.includes('empower')) {
+    orgWords.push('empower');
+  }
 
   const presetWords = (csvPrev?.detected_preset ?? '')
     .toLowerCase()

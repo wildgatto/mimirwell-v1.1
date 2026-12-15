@@ -1,0 +1,27 @@
+[package]
+name = "mimirwell"
+version.workspace = true
+edition.workspace = true
+description = "MimirWell Wealth OS & Stock Research Workstation"
+
+[lib]
+name = "mimirwell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+mimirwell-core = { path = "../crates/mimirwell-core" }
+mimirwell-market = { path = "../crates/mimirwell-market" }
+mimirwell-planner = { path = "../crates/mimirwell-planner" }
+mimirwell-property = { path = "../crates/mimirwell-property" }
+mimirwell-business = { path = "../crates/mimirwell-business" }
+mimirwell-ai = { path = "../crates/mimirwell-ai" }
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+uuid.workspace = true
+chrono.workspace = true

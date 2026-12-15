@@ -193,13 +193,17 @@ pub fn simulate_pre_trade(db: &Database, req: &PreTradeRequest) -> Result<PreTra
             }
         }
     } else {
-        // A sale triggers a wash sale if there was a purchase in the last 30 days
-        for ws in &detected_wash_sales {
-            if ws.ticker == sym && ws.purchase_date.is_some_and(|pd| (Utc::now().date_naive() - pd.date_naive()).num_days() <= 30) {
-                wash_sale_conflict = true;
-                wash_sale_reason = "Recent purchase within 30 days".to_string();
-                break;
-            }
+        // A proposed sale triggers a wash sale if it's at a loss and there was a purchase within 30 days
+        let proposed_sale = UnifiedTrade {
+            id: "proposed-sale".to_string(),
+            ticker: sym.clone(),
+            timestamp: Utc::now(),
+            is_buy: false,
+            realized_gain: est_gain,
+        };
+        if let Some(_ws) = engine.evaluate_proposed_sale(&proposed_sale, &unified_trades) {
+            wash_sale_conflict = true;
+            wash_sale_reason = "Recent purchase within 30 days".to_string();
         }
     }
 
