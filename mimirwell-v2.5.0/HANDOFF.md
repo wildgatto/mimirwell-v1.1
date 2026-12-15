@@ -104,8 +104,17 @@
 * **Subscription Creep & Recurring Bill Price-Hike Detector:** Scan `recurring_bills` and `transactions` by normalized payee in `CashFlowHub.tsx` to flag silent subscription price increases and duplicate recurring charges.
 * **Headless CLI Expansion (`mimirwell-cli`):** Add `--tlh-report`, `--wash-check`, `--tax-reserve`, and `--verify-ledger` (`SUM(splits) == 0` integrity audit) flags for automated cron reporting.
 
+### Priority 5 — Complete Business & CRM Operations Suite (Run a Business End-to-End)
+Audit of `BusinessHub.tsx`, `business_db.rs`, and `mimirwell-business`: MimirWell currently covers Customers, Leads (basic), Quotes, Invoices + Payments (AR), AR Aging, Recurring Invoices, and Schedule C P&L. To run a full consultancy, LLC, or S-Corp end-to-end, add:
+* **Accounts Payable (AP), Vendors & 1099-NEC Compliance:** `biz_vendors` (W-9 status, masked TIN/EIN, `is_1099_eligible`), `biz_bills` & `biz_bill_payments` posting to double-entry ledger, AP Aging (`0-30`/`31-60`/`61-90`/`90+`), and automated year-end **1099-NEC threshold alerts** (>= $600/yr + missing W-9 flags).
+* **Projects, Retainers, Time Tracking & IRS Mileage:** `biz_projects` (hourly, fixed-fee, or monthly retainer burn-down), `biz_time_entries` (live timer + billable/non-billable hours), 1-click **"Convert Unbilled Time & Expenses → Draft Invoice"**, and `biz_mileage_logs` mapped to Schedule C Car/Truck deductions.
+* **Full CRM Activity Log, Contacts & Pipeline Analytics:** `biz_contacts` (multiple contacts/roles per customer), `biz_interactions` (calls, emails, meetings, follow-up due dates surfaced in Command Center Action Inbox), Kanban/weighted pipeline (`estimated_value * probability_pct`), and Win/Loss reason tracking.
+* **Product/Service Catalog & Basic Inventory/COGS:** `biz_catalog_items` (SKU, description, unit price, taxable flag, optional COGS & stock qty) for 1-click Quote/Invoice line-item insertion and Gross Margin reporting.
+* **Sales Tax Payable, Owner Draws & S-Corp Compensation:** Route `tax_amount` on paid invoices to a `Sales Tax Payable` liability account for quarterly remittance; track Owner Draws vs. S-Corp W-2 Reasonable Compensation; auto-calculate Profit-First / Quarterly Tax Reserve transfers.
+* **Client/Project Profitability & Business Cash Runway:** Per-client margin report (collected revenue minus tracked labor cost & direct expenses) and 90-day Business Cash Forecast combining AR expected collections + AP scheduled bills.
+
 ---
 
 ## 5. Next Actions
 * Start `v2.5.0` implementation with **Priority 1** (wire `EstateTrustPanel` in `VaultHub.tsx`, `EntityPnlPanel` in `BusinessHub.tsx`, add `sync_subaccount_tax_buckets` backfill, and hydrate `V23BacklogPanels.tsx` from live DB).
-* Proceed sequentially through Priorities 2–4, keeping `SUM(splits) == 0`, `rust_decimal::Decimal` for balances, generic/opt-in seed data, and 100% offline testability.
+* Proceed sequentially through Priorities 2–5 (including the Priority 5 Business & CRM Operations Suite), keeping `SUM(splits) == 0`, `rust_decimal::Decimal` for balances, generic/opt-in seed data, and 100% offline testability.
