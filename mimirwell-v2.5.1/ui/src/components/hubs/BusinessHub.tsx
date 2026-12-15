@@ -1,5 +1,6 @@
 import { SoloBusinessBridgePanel } from '../V23BacklogPanels';
 import { EntityPnlPanel } from '../EntityPnlPanel';
+import { BizOperationsPanel } from '../BizOperationsPanel';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AccountTreeNode,
@@ -1141,6 +1142,7 @@ export function BusinessHub({
       )}
       <SoloBusinessBridgePanel />
       <EntityPnlPanel />
+      <BizOperationsPanel />
     </div>
   );
 }

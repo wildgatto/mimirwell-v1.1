@@ -2,6 +2,7 @@ pub mod advanced_analytics;
 pub mod alternatives;
 pub mod analytics;
 pub mod asset_location;
+pub mod benchmarking;
 pub mod lots;
 pub mod options_wheel;
 pub mod qsbs;
@@ -11,6 +12,7 @@ pub mod screener;
 pub mod xray;
 pub mod wash_sale;
 
+pub use benchmarking::{compute_portfolio_benchmark, compute_twr, compute_xirr, PortfolioBenchmarkResult};
 pub use alternatives::{
     analyze_alternative_assets, AlternativeAssetInput, AlternativeAssetMetrics, AlternativesSummary,
 };

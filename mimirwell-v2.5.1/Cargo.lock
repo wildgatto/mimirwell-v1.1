@@ -2039,7 +2039,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mimirwell"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "chrono",
  "mimirwell-ai",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-ai"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "mimirwell-core",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-business"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "chrono",
  "rust_decimal",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-cli"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "clap",
  "mimirwell-core",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-core"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-market"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "chrono",
  "mimirwell-core",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-planner"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "mimirwell-core",
  "rust_decimal",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "mimirwell-property"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "chrono",
  "rust_decimal",

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 use crate::db::Database;
-use crate::error::MimirResult;
+use crate::error::Result as MimirResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntityRecord {
@@ -45,7 +45,7 @@ impl Database {
     // ── Entities ──────────────────────────────────────────────────────────────
 
     pub fn list_entities(&self) -> MimirResult<Vec<EntityRecord>> {
-        let conn = self.conn();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(
             "SELECT id, name, entity_type, ein_masked, notes FROM entities ORDER BY name ASC",
         )?;
@@ -69,7 +69,7 @@ impl Database {
         } else {
             rec.id.clone()
         };
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute(
             "INSERT INTO entities (id, name, entity_type, ein_masked, notes)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -84,14 +84,14 @@ impl Database {
     }
 
     pub fn delete_entity(&self, id: &str) -> MimirResult<()> {
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute("UPDATE accounts SET entity_id = '' WHERE entity_id = ?1", params![id])?;
         conn.execute("DELETE FROM entities WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn assign_account_entity(&self, account_id: &str, entity_id: &str) -> MimirResult<()> {
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute(
             "UPDATE accounts SET entity_id = ?1 WHERE id = ?2",
             params![entity_id, account_id],
@@ -102,7 +102,7 @@ impl Database {
     // ── Trust Models ──────────────────────────────────────────────────────────
 
     pub fn list_trust_models(&self) -> MimirResult<Vec<TrustModelRecord>> {
-        let conn = self.conn();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(
             "SELECT id, trust_name, trust_type, initial_principal, annual_distribution_pct, grantor, notes
              FROM trust_models ORDER BY trust_name ASC",
@@ -130,7 +130,7 @@ impl Database {
         } else {
             rec.id.clone()
         };
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute(
             "INSERT INTO trust_models (id, trust_name, trust_type, initial_principal, annual_distribution_pct, grantor, notes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -155,7 +155,7 @@ impl Database {
     }
 
     pub fn delete_trust_model(&self, id: &str) -> MimirResult<()> {
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute("DELETE FROM trust_models WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -163,7 +163,7 @@ impl Database {
     // ── QSBS Lots ─────────────────────────────────────────────────────────────
 
     pub fn list_qsbs_lots(&self) -> MimirResult<Vec<QsbsLotRecord>> {
-        let conn = self.conn();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(
             "SELECT id, issuer, acquired_date, cost_basis, shares, is_c_corp, notes
              FROM qsbs_lots ORDER BY acquired_date ASC",
@@ -193,7 +193,7 @@ impl Database {
         } else {
             rec.id.clone()
         };
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute(
             "INSERT INTO qsbs_lots (id, issuer, acquired_date, cost_basis, shares, is_c_corp, notes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -218,7 +218,7 @@ impl Database {
     }
 
     pub fn delete_qsbs_lot(&self, id: &str) -> MimirResult<()> {
-        let conn = self.conn();
+        let conn = &self.conn;
         conn.execute("DELETE FROM qsbs_lots WHERE id = ?1", params![id])?;
         Ok(())
     }

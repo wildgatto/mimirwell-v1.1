@@ -1,7 +1,9 @@
+pub mod biz_ops_db;
 pub mod business_db;
 pub mod cashflow_radar;
 pub mod closing_binder;
 pub mod db;
+pub mod entity_db;
 pub mod envelopes;
 pub mod error;
 pub mod gnucash_import;
@@ -13,11 +15,16 @@ pub mod reimbursements;
 pub mod reports;
 pub mod simplefin;
 
+pub use biz_ops_db::{
+    BizBill, BizBillPayment, BizCatalogItem, BizContact, BizInteraction, BizMileageLog,
+    BizProject, BizTimeEntry, BizVendor,
+};
 pub use cashflow_radar::{compute_cashflow_radar, CashFlowRadarResult, SubscriptionVampire};
 pub use closing_binder::{
     build_cpa_closing_binder, BinderChecklistItem, ClosingBinderInput, ClosingBinderResult,
 };
 pub use db::Database;
+pub use entity_db::{EntityRecord, QsbsLotRecord, TrustModelRecord};
 pub use envelopes::{
     compute_zero_based_envelopes, EnvelopeInput, EnvelopeRow, ZeroBasedBudgetResult,
 };

@@ -31,6 +31,7 @@ import { SpecIdAnd1099bPanel, RebalanceBasketPanel } from '../V25EnginesPanel';
 import { PredictiveModelingPanel } from '../PredictiveModelingPanel';
 import { EquityCompPanel } from '../EquityCompPanel';
 import { PortfolioXRayPanel } from '../PortfolioXRayPanel';
+import { BenchmarkAndDividendPanel } from '../BenchmarkAndDividendPanel';
 import { buildEditTxState, TransactionEditorPanel, TxEditorState } from '../TransactionEditorPanel';
 import { Hub } from './CommandCenterHub';
 
@@ -1324,6 +1325,7 @@ export function PortfolioHub({
       {portTab === 'allocation' && <AdvancedAnalyticsPanel />}
       {portTab === 'holdings' && <EquityCompPanel notify={notify} />}
       {portTab === 'screener' && <PortfolioXRayPanel />}
+      {portTab === 'screener' && <BenchmarkAndDividendPanel />}
       {portTab === 'screener' && <PredictiveModelingPanel />}
       {portTab === 'taxlots' && <AssetLocationAndAltsPanel />}
       {portTab === 'taxlots' && (

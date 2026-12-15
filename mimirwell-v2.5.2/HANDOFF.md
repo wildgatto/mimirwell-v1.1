@@ -1,0 +1,184 @@
+# MimirWell — Version `v2.5.2` Handoff & Context
+
+## 1. Current State (`v2.5.2` — Priority 6 Engines + Portfolio/Holdings/Ledger/Ticker DB Unification)
+
+* **Status:** Created `mimirwell-v2.5.2/` from `v2.5.1/`, bumped workspace & Tauri version to `2.5.2`, and updated root `AGENTS.md`.
+* **Completed in `v2.5.2`:**
+  * **Interactive Lifetime Cash-Flow & Tax-Bracket Timeline + Sequence-of-Returns & State Tax Arbitrage:** Added `crates/mimirwell-planner/src/lifetime_timeline.rs` (`simulate_lifetime_timeline`, `LifetimeTimelineInput`, `LifetimeTimelineResult`, `CohortStressResult` for 1929/1966/1973/2000/2008, and `StateTaxArbitrage` for state-to-state relocation savings), exposed `simulate_lifetime_timeline` in `src-tauri/src/lib.rs` and `ui/src/api.ts`.
+  * **ETF Look-Through Overlap, Fee Drag Analyzer, TLH Pairs & Cash-Sweep Rules:** Added `crates/mimirwell-market/src/etf_overlap.rs` (`analyze_etf_overlap_and_fees`, `get_tlh_replacement_pairs` for `VTI`/`ITOT`/`SCHB` and `VXUS`/`IXUS`, `evaluate_cash_sweep_rules`), exposed `analyze_etf_overlap_and_fees`, `get_tlh_replacement_pairs`, and `evaluate_cash_sweep_rules` in `src-tauri/src/lib.rs` and `ui/src/api.ts`.
+  * **Unified Portfolio ↔ Holdings ↔ Ledger ↔ Ticker DB Architecture:**
+    * Added `Database::ensure_ticker_in_db` and `Database::resolve_holding_account` in `crates/mimirwell-core/src/db.rs` so `upsert_holding`, `record_investment_trade`, and CSV imports auto-register missing tickers, inherit prices from `tickers`, and route updates to matching security sub-accounts.
+    * Guarded `sync_investment_portfolios()` against corporate suffixes (`INC`, `COM`, `CORP`, `LTD`, `LLC`, `PLC`, `NV`, `ADS`, `SHS`, `CL`, `NEW`, `ADR`, `LP`).
+    * Upgraded `import_csv_mapped` (`crates/mimirwell-core/src/io_ofx_csv.rs`) to parse brokerage `Symbol`/`Quantity`/`Price`/`Description` columns, auto-add new tickers to `tickers`, update `holdings` and `tax_lots`, and prevent `offset_account_id == target_account_id` `$0.00` splits; updated `install_predefined_firm_rules` so `YOU BOUGHT`/`YOU SOLD` map to `Equity` rather than brokerage `transfer_acct`.
+    * Added `Database::sync_account_ledger_to_holdings` (`db.rs`), exposed `sync_account_ledger_to_holdings` in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and added **Sync Ledger to Holdings** + `Holdings Market Value` vs `Ledger Flow Balance` bar in `PortfolioHub.tsx`.
+    * Enhanced `HoldingsManagerPanel.tsx` (`1. Investment Account Rollup`) with live `TICKER · shares @ price` pills and inline **Shares**, **Cost Basis ($)**, and **Price ($)** editing that syncs `holdings` and `tickers`.
+  * **Verification (2026-12-15):**
+    * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
+    * `cargo test --workspace` passed: **85 passed / 0 failed** (`mimirwell-ai` 3, `mimirwell-business` 6, `mimirwell-core` 30 unit + 8 integration, `mimirwell-market` 13 unit + 3 e2e, `mimirwell-planner` 17, `mimirwell-property` 5).
+* **Next Steps (`v2.5.3`):**
+  * Wire dedicated UI panels for `simulateLifetimeTimeline` (in `RetirementTaxHub.tsx`), `analyzeEtfOverlapAndFees` (in `PortfolioXRayPanel`), and `getTlhReplacementPairs` / `evaluateCashSweepRules` (in `PortfolioHub.tsx`).
+  * Add a bulk **"Repair $0.00 Self-Canceling Brokerage Splits"** utility in `db.rs` / `PortfolioHub.tsx` to retroactively fix historical `Security Purchase`/`Security Sale` transactions whose counter-account was previously mapped to the brokerage account itself.
+* **Completed in `v2.5.1`:**
+
+* **Status:** Created `mimirwell-v2.5.1/` from `v2.5.0/`, bumped workspace & Tauri version to `2.5.1`, and updated root `AGENTS.md`.
+* **Completed in `v2.5.1`:**
+  * **Entities, Trust Models & QSBS Lots CRUD:** Added `crates/mimirwell-core/src/entity_db.rs` (`EntityRecord`, `TrustModelRecord`, `QsbsLotRecord`, `assign_account_entity`), exposed Tauri commands in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and wired CRUD UI into `ui/src/components/EstateTrustPanel.tsx` (`VaultHub.tsx`).
+  * **Business & CRM Operations Suite CRUD:** Added `crates/mimirwell-core/src/biz_ops_db.rs` for all 9 `biz_*` tables (`biz_vendors`, `biz_bills`, `biz_bill_payments`, `biz_projects`, `biz_time_entries`, `biz_mileage_logs`, `biz_contacts`, `biz_interactions`, `biz_catalog_items`), wired `get_biz_operations_summary` (`mimirwell-business::operations`: 1099-NEC alerts, 90-day cash runway, catalog gross margin) in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and created `ui/src/components/BizOperationsPanel.tsx` wired into `BusinessHub.tsx`.
+  * **Priority 6 — TWR/XIRR Benchmarking & 12-Month Dividend Forecast:** Added `crates/mimirwell-market/src/benchmarking.rs` (`compute_twr`, `compute_xirr`, `compute_portfolio_benchmark` vs. `SPY` and `60/40`), exposed `get_portfolio_benchmark` in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and created `ui/src/components/BenchmarkAndDividendPanel.tsx` (combining TWR/XIRR benchmarking with `api.projectDividends()` 12-month forecast) wired into `PortfolioHub.tsx`.
+  * **Verification (2026-12-15):**
+    * `cargo test --workspace` passed: **82 passed / 0 failed** (`mimirwell-ai` 3, `mimirwell-business` 6, `mimirwell-core` 30 unit + 8 integration, `mimirwell-market` 11 unit + 3 e2e, `mimirwell-planner` 16, `mimirwell-property` 5).
+    * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
+* **Completed in `v2.5.0`:**
+
+* **Status:** Created `mimirwell-v2.5.0/` from `v2.4.1/`, bumped workspace & Tauri version to `2.5.0`, updated root `AGENTS.md`, and completed deep-dive feature research.
+* **Completed in `v2.5.0`:**
+  * **Spending Breakdown Fix & Drill-Down:** Updated `Database::get_command_center_summary` in `crates/mimirwell-core/src/db.rs` so `category_breakdown` aggregates only `AccountType::Expense` splits for the current month (falling back to 90 days), rather than `AccountType::Asset` categories. Added `onSliceClick` to `DonutChart` (`ui/src/components/Charts.tsx`) and transaction drill-down in `ui/src/components/hubs/CommandCenterHub.tsx`.
+  * **Priority 2–5 Tauri & UI Wiring:** Re-exported `optimize_tax_lots_spec_id`, `SpecIdLotRecommendation`, `generate_rebalance_basket`, and `RebalanceLeg` in `crates/mimirwell-market/src/lib.rs`; exposed `optimize_tax_lots_spec_id`, `generate_rebalance_basket`, `import_brokerage_1099b_lots_csv`, `optimize_multi_year_roth_ladder`, `compare_debt_vs_invest`, `detect_subscription_price_hikes`, and `get_ledger_imbalance_count` in `src-tauri/src/lib.rs` and `ui/src/api.ts`; created `ui/src/components/V25EnginesPanel.tsx` and wired its panels into `PortfolioHub.tsx`, `RetirementTaxHub.tsx`, `GoalsDebtHub.tsx`, and `CashFlowHub.tsx`.
+  * **Priority 4 & 5 — Multi-Year Tax/Debt, Subscription Detector, Headless CLI & Business/CRM Suite:**
+    * Added `optimize_multi_year_roth_ladder` and `compare_debt_vs_invest` in `crates/mimirwell-planner/src/tax_alpha.rs`.
+    * Added `detect_subscription_price_hikes` and `conn_query_imbalance_count` in `crates/mimirwell-core/src/db.rs`.
+    * Added `--tlh-report`, `--wash-check`, `--tax-reserve`, and `--verify-ledger` flags to `crates/mimirwell-cli/src/main.rs`.
+    * Added Business & CRM Operations SQLite tables (`biz_vendors`, `biz_bills`, `biz_bill_payments`, `biz_projects`, `biz_time_entries`, `biz_mileage_logs`, `biz_contacts`, `biz_interactions`, `biz_catalog_items`) in `db.rs` and `crates/mimirwell-business/src/operations.rs` (`evaluate_1099_nec_alerts`, `compute_90d_business_cash_runway`, `compute_catalog_gross_margin`).
+  * **Priority 2 & 3 — SQLite Persistence, Empirical Correlation, Tax-Lot SpecID, Rebalance Basket & 1099-B CSV:**
+    * Added `entities`, `trust_models`, `qsbs_lots` tables and `entity_id` columns on `accounts`, `transactions`, `holdings` in `crates/mimirwell-core/src/db.rs`.
+    * Upgraded `crates/mimirwell-market/src/advanced_analytics.rs` with `empirical_pearson_correlation` from `ticker_price_history` when ≥ 30 daily closes exist (falling back to offline heuristics when sparse).
+    * Added `optimize_tax_lots_spec_id` (`crates/mimirwell-market/src/lots.rs`) and `generate_rebalance_basket` (`crates/mimirwell-market/src/xray.rs`) with `WashSaleEngine::evaluate_proposed_sale` validation.
+    * Added `import_brokerage_1099b_lots_csv` in `crates/mimirwell-core/src/io_ofx_csv.rs` for Fidelity/Schwab cost-basis & 1099-B CSVs.
+  * **Priority 1 — UI Completion & Live Ledger Hydration:**
+    * Created `ui/src/components/EstateTrustPanel.tsx` and wired it into `VaultHub.tsx`; created `ui/src/components/EntityPnlPanel.tsx` and wired it into `BusinessHub.tsx`.
+    * Added `Database::sync_subaccount_tax_buckets` in `crates/mimirwell-core/src/db.rs`, exposed `sync_subaccount_tax_buckets` in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and added the **Sync Tax Buckets** button in `HoldingsManagerPanel.tsx`.
+    * Hydrated `EstimatedTaxAndMagiPanel` and `AssetLocationAndAltsPanel` in `ui/src/components/V23BacklogPanels.tsx` from live `api.getAnnualTaxSummary(2025)` and `api.listHoldings()`.
+  * **Portfolio Hub Panel Wiring:** Wired `PredictiveModelingPanel` (on `screener` tab) and `QsbsWashSalePanel` (on `taxlots` tab) into `ui/src/components/hubs/PortfolioHub.tsx`.
+  * **Deep-Dive Codebase Audit & Roadmap:** Audited all 7 hubs (`CommandCenterHub`, `CashFlowHub`, `PortfolioHub`, `PropertyHub`, `BusinessHub`, `GoalsDebtHub`, `RetirementTaxHub`, `VaultHub`) and all 7 Rust crates (`core`, `market`, `planner`, `property`, `business`, `ai`, `cli`) to document unwired gaps and high-value next features in Section 4.
+* **Carried over from `v2.4.1`:**
+  * **Wash-Sale Engine Wiring:** `WashSaleEngine::evaluate_proposed_sale` wired into `simulate_pre_trade` (`crates/mimirwell-market/src/lots.rs`).
+  * **Empower QFX Account Auto-Matching:** `ORG=GWRS` / `BROKERID=gwrs.com` -> `"Empower"` + last-4 alphanumeric masking in `io_ofx_csv.rs` and `accountMatch.ts`.
+  * **Holdings UI & Tax-Bucket Inheritance:** Removed redundant `2. Security Positions` table from `HoldingsManagerPanel.tsx`; added `Database::resolve_top_level_tax_bucket` in `db.rs` so child accounts inherit `tax_bucket` from their top-level non-container parent account on `upsert_account`.
+  * **v2.4.1 Section 4 Features:** Added `advanced_analytics.rs` (`AdvancedAnalyticsPanel.tsx`), `estate_trust.rs`, `entity_pnl.rs`, `predictive.rs` (`PredictiveModelingPanel.tsx`), and `qsbs.rs` (`QsbsWashSalePanel.tsx`).
+* **Verification (2026-12-15):**
+  * `cargo test --workspace` passed with 0 failures across all crates (`mimirwell-ai` 3, `mimirwell-business` 6, `mimirwell-core` 28 unit + 8 integration, `mimirwell-market` 9 unit + 3 e2e, `mimirwell-planner` 16, `mimirwell-property` 5 = **78 passed / 0 failed**).
+  * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly (`V25EnginesPanel` + all 8 hubs bundled).
+  * Scoped `<PortfolioXRayPanel />` in `PortfolioHub.tsx` to `portTab === 'screener'` (Screener & AI Dossier).
+  * Restored `tax_audit.rs`, `db.rs`, and `models.rs` from `v2.3.0` and repaired `lots.rs` (`req.action.clone()` + `find_tlh_candidates`) after a hung Open WebUI agent session corrupted them.
+* **Git state (2026-12-15):** branch `master`, working tree clean; remote `origin` = https://github.com/wildgatto/mimirwell-v1.1.git. Two local commits, not pushed this session:
+  * `9a4bd06` v2.4.0: fix wash-sale parser panics, add e2e coverage, document simulate_trade chain — first commit of the full v2.4.0 tree (138 files, +68,757); the `ui/node_modules` symlink was untracked (`git rm --cached`) and ignored via amend in the same commit.
+  * `a67b14a` Track root AGENTS.md + v2.3.0 HANDOFF updates; ignore build logs — adds root `AGENTS.md`, `mimirwell-v2.3.0/HANDOFF.md`, plus `.gitignore` rules (bare `node_modules`, `build_log.txt`).
+* **Ignore hygiene:** trailing-slash gitignore patterns (`node_modules/`) never match a symlink, which is how it got tracked; a bare `node_modules` rule was required. Redundant duplicates remain in `.gitignore` — harmless, keep at least the bare rule. The on-disk symlink (`ui/node_modules -> ../mimirwell-v2.2.0/ui/node_modules`) still works for local builds.
+
+---
+
+## 2. Work-in-Progress in `v2.4.0` — Wash-Sale Tracker + TLH Alerts Pair (FIXED & VERIFIED 2026-12-15)
+
+* **Baseline verified 2026-12-14:** `cargo test --workspace` = **69 passed / 0 failed** (`/tmp/v240_test.log`); `cargo clippy --workspace --all-targets` = **0 errors**, warnings only (`/tmp/v240_clippy.log`). Warning profile: mimirwell-core 45, mimirwell (src-tauri lib+test) 15 each, mimirwell-market 11, mimirwell-planner 4, mimirwell-business 2, mimirwell-property 1. Dominant lints: `sort_by_key` x16, too-many-arguments x~30, very-complex-type x9. Clippy also confirms the known dead code in `lots.rs`: unused vars `window`, `today`, `current_trade_unified`.
+
+* **Investigation findings (line numbers are absolute):**
+
+  * `crates/mimirwell-market/src/wash_sale.rs` (107 lines): `WashSaleEngine { window_days }` @55, `detect_wash_sales` @67-92, private `find_matching_purchase` @94-106 with unused `window` var @95 and **exact-string ticker match** @98 (case/whitespace-sensitive). `UnifiedTrade::from_disposal` returns `Self`, not a Result. Engine has **no method to evaluate a proposed (not-yet-executed) trade**.
+
+  * `crates/mimirwell-market/src/lib.rs:37` re-exports `WashSale, WashSaleEngine, WashSaleStatus` but **not** `UnifiedTrade`.
+
+  * `crates/mimirwell-market/src/lots.rs`: broken/panicking block @121-171 in `simulate_pre_trade` (`current_trade_unified` dead code @134-138 with bogus `find(|l| l.id == req.ticker)` lookups — `PreTradeRequest` has no `lot_id`; `ws.purchase_date.unwrap()` panic risk @158). Duplicate older heuristic @173-189 (`held_in_sheltered`) whose guard checks `est_gain` before it is computed (@191+), so it can never fire. CRLF line endings throughout.
+
+  * `src-tauri/src/lib.rs`: no wash-sale command exists; TLH commands at @973 (`find_tlh_opportunities`) / @991 (`simulate_trade`); registration list @3573.
+
+* **Authorized next edit plan:**
+
+  1. Rewrite `lots.rs` ~121-189: build unified trades once, detect against history without `.unwrap()`, delete dead @134-138 + panic @158, remove/merge duplicate heuristic @173-189 after `est_gain` is computed.
+
+  2. Add engine method (e.g. `evaluate_proposed_sale`) for proposed trades; make `find_matching_purchase` case-insensitive and drop unused `window` @95.
+
+  3. Decide Tauri exposure: optional wash-sale-alerts command next to @973, registered in list @3573; re-export `UnifiedTrade` at `lib.rs:37` if needed by the command layer.
+
+  4. Re-run `cargo test --workspace` + clippy after edits (baseline must stay green).
+* **Fix APPLIED + VERIFIED 2026-12-15 — the `simulate_trade` -> `PreTradeSimulation` chain (line numbers confirmed against current tree):**
+
+  1. **Tauri command:** `src-tauri/src/lib.rs:991` — `fn simulate_trade(state, req: PreTradeRequest) -> Result<PreTradeSimulation, String>` delegates to `simulate_pre_trade(&db, &req)` (imported from mimirwell-market at lib.rs:12; registered in the invoke-handler list @3573). Downstream flag consumers: TLH summary formats `c.wash_sale_conflict` (@859); report HTML escapes `escape_html_tax(&c.wash_sale_reason)` (@2926).
+
+  2. **Engine integration:** `crates/mimirwell-market/src/lots.rs` — `PreTradeRequest` @12, `PreTradeSimulation` @24, `pub fn simulate_pre_trade(db: &Database, req: &PreTradeRequest)` @76. It builds one `Vec<UnifiedTrade>` from all tax lots (`UnifiedTrade::from_lot`) and disposals (`from_disposal`), then runs `WashSaleEngine::new(30).detect_wash_sales(&unified_trades)` (~@120-130) before constructing the simulation @247. The former panic-prone block (@121-171: `ws.purchase_date.unwrap()`; dead `find(|l| l.id == req.ticker)` lookups; duplicate heuristic ~@173-189) is gone — all trade unification now flows through the safe constructors in wash_sale.rs.
+
+  3. **Panic fix + hardening:** `crates/mimirwell-market/src/wash_sale.rs` (107 -> 135 lines). New lenient helper `parse_start_of_day_utc` @9-15: `NaiveDate::parse_from_str(.., "%Y-%m-%d")` -> `.and_then(|d| d.and_hms_opt(0, 0, 0))` -> UTC conversion; falls back to `Utc::now()` on malformed input instead of panicking. Used by both `UnifiedTrade::from_lot` @50 and `from_disposal` @60 — eliminating both former unwrap panic sites. Ticker matching in `find_matching_purchase` @123 is now case/whitespace-insensitive: `trade.ticker.trim().eq_ignore_ascii_case(sale_ticker)` @126. New public method `WashSaleEngine::evaluate_proposed_sale(&self, proposed_sale, history) -> Option<WashSale>` @108 — exposed but NOT yet wired to any production caller (intentional under the Option 1 constraint: no new Tauri command, no market lib.rs export change).
+
+  4. **New e2e coverage:** `crates/mimirwell-market/tests/wash_sale_e2e.rs` — 3 tests (clean trade -> no conflict; lossful sale after loss history flags wash-sale; `PreTradeSimulation` serializes wash-sale fields), all passing.
+
+  5. **Verification run after fix:** `cargo test --workspace` = **72 passed / 0 failed** across all suites (`/tmp/v240_test_step3.log`) vs the 69 baseline (+3 from the new e2e file). Clippy exits 0, no errors; warning counts are NOT apples-to-apples against the Step-1 baseline (Step 3b ran `-p mimirwell-market`, baseline was full workspace) — treat as lint-shape change only.
+
+---
+
+## 3. Implemented in `v2.3.0`
+
+### Priority 1 — Tax, Healthcare & Asset-Location Alpha
+1. **Quarterly Estimated Tax (1040-ES) & Safe-Harbor Reserve Engine** (`crates/mimirwell-planner/src/estimated_tax.rs`, `RetirementTaxHub.tsx`)
+2. **Multi-Tier IRMAA & ACA Subsidy Cliff Navigator** (`crates/mimirwell-planner/src/magi_cliffs.rs`, `RetirementTaxHub.tsx`)
+3. **Cross-Bucket Asset Location Optimizer** (`crates/mimirwell-market/src/asset_location.rs`, `PortfolioHub.tsx`)
+4. **Encrypted Tax Return Archive, Ledger-vs.-1040 Audit & Carryforward Tracker** (`crates/mimirwell-planner/src/tax_audit.rs`, `RetirementTaxHub.tsx`)
+
+### Priority 2 — Portfolio, Alternatives & Cash Flow
+5. **Private Markets, K-1 & Alternative Asset Tracker** (`crates/mimirwell-market/src/alternatives.rs`, `PortfolioHub.tsx`)
+6. **Options Wheel Income (Covered Calls / CSPs) & Dividend Yield-on-Cost Matrix** (`crates/mimirwell-market/src/options_wheel.rs`, `PortfolioHub.tsx`)
+7. **Refund / Reimbursement Matcher & Split-Expense Engine** (`crates/mimirwell-core/src/reimbursements.rs`, `CashFlowHub.tsx`)
+8. **Zero-Based / Envelope Rollover Budgets** (`crates/mimirwell-core/src/envelopes.rs`, `CashFlowHub.tsx`)
+
+### Priority 3 — Property, Business, AI & Vault
+9. **Real Estate Investment Pro Forma: Cap Rate, DSCR, 27.5-Yr MACRS Depreciation & 1031 Exchange Modeler** (`crates/mimirwell-property/src/pro_forma.rs`, `PropertyHub.tsx`)
+10. **Small Business Time-Tracking → Invoice, 1099-NEC Contractor Tracker & Solo 401(k)/SEP-IRA Bridge** (`crates/mimirwell-business/src/solo_retirement.rs`, `BusinessHub.tsx`)
+11. **Grounded AI Ledger Query Engine & Monthly Executive Wealth Memo** (`crates/mimirwell-ai/src/wealth_memo.rs`, `CommandCenterHub.tsx`)
+12. **1-Click CPA \"Tax-Season Closing Binder\" & Vault Readiness Audit** (`crates/mimirwell-core/src/closing_binder.rs`, `VaultHub.tsx`)
+
+---
+
+## 4. Backlog for `v2.5.0+` (Deep-Dive Researched Features)
+
+### Priority 1 — UI Completion & Live Ledger Hydration (High-Leverage Quick Wins)
+* **Wire Remaining v2.4.1 Panels into Hubs:** Add `EstateTrustPanel.tsx` (calling `api.getEstateTrustProjections()`) inside `VaultHub.tsx` and `EntityPnlPanel.tsx` (calling `api.getEntityPnlSummary()`) inside `BusinessHub.tsx` so every backend command has a first-class UI.
+* **Sub-Account Tax-Bucket Backfill:** Add a one-click `sync_subaccount_tax_buckets` migration/repair command in `db.rs` (and button in `HoldingsManagerPanel.tsx`) so existing imported sub-accounts immediately inherit their top-level parent's `tax_bucket` without re-editing each account.
+* **Hydrate `V23BacklogPanels.tsx` from Live DB:** Replace hardcoded sample arrays in `AssetLocationAndAltsPanel` (`VNQ/VTI/QQQ`) and `EstimatedTaxAndMagiPanel` (`2025 1040 Archived`) with live queries against `db.list_holdings()`, `db.list_tax_lots()`, and `db.get_annual_tax_summary()`.
+
+### Priority 2 — SQLite Persistence & Empirical Market Modeling
+* **SQLite-Backed Multi-Entity, Trust & QSBS Tables:** Add `entities` (`entity_id` FK on `accounts` / `transactions` / `holdings`), `trust_models`, and `qsbs_lots` (recording `acquired_date`, `issuer`, `cost_basis`, and 5-year Sec. 1202 eligibility countdown) in `crates/mimirwell-core/src/db.rs`.
+* **Empirical Correlation & Volatility Engine:** Upgrade `advanced_analytics.rs` and `predictive.rs` to compute empirical Pearson correlations and annualized return/volatility from `ticker_price_history` when >= 30 daily closes exist, falling back cleanly to offline heuristics when sparse.
+
+### Priority 3 — Tax-Aware Trading & Brokerage Cost-Basis Import
+* **Tax-Lot SpecID Optimizer:** When selling partial positions in `PortfolioHub.tsx`, rank candidate `tax_lots` (Loss -> Long-Term Gain -> Short-Term Gain, HIFO/MinTax) with live wash-sale and IRMAA cliff impact via `simulate_pre_trade`.
+* **Multi-Leg Rebalance Basket Generator:** Convert `PortfolioXRayPanel` drift targets into an executable multi-leg rebalance order ticket (taxable cash deployment first, tax-sheltered trims second) validated leg-by-leg against `WashSaleEngine::evaluate_proposed_sale`.
+* **Brokerage 1099-B / Cost-Basis Lot CSV Importer:** Extend `io_ofx_csv.rs` to parse Fidelity/Schwab realized/unrealized cost-basis lot CSVs (`acquired_date`, `cost_basis`, `wash_disallowed`) directly into `tax_lots` and `lot_disposals`.
+
+### Priority 4 — Cash Flow, Debt, Multi-Year Tax & Headless CLI
+* **Multi-Year Roth Conversion Ladder vs. ACA/IRMAA Optimizer:** Combine `tax_alpha.rs` and `magi_cliffs.rs` to project optimal multi-year Roth conversions up to target brackets (12%/22%/24%) without breaching ACA subsidy or IRMAA Tier 1 cliffs.
+* **Debt-vs-Invest Marginal Return Allocator:** Compare extra principal paydown across `debt_items` against after-tax expected portfolio return and mortgage interest deductibility in `GoalsDebtHub.tsx`.
+* **Subscription Creep & Recurring Bill Price-Hike Detector:** Scan `recurring_bills` and `transactions` by normalized payee in `CashFlowHub.tsx` to flag silent subscription price increases and duplicate recurring charges.
+* **Headless CLI Expansion (`mimirwell-cli`):** Add `--tlh-report`, `--wash-check`, `--tax-reserve`, and `--verify-ledger` (`SUM(splits) == 0` integrity audit) flags for automated cron reporting.
+
+### Priority 5 — Complete Business & CRM Operations Suite (Run a Business End-to-End)
+Audit of `BusinessHub.tsx`, `business_db.rs`, and `mimirwell-business`: MimirWell currently covers Customers, Leads (basic), Quotes, Invoices + Payments (AR), AR Aging, Recurring Invoices, and Schedule C P&L. To run a full consultancy, LLC, or S-Corp end-to-end, add:
+* **Accounts Payable (AP), Vendors & 1099-NEC Compliance:** `biz_vendors` (W-9 status, masked TIN/EIN, `is_1099_eligible`), `biz_bills` & `biz_bill_payments` posting to double-entry ledger, AP Aging (`0-30`/`31-60`/`61-90`/`90+`), and automated year-end **1099-NEC threshold alerts** (>= $600/yr + missing W-9 flags).
+* **Projects, Retainers, Time Tracking & IRS Mileage:** `biz_projects` (hourly, fixed-fee, or monthly retainer burn-down), `biz_time_entries` (live timer + billable/non-billable hours), 1-click **"Convert Unbilled Time & Expenses → Draft Invoice"**, and `biz_mileage_logs` mapped to Schedule C Car/Truck deductions.
+* **Full CRM Activity Log, Contacts & Pipeline Analytics:** `biz_contacts` (multiple contacts/roles per customer), `biz_interactions` (calls, emails, meetings, follow-up due dates surfaced in Command Center Action Inbox), Kanban/weighted pipeline (`estimated_value * probability_pct`), and Win/Loss reason tracking.
+* **Product/Service Catalog & Basic Inventory/COGS:** `biz_catalog_items` (SKU, description, unit price, taxable flag, optional COGS & stock qty) for 1-click Quote/Invoice line-item insertion and Gross Margin reporting.
+* **Sales Tax Payable, Owner Draws & S-Corp Compensation:** Route `tax_amount` on paid invoices to a `Sales Tax Payable` liability account for quarterly remittance; track Owner Draws vs. S-Corp W-2 Reasonable Compensation; auto-calculate Profit-First / Quarterly Tax Reserve transfers.
+* **Client/Project Profitability & Business Cash Runway:** Per-client margin report (collected revenue minus tracked labor cost & direct expenses) and 90-day Business Cash Forecast combining AR expected collections + AP scheduled bills.
+
+### Priority 6 — High-Value Competitive Backlog (vs. Monarch, Kubera, Sharesight, ProjectionLab, Boldin & QBO)
+1. **True Time-Weighted (TWR) & Money-Weighted (IRR/XIRR) Portfolio Benchmarking (vs. Sharesight / Empower):**
+   * Compute cashflow-adjusted TWR and XIRR from ledger investment splits + `net_worth_snapshots` / `ticker_price_history`, plotted against `SPY` or a 60/40 benchmark across `1M / YTD / 1Y / 3Y / 5Y / All`.
+2. **ETF Look-Through Overlap & Expense-Ratio Fee Drag Analyzer (vs. Morningstar X-Ray / Kubera):**
+   * Store optional ETF constituent weights & expense ratios locally so `PortfolioXRayPanel` surfaces true underlying single-stock overlap (e.g., `VTI` + `QQQ` + direct `AAPL`) and 20-year compounded fee drag.
+3. **Dividend Calendar, DRIP Tracker & 12-Month Forward Income Forecast (vs. Sharesight / Snowball):**
+   * Track ex-div dates, payout cadence, and DRIP status per holding to project monthly passive dividend cashflow alongside Yield-on-Cost.
+4. **Interactive Lifetime Cash-Flow & Tax-Bracket Timeline + Historical Sequence-of-Returns (vs. ProjectionLab / Boldin):**
+   * Year-by-year age-to-95 stacked income/withdrawal/tax-bracket chart with milestone events (home purchase, sabbatical, SS start, RMD start), Guyton-Klinger guardrails, rolling historical cohort stress tests (1929/1966/1973/2000/2008), and **State Income Tax Relocation Arbitrage** (`CA/NY` vs. `FL/TX/WA`).
+5. **Direct-Indexing / TLH Replacement Pair Map & Cash-Sweep Rules (vs. Wealthfront / YNAB):**
+   * Built-in IRS-safe replacement ETF pairs (`VTI` ↔ `ITOT` ↔ `SCHB`, `VXUS` ↔ `IXUS`) inside `SpecIdAnd1099bPanel`, plus checking-buffer auto-sweep proposals (excess cash → T-bills / brokerage / high-APR debt).
+6. **Merchant Velocity, Period-over-Period Spend Explorer & Household Partner Settlement (vs. Copilot / Monarch):**
+   * Add MoM/YoY category velocity sparklines, merchant-level YTD rollups, one-off exclusion tags in `CashFlowHub`, and a Household Joint/Personal Split Settlement calculator.
+7. **Complete UI & Tauri CRUD Wiring for Existing `v2.5.0` SQLite Tables + Ledger Audit Trail (vs. QBO / Beancount):**
+   * Wire CRUD Tauri commands & UI for `entities`/`trust_models`/`qsbs_lots` (entity assignment on accounts/txns) and all 9 `biz_*` tables + `mimirwell-business::operations` (AP Bills, W-9/1099-NEC alerts, Time-Tracking → Draft Invoice, Mileage, CRM Interactions, Catalog, 90-day Business Cash Runway) in `BusinessHub.tsx` and `VaultHub.tsx`.
+   * Surface `get_ledger_imbalance_count()` in Command Center / Vault health checks, add an append-only Transaction Audit Log, and add Beancount/CSV archival export.
+
+---
+
+## 5. Next Actions
+* **Versioning & Sync:** When starting the next implementation batch, copy `mimirwell-v2.5.0/` to `mimirwell-v2.5.1/` (excluding `target/`, `ui/node_modules/`, `ui/dist/`), bump `Cargo.toml` + `src-tauri/tauri.conf.json` + root `AGENTS.md`, and sync handoff docs to `/home/greg/GoogleDrive/mimirwell/v2.5.1/`.
+* **Immediate Next Dev Focus:**
+  1. Wire CRUD Tauri commands & UI for `entities` / `trust_models` / `qsbs_lots` and the 9 `biz_*` Priority 5 Business/CRM Operations tables (`AP/1099-NEC`, `Projects/Time->Invoice`, `Mileage`, `CRM`, `Catalog`, `90d Runway`).
+  2. Build **Priority 6** high-leverage differentiators starting with **TWR/XIRR Benchmarking**, **Dividend Forecast**, and **Interactive Lifetime Timeline + Historical Sequence-of-Returns**.
+  3. Keep `SUM(splits) == 0`, `rust_decimal::Decimal` for balances, generic/opt-in seed data, and 100% offline testability.

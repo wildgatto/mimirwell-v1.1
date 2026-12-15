@@ -1,6 +1,16 @@
-# MimirWell — Version `v2.5.0` Handoff & Context
+# MimirWell — Version `v2.5.1` Handoff & Context
 
-## 1. Current State (`v2.5.0` — Backlog Expansion, Deep-Dive Roadmap & Hub Wiring)
+## 1. Current State (`v2.5.1` — Entity/Trust/QSBS CRUD, Business/CRM Ops Wiring & TWR/XIRR Benchmarking)
+
+* **Status:** Created `mimirwell-v2.5.1/` from `v2.5.0/`, bumped workspace & Tauri version to `2.5.1`, and updated root `AGENTS.md`.
+* **Completed in `v2.5.1`:**
+  * **Entities, Trust Models & QSBS Lots CRUD:** Added `crates/mimirwell-core/src/entity_db.rs` (`EntityRecord`, `TrustModelRecord`, `QsbsLotRecord`, `assign_account_entity`), exposed Tauri commands in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and wired CRUD UI into `ui/src/components/EstateTrustPanel.tsx` (`VaultHub.tsx`).
+  * **Business & CRM Operations Suite CRUD:** Added `crates/mimirwell-core/src/biz_ops_db.rs` for all 9 `biz_*` tables (`biz_vendors`, `biz_bills`, `biz_bill_payments`, `biz_projects`, `biz_time_entries`, `biz_mileage_logs`, `biz_contacts`, `biz_interactions`, `biz_catalog_items`), wired `get_biz_operations_summary` (`mimirwell-business::operations`: 1099-NEC alerts, 90-day cash runway, catalog gross margin) in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and created `ui/src/components/BizOperationsPanel.tsx` wired into `BusinessHub.tsx`.
+  * **Priority 6 — TWR/XIRR Benchmarking & 12-Month Dividend Forecast:** Added `crates/mimirwell-market/src/benchmarking.rs` (`compute_twr`, `compute_xirr`, `compute_portfolio_benchmark` vs. `SPY` and `60/40`), exposed `get_portfolio_benchmark` in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and created `ui/src/components/BenchmarkAndDividendPanel.tsx` (combining TWR/XIRR benchmarking with `api.projectDividends()` 12-month forecast) wired into `PortfolioHub.tsx`.
+  * **Verification (2026-12-15):**
+    * `cargo test --workspace` passed: **82 passed / 0 failed** (`mimirwell-ai` 3, `mimirwell-business` 6, `mimirwell-core` 30 unit + 8 integration, `mimirwell-market` 11 unit + 3 e2e, `mimirwell-planner` 16, `mimirwell-property` 5).
+    * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
+* **Completed in `v2.5.0`:**
 
 * **Status:** Created `mimirwell-v2.5.0/` from `v2.4.1/`, bumped workspace & Tauri version to `2.5.0`, updated root `AGENTS.md`, and completed deep-dive feature research.
 * **Completed in `v2.5.0`:**

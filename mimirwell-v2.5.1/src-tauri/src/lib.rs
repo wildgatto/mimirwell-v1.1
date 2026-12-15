@@ -1079,6 +1079,210 @@ fn get_ledger_imbalance_count(state: State<AppState>) -> Result<i64, String> {
 }
 
 #[tauri::command]
+fn list_entities(state: State<AppState>) -> Result<Vec<mimirwell_core::EntityRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_entities().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_entity(state: State<AppState>, record: mimirwell_core::EntityRecord) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_entity(&record).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_entity(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_entity(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn assign_account_entity(state: State<AppState>, account_id: String, entity_id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.assign_account_entity(&account_id, &entity_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_trust_models(state: State<AppState>) -> Result<Vec<mimirwell_core::TrustModelRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_trust_models().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_trust_model(state: State<AppState>, record: mimirwell_core::TrustModelRecord) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_trust_model(&record).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_trust_model(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_trust_model(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_qsbs_lots(state: State<AppState>) -> Result<Vec<mimirwell_core::QsbsLotRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_qsbs_lots().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_qsbs_lot(state: State<AppState>, record: mimirwell_core::QsbsLotRecord) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_qsbs_lot(&record).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_qsbs_lot(state: State<AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_qsbs_lot(&id).map_err(|e| e.to_string())
+}
+
+// ── Business & CRM Operations (v2.5.1) ────────────────────────────────────────
+#[tauri::command]
+fn list_biz_vendors(state: State<AppState>) -> Result<Vec<mimirwell_core::BizVendor>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_vendors().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_vendor(state: State<AppState>, record: mimirwell_core::BizVendor) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_vendor(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_vendor(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_vendor(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_bills(state: State<AppState>) -> Result<Vec<mimirwell_core::BizBill>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_bills().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_bill(state: State<AppState>, record: mimirwell_core::BizBill) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_bill(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_bill(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_bill(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn record_biz_bill_payment(state: State<AppState>, payment: mimirwell_core::BizBillPayment) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.record_biz_bill_payment(&payment).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_projects(state: State<AppState>) -> Result<Vec<mimirwell_core::BizProject>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_projects().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_project(state: State<AppState>, record: mimirwell_core::BizProject) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_project(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_project(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_project(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_time_entries(state: State<AppState>) -> Result<Vec<mimirwell_core::BizTimeEntry>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_time_entries().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_time_entry(state: State<AppState>, record: mimirwell_core::BizTimeEntry) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_time_entry(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_time_entry(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_time_entry(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_mileage_logs(state: State<AppState>) -> Result<Vec<mimirwell_core::BizMileageLog>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_mileage_logs().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_mileage_log(state: State<AppState>, record: mimirwell_core::BizMileageLog) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_mileage_log(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_mileage_log(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_mileage_log(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_contacts(state: State<AppState>) -> Result<Vec<mimirwell_core::BizContact>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_contacts().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_contact(state: State<AppState>, record: mimirwell_core::BizContact) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_contact(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_contact(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_contact(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_interactions(state: State<AppState>) -> Result<Vec<mimirwell_core::BizInteraction>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_interactions().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_interaction(state: State<AppState>, record: mimirwell_core::BizInteraction) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_interaction(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_interaction(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_interaction(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn list_biz_catalog_items(state: State<AppState>) -> Result<Vec<mimirwell_core::BizCatalogItem>, String> {
+    state.db.lock().map_err(|e| e.to_string())?.list_biz_catalog_items().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn upsert_biz_catalog_item(state: State<AppState>, record: mimirwell_core::BizCatalogItem) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.upsert_biz_catalog_item(&record).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn delete_biz_catalog_item(state: State<AppState>, id: String) -> Result<(), String> {
+    state.db.lock().map_err(|e| e.to_string())?.delete_biz_catalog_item(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn get_biz_operations_summary(state: State<AppState>, cash_on_hand: String) -> Result<serde_json::Value, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let vendors = db.list_biz_vendors().map_err(|e| e.to_string())?;
+    let bills = db.list_biz_bills().map_err(|e| e.to_string())?;
+    let catalog = db.list_biz_catalog_items().map_err(|e| e.to_string())?;
+
+    let mut vendor_totals: std::collections::HashMap<String, rust_decimal::Decimal> = std::collections::HashMap::new();
+    let mut unpaid_ap = rust_decimal::Decimal::ZERO;
+    for b in &bills {
+        *vendor_totals.entry(b.vendor_id.clone()).or_insert(rust_decimal::Decimal::ZERO) += b.paid_amount;
+        if b.status != "paid" {
+            unpaid_ap += (b.amount - b.paid_amount).max(rust_decimal::Decimal::ZERO);
+        }
+    }
+    let nec_input: Vec<(String, rust_decimal::Decimal, bool, bool)> = vendors
+        .iter()
+        .map(|v| (v.name.clone(), *vendor_totals.get(&v.id).unwrap_or(&rust_decimal::Decimal::ZERO), v.w9_on_file, v.is_1099_eligible))
+        .collect();
+    let nec_alerts = mimirwell_business::operations::evaluate_1099_nec_alerts(&nec_input);
+
+    let cash = cash_on_hand.trim().parse::<rust_decimal::Decimal>().unwrap_or(rust_decimal::Decimal::ZERO);
+    let runway = mimirwell_business::operations::compute_90d_business_cash_runway(cash, rust_decimal::Decimal::ZERO, unpaid_ap, rust_decimal::Decimal::ZERO);
+
+    let cat_input: Vec<(rust_decimal::Decimal, rust_decimal::Decimal, rust_decimal::Decimal)> = catalog
+        .iter()
+        .map(|c| (c.unit_price, c.cogs, rust_decimal::Decimal::ONE))
+        .collect();
+    let margin = mimirwell_business::operations::compute_catalog_gross_margin(&cat_input);
+
+    Ok(serde_json::json!({
+        "nec_alerts": nec_alerts,
+        "cash_runway": runway,
+        "catalog_margin": margin,
+    }))
+}
+
+#[tauri::command]
+fn get_portfolio_benchmark(state: State<AppState>, horizon: String) -> Result<mimirwell_market::PortfolioBenchmarkResult, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(mimirwell_market::compute_portfolio_benchmark(&db, &horizon))
+}
+
+#[tauri::command]
 fn get_estate_trust_projections(state: State<AppState>) -> Result<mimirwell_planner::EstateTrustSummary, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     mimirwell_planner::compute_estate_trust_summary(&db)
@@ -3685,7 +3889,20 @@ pub fn run() {
             list_spending_watchlists, upsert_spending_watchlist, delete_spending_watchlist,
             upsert_goal, delete_goal, list_debt_items, upsert_debt_item, delete_debt_item,
             forecast_cashflow,
-            list_holdings, sync_subaccount_tax_buckets, optimize_tax_lots_spec_id, generate_rebalance_basket, import_brokerage_1099b_lots_csv, optimize_multi_year_roth_ladder, compare_debt_vs_invest, detect_subscription_price_hikes, get_ledger_imbalance_count, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
+            list_holdings, sync_subaccount_tax_buckets, optimize_tax_lots_spec_id, generate_rebalance_basket, import_brokerage_1099b_lots_csv, optimize_multi_year_roth_ladder, compare_debt_vs_invest, detect_subscription_price_hikes, get_ledger_imbalance_count,
+            list_entities, upsert_entity, delete_entity, assign_account_entity,
+            list_trust_models, upsert_trust_model, delete_trust_model,
+            list_qsbs_lots, upsert_qsbs_lot, delete_qsbs_lot,
+            list_biz_vendors, upsert_biz_vendor, delete_biz_vendor,
+            list_biz_bills, upsert_biz_bill, delete_biz_bill, record_biz_bill_payment,
+            list_biz_projects, upsert_biz_project, delete_biz_project,
+            list_biz_time_entries, upsert_biz_time_entry, delete_biz_time_entry,
+            list_biz_mileage_logs, upsert_biz_mileage_log, delete_biz_mileage_log,
+            list_biz_contacts, upsert_biz_contact, delete_biz_contact,
+            list_biz_interactions, upsert_biz_interaction, delete_biz_interaction,
+            list_biz_catalog_items, upsert_biz_catalog_item, delete_biz_catalog_item,
+            get_biz_operations_summary,
+            get_portfolio_benchmark, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
             list_goals, compare_debts, run_screener, list_screener_results,
             generate_ai_thesis, ask_ai, find_tlh_opportunities, upsert_allocation_target, delete_allocation_target, simulate_trade, commit_trade, record_investment_trade,
             run_retirement, run_historical_backtest, compare_retirement_scenarios,
