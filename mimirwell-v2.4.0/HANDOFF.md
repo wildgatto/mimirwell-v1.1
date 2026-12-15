@@ -103,5 +103,5 @@
 ## 5. Next Actions
 * DONE 2026-12-15: wash-sale/TLH edit plan (Section 2 steps 1-4) executed and verified — `cargo test --workspace` = 72 passed / 0 failed vs the 69 baseline; clippy exits 0. Remaining decision: wire `evaluate_proposed_sale` into production + Tauri exposure if this pair is promoted beyond simulation.
 * Then proceed with remaining v2.4.0 backlog Priority items once the pair is merged and registered end-to-end (engine -> lots.rs -> Tauri command @3573 list).
-* REPO STATE 2026-12-15: `master` clean at `a67b14a`; local commits `9a4bd06` + `a67b14a` above prior history, NOT pushed — verify with `git status -sb` and push if desired.
+* REPO STATE 2026-12-15: `master` clean; three local commits (`9a4bd06`, `a67b14a`, docs commit on top) above prior history, NOT pushed — verify with `git status -sb` / `git log origin/master..master` and push if desired.
 * REMAINING WORK: (1) decide wiring for `WashSaleEngine::evaluate_proposed_sale` (`crates/mimirwell-market/src/wash_sale.rs` @~108) — exposed but no production caller; options: internal call site in the lots.rs/TaxHub flow, or new Tauri command registered alongside the invoke-handler list (~lib.rs:3573). (2) Remaining v2.4.0 Section-4 backlog priorities once the wash-sale/TLH pair is promoted end-to-end (engine -> lots.rs -> Tauri command).
