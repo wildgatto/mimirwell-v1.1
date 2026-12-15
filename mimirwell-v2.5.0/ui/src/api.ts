@@ -1278,6 +1278,28 @@ export const api = {
   getPortfolioAnalytics: () => invoke<PortfolioAnalytics>('get_portfolio_analytics'),
   getAdvancedPortfolioAnalytics: () => invoke<any>('get_advanced_portfolio_analytics'),
   syncSubaccountTaxBuckets: () => invoke<number>('sync_subaccount_tax_buckets'),
+  optimizeTaxLotsSpecId: (ticker: string, sharesToSell: string, currentPrice: string) =>
+    invoke<any[]>('optimize_tax_lots_spec_id', { ticker, sharesToSell, currentPrice }),
+  generateRebalanceBasket: () => invoke<any[]>('generate_rebalance_basket'),
+  importBrokerage1099bLotsCsv: (accountId: string, csvText: string) =>
+    invoke<[number, number]>('import_brokerage_1099b_lots_csv', { accountId, csvText }),
+  optimizeMultiYearRothLadder: (
+    filingStatus: string,
+    baseMagi: number,
+    targetBracketCap: number,
+    traditionalIraBalance: number,
+    years: number,
+  ) => invoke<any[]>('optimize_multi_year_roth_ladder', { filingStatus, baseMagi, targetBracketCap, traditionalIraBalance, years }),
+  compareDebtVsInvest: (
+    debtName: string,
+    aprPct: number,
+    isTaxDeductibleMortgage: boolean,
+    marginalTaxRatePct: number,
+    expectedPortfolioReturnPct: number,
+    capGainsDragPct: number,
+  ) => invoke<any>('compare_debt_vs_invest', { debtName, aprPct, isTaxDeductibleMortgage, marginalTaxRatePct, expectedPortfolioReturnPct, capGainsDragPct }),
+  detectSubscriptionPriceHikes: () => invoke<[string, string, string][]>('detect_subscription_price_hikes'),
+  getLedgerImbalanceCount: () => invoke<number>('get_ledger_imbalance_count'),
   getEstateTrustProjections: () => invoke<any>('get_estate_trust_projections'),
   getEntityPnlSummary: (grossRevenue: string, deductibleExpenses: string) =>
     invoke<any>('get_entity_pnl_summary', { grossRevenue, deductibleExpenses }),

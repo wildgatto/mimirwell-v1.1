@@ -5025,7 +5025,6 @@ impl Database {
             .cloned()
             .collect();
 
-        let mut cat_totals: HashMap<String, Decimal> = HashMap::new();
         let mut total_assets = Decimal::ZERO;
         let mut total_liabilities = Decimal::ZERO;
         let mut liquid_assets = Decimal::ZERO;
@@ -5048,7 +5047,6 @@ impl Database {
                     } else if n.account.asset_category == "Investments" {
                         invested_assets += val;
                     }
-                    *cat_totals.entry(n.account.asset_category.clone()).or_insert(Decimal::ZERO) += val;
                 } else if n.account.account_type == AccountType::Liability {
                     total_liabilities += n.usd_rolled_up_balance.abs();
                 }
@@ -5062,10 +5060,42 @@ impl Database {
         let total_a_f = total_assets.to_f64().unwrap_or(1.0).max(1.0);
         let debt_to_asset_pct = ((total_liabilities.to_f64().unwrap_or(0.0) / total_a_f) * 1000.0).round() / 10.0;
 
-        let mut category_breakdown: Vec<CategoryBreakdown> = cat_totals
+        // Spending breakdown: only include Expense accounts for the current period (current month, falling back to 90d)
+        let month_start = Utc::now().date_naive().format("%Y-%m-01").to_string();
+        let cutoff_90_spend = (Utc::now().date_naive() - Duration::days(90)).format("%Y-%m-%d").to_string();
+        let collect_expense_splits = |since_date: &str| -> Result<HashMap<String, Decimal>> {
+            let mut totals: HashMap<String, Decimal> = HashMap::new();
+            let mut stmt = self.conn.prepare(
+                "SELECT a.name, a.currency, s.amount, t.date FROM splits s JOIN transactions t ON t.id = s.transaction_id JOIN accounts a ON a.id = s.account_id WHERE a.account_type = 'Expense' AND t.date >= ?1",
+            )?;
+            let rows = stmt.query_map(params![since_date], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for (name, cur, amt_s, dt) in rows.flatten() {
+                let raw = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+                if raw > Decimal::ZERO {
+                    let usd = self.convert_to_base_currency_on_date(raw, &cur, &dt);
+                    *totals.entry(name).or_insert(Decimal::ZERO) += usd;
+                }
+            }
+            Ok(totals)
+        };
+        let mut spend_totals = collect_expense_splits(&month_start)?;
+        if spend_totals.is_empty() {
+            spend_totals = collect_expense_splits(&cutoff_90_spend)?;
+        }
+        let total_spend: Decimal = spend_totals.values().copied().sum();
+        let total_spend_f = total_spend.to_f64().unwrap_or(1.0).max(1.0);
+        let mut category_breakdown: Vec<CategoryBreakdown> = spend_totals
             .into_iter()
+            .filter(|(_, amt)| *amt > Decimal::ZERO)
             .map(|(category, amount)| {
-                let pct = ((amount.to_f64().unwrap_or(0.0) / total_a_f) * 1000.0).round() / 10.0;
+                let pct = ((amount.to_f64().unwrap_or(0.0) / total_spend_f) * 1000.0).round() / 10.0;
                 CategoryBreakdown { category, amount: amount.round_dp(2), pct }
             })
             .collect();

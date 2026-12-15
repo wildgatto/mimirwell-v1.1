@@ -24,11 +24,13 @@ export function DonutChart({
   centerLabel,
   centerValue,
   fmtUsd,
+  onSliceClick,
 }: {
   slices: DonutSlice[];
   centerLabel?: string;
   centerValue?: string;
   fmtUsd: (n: number) => string;
+  onSliceClick?: (slice: DonutSlice) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const filtered = slices.filter((s) => s.value > 0);
@@ -87,6 +89,7 @@ export function DonutChart({
               style={{ cursor: 'pointer', transition: 'stroke-width 0.14s ease, opacity 0.14s ease', opacity: hoverIdx === null || hoverIdx === seg.idx ? 1 : 0.45 }}
               onMouseEnter={() => setHoverIdx(seg.idx)}
               onMouseLeave={() => setHoverIdx(null)}
+              onClick={() => onSliceClick?.(seg)}
             />
           ))}
         </svg>
@@ -111,6 +114,7 @@ export function DonutChart({
             key={seg.label}
             onMouseEnter={() => setHoverIdx(seg.idx)}
             onMouseLeave={() => setHoverIdx(null)}
+            onClick={() => onSliceClick?.(seg)}
             style={{
               display: 'flex',
               alignItems: 'center',

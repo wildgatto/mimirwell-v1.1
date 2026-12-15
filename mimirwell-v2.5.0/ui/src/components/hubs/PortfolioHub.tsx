@@ -27,6 +27,7 @@ import { TickerQuotesPanel } from '../TickerQuotesPanel';
 import { PortfolioRiskPanel } from '../PortfolioRiskPanel';
 import { AdvancedAnalyticsPanel } from '../AdvancedAnalyticsPanel';
 import { QsbsWashSalePanel } from '../QsbsWashSalePanel';
+import { SpecIdAnd1099bPanel, RebalanceBasketPanel } from '../V25EnginesPanel';
 import { PredictiveModelingPanel } from '../PredictiveModelingPanel';
 import { EquityCompPanel } from '../EquityCompPanel';
 import { PortfolioXRayPanel } from '../PortfolioXRayPanel';
@@ -1325,7 +1326,13 @@ export function PortfolioHub({
       {portTab === 'screener' && <PortfolioXRayPanel />}
       {portTab === 'screener' && <PredictiveModelingPanel />}
       {portTab === 'taxlots' && <AssetLocationAndAltsPanel />}
-      {portTab === 'taxlots' && <QsbsWashSalePanel />}
+      {portTab === 'taxlots' && (
+        <>
+          <QsbsWashSalePanel />
+          <SpecIdAnd1099bPanel />
+        </>
+      )}
+      {portTab === 'allocation' && <RebalanceBasketPanel />}
 
       <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </>

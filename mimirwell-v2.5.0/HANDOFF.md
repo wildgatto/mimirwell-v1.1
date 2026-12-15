@@ -4,6 +4,8 @@
 
 * **Status:** Created `mimirwell-v2.5.0/` from `v2.4.1/`, bumped workspace & Tauri version to `2.5.0`, updated root `AGENTS.md`, and completed deep-dive feature research.
 * **Completed in `v2.5.0`:**
+  * **Spending Breakdown Fix & Drill-Down:** Updated `Database::get_command_center_summary` in `crates/mimirwell-core/src/db.rs` so `category_breakdown` aggregates only `AccountType::Expense` splits for the current month (falling back to 90 days), rather than `AccountType::Asset` categories. Added `onSliceClick` to `DonutChart` (`ui/src/components/Charts.tsx`) and transaction drill-down in `ui/src/components/hubs/CommandCenterHub.tsx`.
+  * **Priority 2–5 Tauri & UI Wiring:** Re-exported `optimize_tax_lots_spec_id`, `SpecIdLotRecommendation`, `generate_rebalance_basket`, and `RebalanceLeg` in `crates/mimirwell-market/src/lib.rs`; exposed `optimize_tax_lots_spec_id`, `generate_rebalance_basket`, `import_brokerage_1099b_lots_csv`, `optimize_multi_year_roth_ladder`, `compare_debt_vs_invest`, `detect_subscription_price_hikes`, and `get_ledger_imbalance_count` in `src-tauri/src/lib.rs` and `ui/src/api.ts`; created `ui/src/components/V25EnginesPanel.tsx` and wired its panels into `PortfolioHub.tsx`, `RetirementTaxHub.tsx`, `GoalsDebtHub.tsx`, and `CashFlowHub.tsx`.
   * **Priority 4 & 5 — Multi-Year Tax/Debt, Subscription Detector, Headless CLI & Business/CRM Suite:**
     * Added `optimize_multi_year_roth_ladder` and `compare_debt_vs_invest` in `crates/mimirwell-planner/src/tax_alpha.rs`.
     * Added `detect_subscription_price_hikes` and `conn_query_imbalance_count` in `crates/mimirwell-core/src/db.rs`.
@@ -25,9 +27,9 @@
   * **Empower QFX Account Auto-Matching:** `ORG=GWRS` / `BROKERID=gwrs.com` -> `"Empower"` + last-4 alphanumeric masking in `io_ofx_csv.rs` and `accountMatch.ts`.
   * **Holdings UI & Tax-Bucket Inheritance:** Removed redundant `2. Security Positions` table from `HoldingsManagerPanel.tsx`; added `Database::resolve_top_level_tax_bucket` in `db.rs` so child accounts inherit `tax_bucket` from their top-level non-container parent account on `upsert_account`.
   * **v2.4.1 Section 4 Features:** Added `advanced_analytics.rs` (`AdvancedAnalyticsPanel.tsx`), `estate_trust.rs`, `entity_pnl.rs`, `predictive.rs` (`PredictiveModelingPanel.tsx`), and `qsbs.rs` (`QsbsWashSalePanel.tsx`).
-* **Verification:**
-  * `cargo test --workspace` passed with 0 failures (69 tests across `mimirwell-core`, `mimirwell-market`, `mimirwell-planner`, `mimirwell-property`, `mimirwell-business`, `mimirwell-ai`).
-  * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
+* **Verification (2026-12-15):**
+  * `cargo test --workspace` passed with 0 failures across all crates (`mimirwell-ai` 3, `mimirwell-business` 6, `mimirwell-core` 28 unit + 8 integration, `mimirwell-market` 9 unit + 3 e2e, `mimirwell-planner` 16, `mimirwell-property` 5 = **78 passed / 0 failed**).
+  * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly (`V25EnginesPanel` + all 8 hubs bundled).
   * Scoped `<PortfolioXRayPanel />` in `PortfolioHub.tsx` to `portTab === 'screener'` (Screener & AI Dossier).
   * Restored `tax_audit.rs`, `db.rs`, and `models.rs` from `v2.3.0` and repaired `lots.rs` (`req.action.clone()` + `find_tlh_candidates`) after a hung Open WebUI agent session corrupted them.
 * **Git state (2026-12-15):** branch `master`, working tree clean; remote `origin` = https://github.com/wildgatto/mimirwell-v1.1.git. Two local commits, not pushed this session:
@@ -127,8 +129,28 @@ Audit of `BusinessHub.tsx`, `business_db.rs`, and `mimirwell-business`: MimirWel
 * **Sales Tax Payable, Owner Draws & S-Corp Compensation:** Route `tax_amount` on paid invoices to a `Sales Tax Payable` liability account for quarterly remittance; track Owner Draws vs. S-Corp W-2 Reasonable Compensation; auto-calculate Profit-First / Quarterly Tax Reserve transfers.
 * **Client/Project Profitability & Business Cash Runway:** Per-client margin report (collected revenue minus tracked labor cost & direct expenses) and 90-day Business Cash Forecast combining AR expected collections + AP scheduled bills.
 
+### Priority 6 — High-Value Competitive Backlog (vs. Monarch, Kubera, Sharesight, ProjectionLab, Boldin & QBO)
+1. **True Time-Weighted (TWR) & Money-Weighted (IRR/XIRR) Portfolio Benchmarking (vs. Sharesight / Empower):**
+   * Compute cashflow-adjusted TWR and XIRR from ledger investment splits + `net_worth_snapshots` / `ticker_price_history`, plotted against `SPY` or a 60/40 benchmark across `1M / YTD / 1Y / 3Y / 5Y / All`.
+2. **ETF Look-Through Overlap & Expense-Ratio Fee Drag Analyzer (vs. Morningstar X-Ray / Kubera):**
+   * Store optional ETF constituent weights & expense ratios locally so `PortfolioXRayPanel` surfaces true underlying single-stock overlap (e.g., `VTI` + `QQQ` + direct `AAPL`) and 20-year compounded fee drag.
+3. **Dividend Calendar, DRIP Tracker & 12-Month Forward Income Forecast (vs. Sharesight / Snowball):**
+   * Track ex-div dates, payout cadence, and DRIP status per holding to project monthly passive dividend cashflow alongside Yield-on-Cost.
+4. **Interactive Lifetime Cash-Flow & Tax-Bracket Timeline + Historical Sequence-of-Returns (vs. ProjectionLab / Boldin):**
+   * Year-by-year age-to-95 stacked income/withdrawal/tax-bracket chart with milestone events (home purchase, sabbatical, SS start, RMD start), Guyton-Klinger guardrails, rolling historical cohort stress tests (1929/1966/1973/2000/2008), and **State Income Tax Relocation Arbitrage** (`CA/NY` vs. `FL/TX/WA`).
+5. **Direct-Indexing / TLH Replacement Pair Map & Cash-Sweep Rules (vs. Wealthfront / YNAB):**
+   * Built-in IRS-safe replacement ETF pairs (`VTI` ↔ `ITOT` ↔ `SCHB`, `VXUS` ↔ `IXUS`) inside `SpecIdAnd1099bPanel`, plus checking-buffer auto-sweep proposals (excess cash → T-bills / brokerage / high-APR debt).
+6. **Merchant Velocity, Period-over-Period Spend Explorer & Household Partner Settlement (vs. Copilot / Monarch):**
+   * Add MoM/YoY category velocity sparklines, merchant-level YTD rollups, one-off exclusion tags in `CashFlowHub`, and a Household Joint/Personal Split Settlement calculator.
+7. **Complete UI & Tauri CRUD Wiring for Existing `v2.5.0` SQLite Tables + Ledger Audit Trail (vs. QBO / Beancount):**
+   * Wire CRUD Tauri commands & UI for `entities`/`trust_models`/`qsbs_lots` (entity assignment on accounts/txns) and all 9 `biz_*` tables + `mimirwell-business::operations` (AP Bills, W-9/1099-NEC alerts, Time-Tracking → Draft Invoice, Mileage, CRM Interactions, Catalog, 90-day Business Cash Runway) in `BusinessHub.tsx` and `VaultHub.tsx`.
+   * Surface `get_ledger_imbalance_count()` in Command Center / Vault health checks, add an append-only Transaction Audit Log, and add Beancount/CSV archival export.
+
 ---
 
 ## 5. Next Actions
-* Start `v2.5.0` implementation with **Priority 1** (wire `EstateTrustPanel` in `VaultHub.tsx`, `EntityPnlPanel` in `BusinessHub.tsx`, add `sync_subaccount_tax_buckets` backfill, and hydrate `V23BacklogPanels.tsx` from live DB).
-* Proceed sequentially through Priorities 2–5 (including the Priority 5 Business & CRM Operations Suite), keeping `SUM(splits) == 0`, `rust_decimal::Decimal` for balances, generic/opt-in seed data, and 100% offline testability.
+* **Versioning & Sync:** When starting the next implementation batch, copy `mimirwell-v2.5.0/` to `mimirwell-v2.5.1/` (excluding `target/`, `ui/node_modules/`, `ui/dist/`), bump `Cargo.toml` + `src-tauri/tauri.conf.json` + root `AGENTS.md`, and sync handoff docs to `/home/greg/GoogleDrive/mimirwell/v2.5.1/`.
+* **Immediate Next Dev Focus:**
+  1. Wire CRUD Tauri commands & UI for `entities` / `trust_models` / `qsbs_lots` and the 9 `biz_*` Priority 5 Business/CRM Operations tables (`AP/1099-NEC`, `Projects/Time->Invoice`, `Mileage`, `CRM`, `Catalog`, `90d Runway`).
+  2. Build **Priority 6** high-leverage differentiators starting with **TWR/XIRR Benchmarking**, **Dividend Forecast**, and **Interactive Lifetime Timeline + Historical Sequence-of-Returns**.
+  3. Keep `SUM(splits) == 0`, `rust_decimal::Decimal` for balances, generic/opt-in seed data, and 100% offline testability.

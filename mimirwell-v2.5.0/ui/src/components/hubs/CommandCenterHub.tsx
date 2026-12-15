@@ -64,6 +64,28 @@ export function CommandCenterHub({
   const [scanBusy, setScanBusy] = useState(false);
   const [dismissedKeys, setDismissedKeys] = useState<Record<string, boolean>>({});
   const [dismissedCount, setDismissedCount] = useState(0);
+  const [drillCategory, setDrillCategory] = useState<string | null>(null);
+  const [drillTxns, setDrillTxns] = useState<any[]>([]);
+  const [drillLoading, setDrillLoading] = useState(false);
+
+  const drillIntoCategory = async (category: string) => {
+    if (drillCategory === category) {
+      setDrillCategory(null);
+      setDrillTxns([]);
+      return;
+    }
+    setDrillCategory(category);
+    setDrillLoading(true);
+    try {
+      const acctNode = tree.find((n) => n.account.account_type === 'Expense' && n.account.name === category);
+      const txns = await api.listTransactions(acctNode ? acctNode.account.id : null, true, acctNode ? '' : category);
+      setDrillTxns(txns.slice(0, 15));
+    } catch {
+      setDrillTxns([]);
+    } finally {
+      setDrillLoading(false);
+    }
+  };
 
   useEffect(() => {
     api.getNetWorthAttribution().then(setAttribution).catch(() => {});
@@ -507,13 +529,41 @@ export function CommandCenterHub({
 
           {summary.category_breakdown.length > 0 && (
             <div className="card" style={{ marginBottom: 0 }}>
-              <h2>Spending Breakdown (Current Period)</h2>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                <h2 style={{ margin: 0 }}>Spending Breakdown (Current Period)</h2>
+                {drillCategory && (
+                  <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => { setDrillCategory(null); setDrillTxns([]); }}>
+                    ← All Categories
+                  </button>
+                )}
+              </div>
               <DonutChart
                 slices={summary.category_breakdown.map((c) => ({ label: c.category, value: Number(c.amount) || 0 }))}
                 centerLabel="Total Spend"
                 centerValue={fmtUsd(summary.category_breakdown.reduce((acc, c) => acc + (Number(c.amount) || 0), 0))}
                 fmtUsd={(v) => fmtUsd(v)}
+                onSliceClick={(s) => void drillIntoCategory(s.label)}
               />
+              {drillCategory && (
+                <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+                    {drillCategory} — Recent Transactions {drillLoading ? '(Loading…)' : `(${drillTxns.length})`}
+                  </div>
+                  {!drillLoading && drillTxns.length === 0 && (
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>No transactions found for this category.</div>
+                  )}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 180, overflowY: 'auto' }}>
+                    {drillTxns.map((t) => (
+                      <div key={t.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, padding: '3px 6px', borderRadius: 4, background: 'var(--surface-2)' }}>
+                        <span>{t.date} · {t.payee || t.memo || 'Transaction'}</span>
+                        <span className="tabular" style={{ fontWeight: 600 }}>
+                          {fmtUsd(Math.abs(Number(t.splits?.[0]?.amount ?? 0)))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

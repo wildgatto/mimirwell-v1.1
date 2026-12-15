@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { DebtVsInvestPanel } from '../V25EnginesPanel';
 import {
   AccountTreeNode,
   api,
@@ -440,6 +441,7 @@ export function GoalsDebtHub({
 
       <Education529Panel notify={notify} />
       <FiTrackerPanel />
+      <DebtVsInvestPanel />
 
       <ConfirmDialog dialog={confirmDlg} onCancel={() => setConfirmDlg(null)} onConfirm={() => { void confirmDlg?.onConfirm(); }} />
     </>

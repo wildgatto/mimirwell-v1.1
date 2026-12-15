@@ -1,4 +1,5 @@
 import { EnvelopesAndReimbursementsPanel } from '../V23BacklogPanels';
+import { SubscriptionPriceHikePanel } from '../V25EnginesPanel';
 import React, { useEffect, useState } from 'react';
 import {
   Account,
@@ -1727,6 +1728,7 @@ export function CashFlowHub({
           loadRegister();
         }}
       />
+      <SubscriptionPriceHikePanel />
     </>
   );
 }

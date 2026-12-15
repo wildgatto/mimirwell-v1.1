@@ -1,4 +1,5 @@
 import { EstimatedTaxAndMagiPanel } from '../V23BacklogPanels';
+import { RothLadderOptimizerPanel } from '../V25EnginesPanel';
 import React, { useEffect, useState } from 'react';
 import {
   AnnualTaxSummary,
@@ -495,6 +496,7 @@ export function RetirementTaxHub({
         </div>
       )}
       <EstimatedTaxAndMagiPanel />
+      <RothLadderOptimizerPanel />
     </>
   );
 }

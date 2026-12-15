@@ -25,7 +25,10 @@ pub use analytics::{
 pub use asset_location::{
     optimize_asset_location, AssetLocationHolding, AssetLocationRecommendation, AssetLocationResult,
 };
-pub use lots::{find_tlh_candidates, simulate_pre_trade, PreTradeRequest, PreTradeSimulation, TlhCandidate};
+pub use lots::{
+    find_tlh_candidates, optimize_tax_lots_spec_id, simulate_pre_trade, PreTradeRequest,
+    PreTradeSimulation, SpecIdLotRecommendation, TlhCandidate,
+};
 pub use quotes::{compute_technicals_from_closes, fetch_single_quote, fetch_yahoo_chart_technicals, refresh_portfolio_quotes, refresh_portfolio_quotes_with_settings, ChartTechnicals, QuoteProvider};
 pub use risk::{
     compute_portfolio_risk_analysis, CorrelationMatrix, DrawdownStressTest, GeographyExposure,
@@ -33,6 +36,7 @@ pub use risk::{
 };
 pub use screener::{run_quantitative_screener, ScreenerWeights};
 pub use xray::{
+    generate_rebalance_basket, RebalanceLeg,
     compute_portfolio_xray, compute_portfolio_xray_from_db, PortfolioXRayResult, RebalanceOrder,
     TreemapHolding,
 };

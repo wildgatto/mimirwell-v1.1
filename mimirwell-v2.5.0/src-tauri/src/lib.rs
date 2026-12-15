@@ -1000,6 +1000,85 @@ fn sync_subaccount_tax_buckets(state: State<AppState>) -> Result<usize, String> 
 }
 
 #[tauri::command]
+fn optimize_tax_lots_spec_id(
+    state: State<AppState>,
+    ticker: String,
+    shares_to_sell: String,
+    current_price: String,
+) -> Result<Vec<mimirwell_market::SpecIdLotRecommendation>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let shares = Decimal::from_str(shares_to_sell.trim()).unwrap_or(Decimal::ZERO);
+    let price = Decimal::from_str(current_price.trim()).unwrap_or(Decimal::ZERO);
+    mimirwell_market::optimize_tax_lots_spec_id(&db, &ticker, shares, price).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn generate_rebalance_basket(state: State<AppState>) -> Result<Vec<mimirwell_market::RebalanceLeg>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    mimirwell_market::generate_rebalance_basket(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_brokerage_1099b_lots_csv(
+    state: State<AppState>,
+    account_id: String,
+    csv_text: String,
+) -> Result<(usize, usize), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    mimirwell_core::io_ofx_csv::import_brokerage_1099b_lots_csv(&db, &account_id, &csv_text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn optimize_multi_year_roth_ladder(
+    filing_status: String,
+    base_magi: f64,
+    target_bracket_cap: f64,
+    traditional_ira_balance: f64,
+    years: u32,
+) -> Result<Vec<mimirwell_planner::tax_alpha::RothLadderYearPlan>, String> {
+    Ok(mimirwell_planner::tax_alpha::optimize_multi_year_roth_ladder(
+        &filing_status,
+        base_magi,
+        target_bracket_cap,
+        traditional_ira_balance,
+        years,
+    ))
+}
+
+#[tauri::command]
+fn compare_debt_vs_invest(
+    debt_name: String,
+    apr_pct: f64,
+    is_tax_deductible_mortgage: bool,
+    marginal_tax_rate_pct: f64,
+    expected_portfolio_return_pct: f64,
+    cap_gains_drag_pct: f64,
+) -> Result<mimirwell_planner::tax_alpha::DebtVsInvestResult, String> {
+    Ok(mimirwell_planner::tax_alpha::compare_debt_vs_invest(
+        &debt_name,
+        apr_pct,
+        is_tax_deductible_mortgage,
+        marginal_tax_rate_pct,
+        expected_portfolio_return_pct,
+        cap_gains_drag_pct,
+    ))
+}
+
+#[tauri::command]
+fn detect_subscription_price_hikes(state: State<AppState>) -> Result<Vec<(String, String, String)>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let rows = db.detect_subscription_price_hikes().map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|(p, prev, cur)| (p, prev.to_string(), cur.to_string())).collect())
+}
+
+#[tauri::command]
+fn get_ledger_imbalance_count(state: State<AppState>) -> Result<i64, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.conn_query_imbalance_count().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_estate_trust_projections(state: State<AppState>) -> Result<mimirwell_planner::EstateTrustSummary, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     mimirwell_planner::compute_estate_trust_summary(&db)
@@ -3606,7 +3685,7 @@ pub fn run() {
             list_spending_watchlists, upsert_spending_watchlist, delete_spending_watchlist,
             upsert_goal, delete_goal, list_debt_items, upsert_debt_item, delete_debt_item,
             forecast_cashflow,
-            list_holdings, sync_subaccount_tax_buckets, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
+            list_holdings, sync_subaccount_tax_buckets, optimize_tax_lots_spec_id, generate_rebalance_basket, import_brokerage_1099b_lots_csv, optimize_multi_year_roth_ladder, compare_debt_vs_invest, detect_subscription_price_hikes, get_ledger_imbalance_count, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
             list_goals, compare_debts, run_screener, list_screener_results,
             generate_ai_thesis, ask_ai, find_tlh_opportunities, upsert_allocation_target, delete_allocation_target, simulate_trade, commit_trade, record_investment_trade,
             run_retirement, run_historical_backtest, compare_retirement_scenarios,
