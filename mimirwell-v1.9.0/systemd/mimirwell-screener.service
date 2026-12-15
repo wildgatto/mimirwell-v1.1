@@ -1,6 +1,0 @@
-[Unit]
-Description=MimirWell Nightly Live Quotes, SimpleFIN Sync & Stock Screener
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/mimirwell-cli --update-quotes --provider yahoo --run-screener
