@@ -6,6 +6,7 @@
 * **Verification:**
   * `cargo test --workspace` passed with 0 failures (all 70 tests across `mimirwell-core`, `mimirwell-market`, `mimirwell-planner`, `mimirwell-property`, `mimirwell-business`, `mimirwell-ai`).
   * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
+  * Scoped `<PortfolioXRayPanel />` in `PortfolioHub.tsx` to `portTab === 'screener'` (Screener & AI Dossier).
 
 ---
 

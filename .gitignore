@@ -55,3 +55,4 @@ Thumbs.db
 # ui framework symlink committed by mistake - never track
 u*/node_modules
 node_modules
+build_log.txt
