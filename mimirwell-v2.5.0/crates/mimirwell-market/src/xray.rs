@@ -201,6 +201,60 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebalanceLeg {
+    pub symbol: String,
+    pub action: String,
+    pub amount_usd: f64,
+    pub tax_bucket: String,
+    pub wash_sale_conflict: bool,
+    pub wash_sale_reason: Option<String>,
+}
+
+/// Convert PortfolioXRay drift targets into a multi-leg rebalance basket validated against WashSaleEngine.
+pub fn generate_rebalance_basket(db: &Database) -> mimirwell_core::Result<Vec<RebalanceLeg>> {
+    let xray = compute_portfolio_xray_from_db(db)?;
+    let lots = db.list_tax_lots()?;
+    let disposals = db.list_lot_disposals(None)?;
+
+    let mut history = Vec::new();
+    for l in &lots {
+        history.push(crate::wash_sale::UnifiedTrade::from_lot(l));
+    }
+    for d in &disposals {
+        history.push(crate::wash_sale::UnifiedTrade::from_disposal(d));
+    }
+    let ws_engine = crate::wash_sale::WashSaleEngine::new(30);
+
+    let mut legs = Vec::new();
+    for ord in xray.rebalance_orders {
+        let mut wash_sale_conflict = false;
+        let mut wash_sale_reason = None;
+        if ord.action.eq_ignore_ascii_case("SELL") {
+            let proposed = crate::wash_sale::UnifiedTrade {
+                id: format!("rebal-{}", ord.symbol),
+                ticker: ord.symbol.clone(),
+                is_buy: false,
+                timestamp: chrono::Utc::now(),
+                realized_gain: rust_decimal::Decimal::from_f64_retain(-ord.estimated_tax_impact.abs()).unwrap_or(rust_decimal::Decimal::ZERO),
+            };
+            if let Some(ws) = ws_engine.evaluate_proposed_sale(&proposed, &history) {
+                wash_sale_conflict = true;
+                wash_sale_reason = Some(format!("Potential wash sale on {} (loss: {})", ws.ticker, ws.loss_amount));
+            }
+        }
+        legs.push(RebalanceLeg {
+            symbol: ord.symbol,
+            action: ord.action,
+            amount_usd: ord.amount,
+            tax_bucket: ord.tax_bucket,
+            wash_sale_conflict,
+            wash_sale_reason,
+        });
+    }
+    Ok(legs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -302,6 +302,21 @@ export const HoldingsManagerPanel: React.FC<Props> = ({
             <button className="btn btn-sm" onClick={expandAll}>Expand All</button>
             <button className="btn btn-sm" onClick={collapseAll}>Collapse All</button>
             <button
+              className="btn btn-sm"
+              title="Backfill tax_bucket on existing sub-accounts from their top-level parent account"
+              onClick={async () => {
+                try {
+                  const n = await api.syncSubaccountTaxBuckets();
+                  await onRefresh();
+                  notify(n > 0 ? `Synced tax bucket on ${n} sub-account(s).` : 'All sub-account tax buckets are already synced.');
+                } catch (e) {
+                  notify(`${e}`);
+                }
+              }}
+            >
+              Sync Tax Buckets
+            </button>
+            <button
               className="btn btn-sm btn-primary"
               onClick={async () => {
                 try {

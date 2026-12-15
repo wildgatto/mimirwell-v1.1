@@ -2014,6 +2014,97 @@ pub fn commit_statement_import(
     db.commit_statement_decisions_batch(target_account_id, offset_account_id, decisions)
 }
 
+/// Parse Fidelity/Schwab 1099-B or unrealized/realized cost-basis lot CSV into `tax_lots` and `lot_disposals`.
+/// Returns `(open_lots_imported, disposals_imported)`.
+pub fn import_brokerage_1099b_lots_csv(
+    db: &Database,
+    account_id: &str,
+    csv_text: &str,
+) -> Result<(usize, usize)> {
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(csv_text.as_bytes());
+    let headers = rdr
+        .headers()?
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+
+    let find_col = |names: &[&str]| -> Option<usize> {
+        headers.iter().position(|h| names.iter().any(|n| h.contains(n)))
+    };
+
+    let parse_dec = |s: &str| -> Option<Decimal> {
+        s.replace(['$', ',', ' '], "").parse::<Decimal>().ok()
+    };
+
+    let sym_idx = find_col(&["symbol", "ticker"]).unwrap_or(0);
+    let acq_idx = find_col(&["acquired", "purchase date"]);
+    let sold_idx = find_col(&["sold", "disposal", "close date"]);
+    let qty_idx = find_col(&["quantity", "shares", "qty"]);
+    let basis_idx = find_col(&["cost basis", "cost_basis", "basis"]);
+    let proc_idx = find_col(&["proceeds", "sale amount"]);
+
+    let mut lots_count = 0usize;
+    let mut disp_count = 0usize;
+
+    for rec in rdr.records() {
+        let rec = match rec {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let ticker = rec.get(sym_idx).unwrap_or("").trim().to_ascii_uppercase();
+        if ticker.is_empty() {
+            continue;
+        }
+        let acquired_date = acq_idx
+            .and_then(|i| rec.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "2025-01-01".to_string());
+        let sold_date = sold_idx
+            .and_then(|i| rec.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let shares = qty_idx
+            .and_then(|i| rec.get(i))
+            .and_then(parse_dec)
+            .unwrap_or(Decimal::ONE)
+            .abs();
+        let cost_basis = basis_idx
+            .and_then(|i| rec.get(i))
+            .and_then(parse_dec)
+            .unwrap_or(Decimal::ZERO)
+            .abs();
+        let proceeds = proc_idx
+            .and_then(|i| rec.get(i))
+            .and_then(parse_dec)
+            .unwrap_or(Decimal::ZERO);
+
+        let basis_ps = if shares > Decimal::ZERO {
+            (cost_basis / shares).round_dp(4)
+        } else {
+            Decimal::ZERO
+        };
+
+        db.add_tax_lot(account_id, &ticker, &acquired_date, shares, basis_ps)?;
+
+        if sold_date.is_empty() {
+            lots_count += 1;
+        } else {
+            let sale_ps = if shares > Decimal::ZERO {
+                (proceeds / shares).round_dp(4)
+            } else {
+                Decimal::ZERO
+            };
+            let _ = db.dispose_tax_lots(account_id, &ticker, &sold_date, sale_ps, shares, "FIFO", None);
+            disp_count += 1;
+        }
+    }
+    Ok((lots_count, disp_count))
+}
+
 #[cfg(test)]
 mod csv_import_tests {
     use super::*;

@@ -139,6 +139,84 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RothLadderYearPlan {
+    pub year_offset: u32,
+    pub base_magi: f64,
+    pub recommended_conversion: f64,
+    pub post_conversion_magi: f64,
+    pub target_bracket_cap: f64,
+    pub irmaa_cliff_headroom: f64,
+}
+
+/// Project optimal multi-year Roth conversions up to target bracket cap without breaching IRMAA Tier 1.
+pub fn optimize_multi_year_roth_ladder(
+    filing_status: &str,
+    base_magi: f64,
+    target_bracket_cap: f64,
+    traditional_ira_balance: f64,
+    years: u32,
+) -> Vec<RothLadderYearPlan> {
+    let irmaa_t1 = if filing_status.eq_ignore_ascii_case("mfj") { 212_000.0 } else { 106_000.0 };
+    let ceiling = target_bracket_cap.min(irmaa_t1);
+    let mut remaining_ira = traditional_ira_balance.max(0.0);
+    let mut out = Vec::new();
+    for y in 0..years {
+        let headroom = (ceiling - base_magi).max(0.0);
+        let conv = headroom.min(remaining_ira);
+        remaining_ira -= conv;
+        let post_magi = base_magi + conv;
+        out.push(RothLadderYearPlan {
+            year_offset: y + 1,
+            base_magi,
+            recommended_conversion: (conv * 100.0).round() / 100.0,
+            post_conversion_magi: (post_magi * 100.0).round() / 100.0,
+            target_bracket_cap,
+            irmaa_cliff_headroom: ((irmaa_t1 - post_magi).max(0.0) * 100.0).round() / 100.0,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebtVsInvestResult {
+    pub debt_name: String,
+    pub effective_debt_apr_pct: f64,
+    pub after_tax_invest_return_pct: f64,
+    pub recommendation: String,
+    pub annual_spread_pct: f64,
+}
+
+/// Compare extra principal paydown against after-tax expected portfolio return.
+pub fn compare_debt_vs_invest(
+    debt_name: &str,
+    apr_pct: f64,
+    is_tax_deductible_mortgage: bool,
+    marginal_tax_rate_pct: f64,
+    expected_portfolio_return_pct: f64,
+    cap_gains_drag_pct: f64,
+) -> DebtVsInvestResult {
+    let effective_debt = if is_tax_deductible_mortgage {
+        apr_pct * (1.0 - (marginal_tax_rate_pct / 100.0).clamp(0.0, 0.5))
+    } else {
+        apr_pct
+    };
+    let after_tax_invest = expected_portfolio_return_pct * (1.0 - (cap_gains_drag_pct / 100.0).clamp(0.0, 0.4));
+    let spread = ((after_tax_invest - effective_debt) * 100.0).round() / 100.0;
+    let recommendation = if effective_debt >= after_tax_invest {
+        "Pay Down Debt".to_string()
+    } else {
+        "Invest Excess Cash".to_string()
+    };
+    DebtVsInvestResult {
+        debt_name: debt_name.to_string(),
+        effective_debt_apr_pct: (effective_debt * 100.0).round() / 100.0,
+        after_tax_invest_return_pct: (after_tax_invest * 100.0).round() / 100.0,
+        recommendation,
+        annual_spread_pct: spread,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

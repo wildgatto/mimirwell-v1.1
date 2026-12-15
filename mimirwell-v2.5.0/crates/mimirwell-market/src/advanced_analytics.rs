@@ -62,6 +62,62 @@ fn asset_correlation(a_class: &str, a_sector: &str, b_class: &str, b_sector: &st
     }
 }
 
+fn empirical_pearson_correlation(db: &Database, sym_a: &str, sym_b: &str) -> Option<f64> {
+    let hist_a = db.list_ticker_price_history(sym_a, 120).ok()?;
+    let hist_b = db.list_ticker_price_history(sym_b, 120).ok()?;
+    if hist_a.len() < 30 || hist_b.len() < 30 {
+        return None;
+    }
+    let map_a: std::collections::HashMap<String, f64> = hist_a
+        .iter()
+        .filter_map(|p| p.price.to_string().parse::<f64>().ok().map(|v| (p.as_of_date.clone(), v)))
+        .collect();
+    let pairs: Vec<(f64, f64)> = hist_b
+        .iter()
+        .filter_map(|p| {
+            let vb = p.price.to_string().parse::<f64>().ok()?;
+            let va = *map_a.get(&p.as_of_date)?;
+            Some((p.as_of_date.clone(), va, vb))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(_, va, vb)| (va, vb))
+        .collect();
+    if pairs.len() < 20 {
+        return None;
+    }
+    // Compute simple returns from consecutive aligned closes
+    let mut rets_a = Vec::with_capacity(pairs.len() - 1);
+    let mut rets_b = Vec::with_capacity(pairs.len() - 1);
+    for w in pairs.windows(2) {
+        if w[0].0 > 0.0 && w[0].1 > 0.0 {
+            rets_a.push((w[1].0 - w[0].0) / w[0].0);
+            rets_b.push((w[1].1 - w[0].1) / w[0].1);
+        }
+    }
+    let n = rets_a.len() as f64;
+    if n < 10.0 {
+        return None;
+    }
+    let mean_a = rets_a.iter().sum::<f64>() / n;
+    let mean_b = rets_b.iter().sum::<f64>() / n;
+    let mut cov = 0.0;
+    let mut var_a = 0.0;
+    let mut var_b = 0.0;
+    for (ra, rb) in rets_a.iter().zip(rets_b.iter()) {
+        let da = ra - mean_a;
+        let db_v = rb - mean_b;
+        cov += da * db_v;
+        var_a += da * da;
+        var_b += db_v * db_v;
+    }
+    let denom = (var_a * var_b).sqrt();
+    if denom <= 1e-12 {
+        return None;
+    }
+    Some((cov / denom).clamp(-1.0, 1.0))
+}
+
 pub fn compute_advanced_portfolio_analytics(db: &Database) -> Result<AdvancedPortfolioAnalytics, String> {
     let holdings = db.list_holdings().map_err(|e| e.to_string())?;
 
@@ -139,6 +195,8 @@ pub fn compute_advanced_portfolio_analytics(db: &Database) -> Result<AdvancedPor
         for b in &correlation_assets {
             let corr = if a == b {
                 1.0
+            } else if let Some(emp) = empirical_pearson_correlation(db, a, b) {
+                (emp * 100.0).round() / 100.0
             } else {
                 let (ac, as_) = &unique_assets[a];
                 let (bc, bs) = &unique_assets[b];

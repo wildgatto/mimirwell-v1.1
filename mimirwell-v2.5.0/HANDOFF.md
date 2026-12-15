@@ -4,6 +4,20 @@
 
 * **Status:** Created `mimirwell-v2.5.0/` from `v2.4.1/`, bumped workspace & Tauri version to `2.5.0`, updated root `AGENTS.md`, and completed deep-dive feature research.
 * **Completed in `v2.5.0`:**
+  * **Priority 4 & 5 — Multi-Year Tax/Debt, Subscription Detector, Headless CLI & Business/CRM Suite:**
+    * Added `optimize_multi_year_roth_ladder` and `compare_debt_vs_invest` in `crates/mimirwell-planner/src/tax_alpha.rs`.
+    * Added `detect_subscription_price_hikes` and `conn_query_imbalance_count` in `crates/mimirwell-core/src/db.rs`.
+    * Added `--tlh-report`, `--wash-check`, `--tax-reserve`, and `--verify-ledger` flags to `crates/mimirwell-cli/src/main.rs`.
+    * Added Business & CRM Operations SQLite tables (`biz_vendors`, `biz_bills`, `biz_bill_payments`, `biz_projects`, `biz_time_entries`, `biz_mileage_logs`, `biz_contacts`, `biz_interactions`, `biz_catalog_items`) in `db.rs` and `crates/mimirwell-business/src/operations.rs` (`evaluate_1099_nec_alerts`, `compute_90d_business_cash_runway`, `compute_catalog_gross_margin`).
+  * **Priority 2 & 3 — SQLite Persistence, Empirical Correlation, Tax-Lot SpecID, Rebalance Basket & 1099-B CSV:**
+    * Added `entities`, `trust_models`, `qsbs_lots` tables and `entity_id` columns on `accounts`, `transactions`, `holdings` in `crates/mimirwell-core/src/db.rs`.
+    * Upgraded `crates/mimirwell-market/src/advanced_analytics.rs` with `empirical_pearson_correlation` from `ticker_price_history` when ≥ 30 daily closes exist (falling back to offline heuristics when sparse).
+    * Added `optimize_tax_lots_spec_id` (`crates/mimirwell-market/src/lots.rs`) and `generate_rebalance_basket` (`crates/mimirwell-market/src/xray.rs`) with `WashSaleEngine::evaluate_proposed_sale` validation.
+    * Added `import_brokerage_1099b_lots_csv` in `crates/mimirwell-core/src/io_ofx_csv.rs` for Fidelity/Schwab cost-basis & 1099-B CSVs.
+  * **Priority 1 — UI Completion & Live Ledger Hydration:**
+    * Created `ui/src/components/EstateTrustPanel.tsx` and wired it into `VaultHub.tsx`; created `ui/src/components/EntityPnlPanel.tsx` and wired it into `BusinessHub.tsx`.
+    * Added `Database::sync_subaccount_tax_buckets` in `crates/mimirwell-core/src/db.rs`, exposed `sync_subaccount_tax_buckets` in `src-tauri/src/lib.rs` and `ui/src/api.ts`, and added the **Sync Tax Buckets** button in `HoldingsManagerPanel.tsx`.
+    * Hydrated `EstimatedTaxAndMagiPanel` and `AssetLocationAndAltsPanel` in `ui/src/components/V23BacklogPanels.tsx` from live `api.getAnnualTaxSummary(2025)` and `api.listHoldings()`.
   * **Portfolio Hub Panel Wiring:** Wired `PredictiveModelingPanel` (on `screener` tab) and `QsbsWashSalePanel` (on `taxlots` tab) into `ui/src/components/hubs/PortfolioHub.tsx`.
   * **Deep-Dive Codebase Audit & Roadmap:** Audited all 7 hubs (`CommandCenterHub`, `CashFlowHub`, `PortfolioHub`, `PropertyHub`, `BusinessHub`, `GoalsDebtHub`, `RetirementTaxHub`, `VaultHub`) and all 7 Rust crates (`core`, `market`, `planner`, `property`, `business`, `ai`, `cli`) to document unwired gaps and high-value next features in Section 4.
 * **Carried over from `v2.4.1`:**

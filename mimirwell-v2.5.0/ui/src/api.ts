@@ -1277,6 +1277,7 @@ export const api = {
   listHoldings: () => invoke<Holding[]>('list_holdings'),
   getPortfolioAnalytics: () => invoke<PortfolioAnalytics>('get_portfolio_analytics'),
   getAdvancedPortfolioAnalytics: () => invoke<any>('get_advanced_portfolio_analytics'),
+  syncSubaccountTaxBuckets: () => invoke<number>('sync_subaccount_tax_buckets'),
   getEstateTrustProjections: () => invoke<any>('get_estate_trust_projections'),
   getEntityPnlSummary: (grossRevenue: string, deductibleExpenses: string) =>
     invoke<any>('get_entity_pnl_summary', { grossRevenue, deductibleExpenses }),

@@ -1,4 +1,5 @@
 pub mod entity_pnl;
+pub mod operations;
 pub mod solo_retirement;
 pub use entity_pnl::{compute_entity_pnl_summary, EntityPnlSummary, EntityWorkspaceRow};
 pub use solo_retirement::{analyze_solo_business_bridge, SoloBusinessInput, SoloBusinessResult};

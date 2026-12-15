@@ -994,6 +994,12 @@ fn get_advanced_portfolio_analytics(state: State<AppState>) -> Result<mimirwell_
 }
 
 #[tauri::command]
+fn sync_subaccount_tax_buckets(state: State<AppState>) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.sync_subaccount_tax_buckets().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_estate_trust_projections(state: State<AppState>) -> Result<mimirwell_planner::EstateTrustSummary, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     mimirwell_planner::compute_estate_trust_summary(&db)
@@ -3600,7 +3606,7 @@ pub fn run() {
             list_spending_watchlists, upsert_spending_watchlist, delete_spending_watchlist,
             upsert_goal, delete_goal, list_debt_items, upsert_debt_item, delete_debt_item,
             forecast_cashflow,
-            list_holdings, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
+            list_holdings, sync_subaccount_tax_buckets, get_portfolio_analytics, get_advanced_portfolio_analytics, get_estate_trust_projections, get_entity_pnl_summary, run_monte_carlo_and_what_if, get_qsbs_and_wash_sale_summary, list_watchlist, add_watchlist_item, delete_watchlist_item, detect_anomalies, dismiss_action_alert, clear_dismissed_action_alerts, list_dismissed_action_alerts,
             list_goals, compare_debts, run_screener, list_screener_results,
             generate_ai_thesis, ask_ai, find_tlh_opportunities, upsert_allocation_target, delete_allocation_target, simulate_trade, commit_trade, record_investment_trade,
             run_retirement, run_historical_backtest, compare_retirement_scenarios,

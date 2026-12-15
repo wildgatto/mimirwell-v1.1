@@ -1146,8 +1146,114 @@ impl Database {
                 active INTEGER NOT NULL DEFAULT 1,
                 last_run_at TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS entities (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT 'personal',
+                ein_masked TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS trust_models (
+                id TEXT PRIMARY KEY,
+                trust_name TEXT NOT NULL,
+                trust_type TEXT NOT NULL DEFAULT 'revocable',
+                initial_principal TEXT NOT NULL DEFAULT '0',
+                annual_distribution_pct REAL NOT NULL DEFAULT 4.0,
+                grantor TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS qsbs_lots (
+                id TEXT PRIMARY KEY,
+                issuer TEXT NOT NULL,
+                acquired_date TEXT NOT NULL,
+                cost_basis TEXT NOT NULL DEFAULT '0',
+                shares TEXT NOT NULL DEFAULT '0',
+                is_c_corp INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS biz_vendors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                tin_masked TEXT NOT NULL DEFAULT '',
+                w9_on_file INTEGER NOT NULL DEFAULT 0,
+                is_1099_eligible INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS biz_bills (
+                id TEXT PRIMARY KEY,
+                vendor_id TEXT NOT NULL,
+                bill_number TEXT NOT NULL DEFAULT '',
+                issue_date TEXT NOT NULL,
+                due_date TEXT NOT NULL,
+                amount TEXT NOT NULL DEFAULT '0',
+                paid_amount TEXT NOT NULL DEFAULT '0',
+                status TEXT NOT NULL DEFAULT 'unpaid',
+                category TEXT NOT NULL DEFAULT 'Contractor'
+            );
+            CREATE TABLE IF NOT EXISTS biz_bill_payments (
+                id TEXT PRIMARY KEY,
+                bill_id TEXT NOT NULL,
+                payment_date TEXT NOT NULL,
+                amount TEXT NOT NULL DEFAULT '0',
+                method TEXT NOT NULL DEFAULT 'ACH'
+            );
+            CREATE TABLE IF NOT EXISTS biz_projects (
+                id TEXT PRIMARY KEY,
+                customer_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                billing_type TEXT NOT NULL DEFAULT 'hourly',
+                hourly_rate TEXT NOT NULL DEFAULT '0',
+                retainer_budget TEXT NOT NULL DEFAULT '0',
+                status TEXT NOT NULL DEFAULT 'active'
+            );
+            CREATE TABLE IF NOT EXISTS biz_time_entries (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                entry_date TEXT NOT NULL,
+                hours REAL NOT NULL DEFAULT 0.0,
+                billable INTEGER NOT NULL DEFAULT 1,
+                invoiced INTEGER NOT NULL DEFAULT 0,
+                description TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS biz_mileage_logs (
+                id TEXT PRIMARY KEY,
+                trip_date TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                miles REAL NOT NULL DEFAULT 0.0,
+                rate_per_mile TEXT NOT NULL DEFAULT '0.70'
+            );
+            CREATE TABLE IF NOT EXISTS biz_contacts (
+                id TEXT PRIMARY KEY,
+                customer_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS biz_interactions (
+                id TEXT PRIMARY KEY,
+                customer_id TEXT NOT NULL,
+                contact_id TEXT NOT NULL DEFAULT '',
+                channel TEXT NOT NULL DEFAULT 'email',
+                summary TEXT NOT NULL,
+                follow_up_date TEXT NOT NULL DEFAULT '',
+                completed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS biz_catalog_items (
+                id TEXT PRIMARY KEY,
+                sku TEXT NOT NULL,
+                name TEXT NOT NULL,
+                unit_price TEXT NOT NULL DEFAULT '0',
+                cogs TEXT NOT NULL DEFAULT '0',
+                taxable INTEGER NOT NULL DEFAULT 1,
+                stock_qty REAL NOT NULL DEFAULT 0.0
+            );
             ",
         )?;
+        let _ = self.conn.execute("ALTER TABLE accounts ADD COLUMN entity_id TEXT DEFAULT NULL", []);
+        let _ = self.conn.execute("ALTER TABLE transactions ADD COLUMN entity_id TEXT DEFAULT NULL", []);
+        let _ = self.conn.execute("ALTER TABLE holdings ADD COLUMN entity_id TEXT DEFAULT NULL", []);
         // Default FX rates
         let _ = self.conn.execute("INSERT OR IGNORE INTO fx_rates (currency, usd_rate) VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066)", []);
         self.run_migrations(prior_version)?;
@@ -1253,6 +1359,80 @@ impl Database {
             }
         }
         Ok(top_bucket)
+    }
+
+    /// Backfill `tax_bucket` on all existing sub-accounts from their top-level non-container parent.
+    pub fn sync_subaccount_tax_buckets(&self) -> Result<usize> {
+        let accounts = self.list_accounts()?;
+        let mut updated = 0usize;
+        for acct in &accounts {
+            if let Some(ref pid) = acct.parent_id {
+                if let Some(inherited) = self.resolve_top_level_tax_bucket(pid)? {
+                    if inherited != acct.tax_bucket {
+                        self.conn.execute(
+                            "UPDATE accounts SET tax_bucket = ?1 WHERE id = ?2",
+                            params![inherited.as_str(), acct.id],
+                        )?;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Scan `recurring_bills` vs recent `transactions` by normalized payee to flag silent price hikes.
+    pub fn detect_subscription_price_hikes(&self) -> Result<Vec<(String, Decimal, Decimal)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT LOWER(TRIM(name)), CAST(amount AS REAL) FROM recurring_bills WHERE active = 1",
+        )?;
+        let bills: Vec<(String, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut alerts = Vec::new();
+        for (payee, expected_amt) in bills {
+            if expected_amt <= 0.0 {
+                continue;
+            }
+            let latest: Option<f64> = self
+                .conn
+                .query_row(
+                    "SELECT ABS(CAST(s.amount AS REAL))
+                     FROM splits s
+                     JOIN transactions t ON t.id = s.transaction_id
+                     WHERE LOWER(TRIM(t.payee)) = ?1
+                     ORDER BY t.posted_date DESC LIMIT 1",
+                    params![payee],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(actual) = latest {
+                if actual > expected_amt * 1.05 {
+                    alerts.push((
+                        payee,
+                        Decimal::from_f64_retain(expected_amt).unwrap_or(Decimal::ZERO).round_dp(2),
+                        Decimal::from_f64_retain(actual).unwrap_or(Decimal::ZERO).round_dp(2),
+                    ));
+                }
+            }
+        }
+        Ok(alerts)
+    }
+
+    /// Count transactions whose splits do not sum to zero (SUM(splits) != 0).
+    pub fn conn_query_imbalance_count(&self) -> Result<i64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT transaction_id, SUM(CAST(amount AS REAL)) AS total
+                FROM splits
+                GROUP BY transaction_id
+                HAVING ABS(total) > 0.005
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
     }
 
     pub fn upsert_account(&self, acct: &Account) -> Result<()> {
@@ -3898,6 +4078,7 @@ impl Database {
         Ok(updated)
     }
 
+
     pub fn bulk_normalize_payees(&self, tx_ids: &[String], new_payee: &str) -> Result<usize> {
         let clean = new_payee.trim();
         if clean.is_empty() {
@@ -3912,6 +4093,7 @@ impl Database {
         }
         Ok(updated)
     }
+
 
     pub fn bulk_recategorize_transactions(
         &self,
@@ -3961,6 +4143,7 @@ impl Database {
         }
         Ok(updated)
     }
+
 
     pub fn apply_smart_rules(&self, only_needs_review: bool) -> Result<(usize, usize)> {
         let rules = self.list_smart_rules()?;
@@ -8455,6 +8638,7 @@ impl Database {
         }
         Ok(updated)
     }
+
 
     pub fn refresh_fx_rates_online(&self) -> Result<usize> {
         let rates = Self::fetch_fx_rates_online()?;

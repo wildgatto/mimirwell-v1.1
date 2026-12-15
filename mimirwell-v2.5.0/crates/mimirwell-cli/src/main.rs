@@ -34,6 +34,14 @@ struct Args {
     backup_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 14)]
     keep_backups: usize,
+    #[arg(long)]
+    tlh_report: bool,
+    #[arg(long)]
+    wash_check: bool,
+    #[arg(long)]
+    tax_reserve: bool,
+    #[arg(long)]
+    verify_ledger: bool,
 }
 
 fn default_db_path() -> PathBuf {
@@ -119,5 +127,40 @@ fn main() {
         let _ = db.record_daily_net_worth_snapshot();
         let dest = db.backup_to_directory(dir, args.keep_backups).expect("Backup failed");
         println!("[mimirwell-cli] Atomic backup written to {}", dest.display());
+    }
+
+    if args.tlh_report {
+        let cands = mimirwell_market::lots::find_tlh_candidates(&db).unwrap_or_default();
+        println!("[mimirwell-cli] TLH Candidates: {}", cands.len());
+        for c in cands {
+            println!("  {} | loss={} | est_savings={} | wash_conflict={}", c.ticker, c.unrealized_loss, c.est_tax_savings, c.wash_sale_conflict);
+        }
+    }
+
+    if args.wash_check {
+        let lots = db.list_tax_lots().unwrap_or_default();
+        let disposals = db.list_lot_disposals(None).unwrap_or_default();
+        let mut trades = Vec::new();
+        for l in &lots {
+            trades.push(mimirwell_market::wash_sale::UnifiedTrade::from_lot(l));
+        }
+        for d in &disposals {
+            trades.push(mimirwell_market::wash_sale::UnifiedTrade::from_disposal(d));
+        }
+        let ws = mimirwell_market::WashSaleEngine::new(30).detect_wash_sales(&trades);
+        println!("[mimirwell-cli] Wash-Sale Conflicts Detected: {}", ws.len());
+    }
+
+    if args.tax_reserve {
+        let summary = db.get_annual_tax_summary(2025).ok();
+        println!("[mimirwell-cli] 2025 Tax Summary Available: {}", summary.is_some());
+    }
+
+    if args.verify_ledger {
+        let imbalance: i64 = db.conn_query_imbalance_count().unwrap_or(0);
+        println!("[mimirwell-cli] Ledger Integrity Audit (imbalanced_tx_count={})", imbalance);
+        if imbalance > 0 {
+            std::process::exit(2);
+        }
     }
 }

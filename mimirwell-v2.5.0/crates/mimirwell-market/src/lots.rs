@@ -329,3 +329,101 @@ pub fn find_tlh_candidates(db: &Database) -> Result<Vec<TlhCandidate>> {
     out.sort_by(|a, b| a.unrealized_loss.cmp(&b.unrealized_loss));
     Ok(out)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecIdLotRecommendation {
+    pub lot_id: String,
+    pub ticker: String,
+    pub acquired_date: String,
+    pub shares_available: Decimal,
+    pub shares_to_sell: Decimal,
+    pub cost_basis_per_share: Decimal,
+    pub est_gain_loss: Decimal,
+    pub is_long_term: bool,
+    pub priority_bucket: String,
+    pub wash_sale_conflict: bool,
+}
+
+/// Rank candidate tax lots for a partial sale: Loss -> Long-Term Gain -> Short-Term Gain (HIFO/MinTax).
+pub fn optimize_tax_lots_spec_id(
+    db: &Database,
+    ticker: &str,
+    shares_to_sell: Decimal,
+    current_price: Decimal,
+) -> Result<Vec<SpecIdLotRecommendation>> {
+    let sym = ticker.trim().to_ascii_uppercase();
+    let lots = db.list_tax_lots()?;
+    let disposals = db.list_lot_disposals(None)?;
+
+    let mut history = Vec::new();
+    for lot in &lots {
+        history.push(UnifiedTrade::from_lot(lot));
+    }
+    for disp in &disposals {
+        history.push(UnifiedTrade::from_disposal(disp));
+    }
+    let ws_engine = WashSaleEngine::new(30);
+
+    let mut candidates: Vec<_> = lots
+        .into_iter()
+        .filter(|l| l.ticker.trim().eq_ignore_ascii_case(&sym) && l.remaining_shares > Decimal::ZERO)
+        .map(|l| {
+            let basis_ps = l.cost_basis_per_share;
+            let gain_ps = current_price - basis_ps;
+            let bucket_rank = if gain_ps < Decimal::ZERO {
+                0
+            } else if l.is_long_term {
+                1
+            } else {
+                2
+            };
+            (bucket_rank, std::cmp::Reverse(basis_ps), l)
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut remaining = shares_to_sell.max(Decimal::ZERO);
+    let mut out = Vec::new();
+    for (bucket_rank, _, l) in candidates {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let sell_qty = l.remaining_shares.min(remaining);
+        remaining -= sell_qty;
+        let est_gain_loss = ((current_price - l.cost_basis_per_share) * sell_qty).round_dp(2);
+        let priority_bucket = match bucket_rank {
+            0 => "1_loss_harvest",
+            1 => "2_long_term_gain",
+            _ => "3_short_term_gain",
+        }
+        .to_string();
+
+        let wash_sale_conflict = if est_gain_loss < Decimal::ZERO {
+            let proposed = UnifiedTrade {
+                id: format!("specid-{}", l.id),
+                ticker: sym.clone(),
+                is_buy: false,
+                timestamp: Utc::now(),
+                realized_gain: est_gain_loss,
+            };
+            ws_engine.evaluate_proposed_sale(&proposed, &history).is_some()
+        } else {
+            false
+        };
+
+        out.push(SpecIdLotRecommendation {
+            lot_id: l.id,
+            ticker: sym.clone(),
+            acquired_date: l.acquired_date,
+            shares_available: l.remaining_shares,
+            shares_to_sell: sell_qty,
+            cost_basis_per_share: l.cost_basis_per_share,
+            est_gain_loss,
+            is_long_term: l.is_long_term,
+            priority_bucket,
+            wash_sale_conflict,
+        });
+    }
+    Ok(out)
+}

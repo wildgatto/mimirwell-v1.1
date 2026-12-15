@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { v23Api, fmtUsd } from '../api';
+import { api, v23Api, fmtUsd } from '../api';
 
 export function EstimatedTaxAndMagiPanel() {
   const [estRes, setEstRes] = useState<any>(null);
@@ -12,6 +12,12 @@ export function EstimatedTaxAndMagiPanel() {
   const [magi, setMagi] = useState(230000);
 
   const runAll = async () => {
+    const taxSummary = await api.getAnnualTaxSummary(2025).catch(() => null);
+    const ledgerWages = Number((taxSummary as any)?.w2_wages ?? (taxSummary as any)?.ordinary_income ?? 0);
+    const ledgerDivs = Number((taxSummary as any)?.dividends ?? 0);
+    const ledgerInt = Number((taxSummary as any)?.interest ?? 0);
+    const ledgerCapGains = Number((taxSummary as any)?.net_capital_gains ?? 0);
+
     const [e, m, a] = await Promise.all([
       v23Api.analyzeEstimatedTax({
         tax_year: 2026,
@@ -42,14 +48,14 @@ export function EstimatedTaxAndMagiPanel() {
         form_1040_net_cap_gains: -3000,
         form_1040_agi: 182700,
         form_1040_total_tax: 26500,
-        ledger_wages: 180000,
-        ledger_dividends: 4500,
-        ledger_interest: 1200,
-        ledger_net_cap_gains: -3000,
-        capital_loss_carryforward: 6000,
+        ledger_wages: ledgerWages,
+        ledger_dividends: ledgerDivs,
+        ledger_interest: ledgerInt,
+        ledger_net_cap_gains: ledgerCapGains,
+        capital_loss_carryforward: 0,
         charitable_carryforward: 0,
         passive_loss_carryforward: 0,
-        archive_notes: '2025 1040 Archived',
+        archive_notes: taxSummary ? 'Live 2025 Ledger Summary' : 'No 2025 Ledger Data',
       }),
     ]);
     setEstRes(e);
@@ -88,12 +94,25 @@ export function AssetLocationAndAltsPanel() {
   const [wheelRes, setWheelRes] = useState<any>(null);
 
   const runAll = async () => {
+    const [holdings, taxLots] = await Promise.all([
+      api.listHoldings().catch(() => []),
+      api.listTaxLots().catch(() => []),
+    ]);
+    const liveLocations = (holdings || [])
+      .filter((h: any) => Number(h.market_value) > 0)
+      .slice(0, 25)
+      .map((h: any) => ({
+        symbol: h.symbol || 'CASH',
+        asset_class: h.asset_class || 'us_equity_index',
+        bucket: h.tax_bucket || 'taxable',
+        market_value: Number(h.market_value) || 0,
+      }));
+    const locationInputs = liveLocations.length > 0
+      ? liveLocations
+      : [{ symbol: 'CASH', asset_class: 'cash', bucket: 'taxable', market_value: 0 }];
+
     const [l, a, w] = await Promise.all([
-      v23Api.optimizeAssetLocation([
-        { symbol: 'VNQ', asset_class: 'reit', bucket: 'taxable', market_value: 45000 },
-        { symbol: 'VTI', asset_class: 'us_equity_index', bucket: 'taxable', market_value: 220000 },
-        { symbol: 'QQQ', asset_class: 'high_growth', bucket: 'tax_free', market_value: 110000 },
-      ]),
+      v23Api.optimizeAssetLocation(locationInputs),
       v23Api.analyzeAlternativeAssets([
         { name: 'Growth PE Fund IV', asset_type: 'pe', commitment: 100000, called_capital: 65000, distributions: 20000, current_nav: 78000, k1_status: 'pending' },
       ]),

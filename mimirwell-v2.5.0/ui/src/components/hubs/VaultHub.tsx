@@ -26,6 +26,7 @@ import { SearchableAccountCombobox } from '../SearchableAccountCombobox';
 import { StatementImportModal } from '../StatementImportModal';
 import { StatementReconcileModal } from '../StatementReconcileModal';
 import { BeneficiaryEstatePanel } from '../BeneficiaryEstatePanel';
+import { EstateTrustPanel } from '../EstateTrustPanel';
 import { HsaVaultPanel } from '../HsaVaultPanel';
 import { autoMatchTargetAccount } from '../../utils/accountMatch';
 import { Hub } from './CommandCenterHub';
@@ -1513,6 +1514,7 @@ export function VaultHub({
       {(vaultSection === 'all' || vaultSection === 'estate') && (
         <>
           <BeneficiaryEstatePanel notify={notify} />
+          <EstateTrustPanel />
           <HsaVaultPanel notify={notify} />
         </>
       )}
