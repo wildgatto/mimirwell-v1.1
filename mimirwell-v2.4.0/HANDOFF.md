@@ -8,6 +8,10 @@
   * `npm --prefix ui run build` (`tsc && vite build`) compiled cleanly.
   * Scoped `<PortfolioXRayPanel />` in `PortfolioHub.tsx` to `portTab === 'screener'` (Screener & AI Dossier).
   * Restored `tax_audit.rs`, `db.rs`, and `models.rs` from `v2.3.0` and repaired `lots.rs` (`req.action.clone()` + `find_tlh_candidates`) after a hung Open WebUI agent session corrupted them.
+* **Git state (2026-12-15):** branch `master`, working tree clean; remote `origin` = https://github.com/wildgatto/mimirwell-v1.1.git. Two local commits, not pushed this session:
+  * `9a4bd06` v2.4.0: fix wash-sale parser panics, add e2e coverage, document simulate_trade chain — first commit of the full v2.4.0 tree (138 files, +68,757); the `ui/node_modules` symlink was untracked (`git rm --cached`) and ignored via amend in the same commit.
+  * `a67b14a` Track root AGENTS.md + v2.3.0 HANDOFF updates; ignore build logs — adds root `AGENTS.md`, `mimirwell-v2.3.0/HANDOFF.md`, plus `.gitignore` rules (bare `node_modules`, `build_log.txt`).
+* **Ignore hygiene:** trailing-slash gitignore patterns (`node_modules/`) never match a symlink, which is how it got tracked; a bare `node_modules` rule was required. Redundant duplicates remain in `.gitignore` — harmless, keep at least the bare rule. The on-disk symlink (`ui/node_modules -> ../mimirwell-v2.2.0/ui/node_modules`) still works for local builds.
 
 ---
 
@@ -99,3 +103,5 @@
 ## 5. Next Actions
 * DONE 2026-12-15: wash-sale/TLH edit plan (Section 2 steps 1-4) executed and verified — `cargo test --workspace` = 72 passed / 0 failed vs the 69 baseline; clippy exits 0. Remaining decision: wire `evaluate_proposed_sale` into production + Tauri exposure if this pair is promoted beyond simulation.
 * Then proceed with remaining v2.4.0 backlog Priority items once the pair is merged and registered end-to-end (engine -> lots.rs -> Tauri command @3573 list).
+* REPO STATE 2026-12-15: `master` clean at `a67b14a`; local commits `9a4bd06` + `a67b14a` above prior history, NOT pushed — verify with `git status -sb` and push if desired.
+* REMAINING WORK: (1) decide wiring for `WashSaleEngine::evaluate_proposed_sale` (`crates/mimirwell-market/src/wash_sale.rs` @~108) — exposed but no production caller; options: internal call site in the lots.rs/TaxHub flow, or new Tauri command registered alongside the invoke-handler list (~lib.rs:3573). (2) Remaining v2.4.0 Section-4 backlog priorities once the wash-sale/TLH pair is promoted end-to-end (engine -> lots.rs -> Tauri command).
