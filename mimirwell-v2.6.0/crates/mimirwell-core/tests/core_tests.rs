@@ -593,7 +593,7 @@ fn v190_dismiss_alerts_schedule_e_and_ar_aging_work_offline() {
 
 #[test]
 fn v200_positions_reconcile_and_backlog_features_work_offline() {
-    let mut db = Database::open_in_memory().unwrap();
+    let db = Database::open_in_memory().unwrap();
     db.seed_demo_data().unwrap();
 
     // 1. Positions Reconcile (Fidelity-style CSV with SPAXX**, -- values, CUSIP, disclaimers)

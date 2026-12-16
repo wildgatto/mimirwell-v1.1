@@ -1920,6 +1920,27 @@ impl Database {
                         let _ = tx.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id]);
                         continue;
                     }
+                    // v2.6.0 (gap #1): DB-level double-entry guard for statement-import commits.
+                    // Reject any imported transaction whose splits do not balance: same-currency
+                    // rows must sum to exactly zero; cross-currency rows use the 0.05 base-amount
+                    // tolerance matching validate_split_currencies.
+                    {
+                        let tol = if target_cur.eq_ignore_ascii_case(&off_cur) { 1e-9 } else { 0.05 };
+                        let imbalance: f64 = tx.query_row(
+                            "SELECT COALESCE(SUM(CAST(base_amount AS REAL)), 0.0) FROM splits WHERE transaction_id = ?1",
+                            params![tx_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(f64::NAN);
+                        if !(imbalance.abs() <= tol) {
+                            failed += 1;
+                            if first_error.is_none() {
+                                first_error = Some(format!("Unbalanced double-entry transaction {}: split imbalance {} exceeds tolerance {}", tx_id, imbalance, tol));
+                            }
+                            let _ = tx.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id]);
+                            continue;
+                        }
+                    }
                     imported += 1;
                     imported_bill_checks.push((d.date.clone(), desc, d.amount));
                 }

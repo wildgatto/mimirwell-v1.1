@@ -56,3 +56,7 @@ Thumbs.db
 u*/node_modules
 node_modules
 build_log.txt
+
+# Python artifacts
+__pycache__/
+*.pyc

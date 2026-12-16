@@ -429,6 +429,7 @@ export default function App() {
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
+              data-testid={`nav-${item.id}`}
               className={`nav-btn ${hub === item.id ? 'active' : ''}`}
               title={item.label}
               aria-current={hub === item.id ? 'page' : undefined}
