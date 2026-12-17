@@ -1,5 +1,22 @@
 # MimirWell — Version `v2.6.0` Handoff & Context
 
+## 1. Automated Linux QA & Release E2E Pipeline (`chore/setup-qa-pipeline`)
+
+* **QA VM:** `qa-vm` (`greg@192.168.0.116`, Proxmox VMID `102`, Ubuntu 26.04) provisioned via `scripts/setup_qa_vm.sh` (`tauri-driver`, `WebKitWebDriver` / `webkitgtk-webdriver`, `xvfb-run`, `dbus-x11`, `sccache`, `nodejs` v22.22.1).
+* **Ollama Server:** `http://ai.home.fam-lee.net:11434` (`qwen3-vl:8b` for visual QA, `qwen2.5-coder:7b` for `aider` auto-fix).
+* **Pipeline Files:**
+  * `scripts/setup_qa_vm.sh` — idempotent QA VM provisioning script.
+  * `e2e/wdio.conf.js` & `e2e/specs/smoke.e2e.js` — WebdriverIO + `tauri-driver` headless E2E suite (`data-testid="nav-*"` added to primary nav in `ui/src/App.tsx`).
+  * `scripts/ai_review.py` — sends captured screenshots + `/tmp/e2e.log` to `qwen3-vl:8b` for strict JSON pass/fail review.
+  * `scripts/build_test_fix.sh` — local `MAX_RETRIES=3` build → E2E → Ollama visual QA → `aider` auto-fix loop on an isolated `ai-autofix/*` branch.
+  * `scripts/run_release_qa.sh` — one-command remote runner from `ai`: syncs the current release folder to `qa-vm`, runs `cargo test --workspace`, `npm --prefix ui run build`, `cargo build`, starts Vite (`:1420`) + `xvfb-run` + `wdio`, and runs `scripts/ai_review.py`.
+* **Running QA for Any New Release:**
+  ```bash
+  cd mimirwell-v<VERSION> && ./scripts/run_release_qa.sh 2>&1 | tee /tmp/qa_report.log
+  ```
+* **Feeding QA Results Back to an Agent:**
+  * Share `/tmp/qa_report.log` (which includes `cargo test`, `clippy`, `wdio` results, and `ai_review.py` JSON defects) with your coding agent. **Agents should automatically fix any QA issues, test failures, or visual defects reported in `/tmp/qa_report.log` and re-run `./scripts/run_release_qa.sh` to verify**, or run `./scripts/build_test_fix.sh` on `qa-vm` to auto-patch with `aider` (`MAX_RETRIES=3` on an isolated `ai-autofix/*` branch).
+
 ## 1a. Current State (`v2.5.4`, history below)
 
 * **Status:** Created `mimirwell-v2.5.4/` from `v2.5.3/`, bumped workspace & Tauri version to `2.5.4` (`Cargo.toml`, `src-tauri/tauri.conf.json`), and confirmed root `AGENTS.md` points to `mimirwell-v2.5.4/`.

@@ -1,9 +1,0 @@
-[package]
-name = "mimirwell-planner"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-mimirwell-core = { path = "../mimirwell-core" }
-rust_decimal = { workspace = true }
-serde.workspace = true

@@ -508,9 +508,9 @@ export function PropertyHub({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Header & Top Actions */}
-      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <div>
-          <h2 style={{ margin: 0 }}>Property, Rental &amp; Tangible Assets (v2.5.5)</h2>
+      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+          <h2 style={{ margin: 0, lineHeight: 1.2 }}>Property, Rental &amp; Tangible Assets (v2.5.5)</h2>
           <div className="muted" style={{ fontSize: 12 }}>
             Adjusted Cost Basis (CapEx Rollup) · Double-Entry Ledger Posting · Unified Schedule E · Live Pro Forma
           </div>
@@ -1003,8 +1003,8 @@ export function PropertyHub({
       {/* Unified Schedule E Tax Rollup */}
       {scheduleE && (
         <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <h3 style={{ margin: 0 }}>IRS Schedule E Summary ({scheduleE.year})</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 8 }}>
+            <h3 style={{ margin: 0, flex: '1 1 auto', minWidth: 0 }}>IRS Schedule E Summary ({scheduleE.year})</h3>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
                 <input

@@ -5,20 +5,26 @@ import pathlib
 import sys
 import requests
 
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://192.168.0.140:11434").rstrip("/")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://ai.home.fam-lee.net:11434").rstrip("/")
 OLLAMA_URL = f"{OLLAMA_HOST}/api/chat"
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen3-vl:8b")
 
 
 def inspect_screenshot(img_path: str, console_log: str) -> dict:
     b64_img = base64.b64encode(pathlib.Path(img_path).read_bytes()).decode()
+    error_lines = [
+        line for line in console_log.splitlines()
+        if any(tok in line for tok in ("ERROR", "FAILED", "Error:", "Exception", "panicked", "✖"))
+    ]
+    filtered_log = "\n".join(error_lines)[:3000] if error_lines else "(no runtime errors in log)"
     prompt = (
         "You are a strict Linux desktop QA engineer. Inspect this UI screenshot and "
-        "console log. Return ONLY valid JSON with keys: "
+        "filtered error log. Return ONLY valid JSON with keys: "
         '{"pass": bool, "visual_defects": [str], "functional_defects": [str], "fix_instructions": str}. '
         "Flag overlapping text, clipped buttons, off-screen drawers, broken alignment, "
-        "blank panels, or runtime errors.\n"
-        f"Console log:\n{console_log[:3000]}"
+        "blank panels, or actual runtime errors. If the error log says '(no runtime errors in log)' "
+        "and the screenshot shows no error banner, functional_defects must be [].\n"
+        f"Filtered error log:\n{filtered_log}"
     )
     resp = requests.post(
         OLLAMA_URL,
@@ -28,7 +34,7 @@ def inspect_screenshot(img_path: str, console_log: str) -> dict:
             "format": "json",
             "messages": [{"role": "user", "content": prompt, "images": [b64_img]}],
         },
-        timeout=120,
+        timeout=300,
     )
     resp.raise_for_status()
     return json.loads(resp.json()["message"]["content"])

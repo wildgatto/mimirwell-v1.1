@@ -1709,7 +1709,7 @@ export function CashFlowHub({
                 <button className={`btn ${compareMode === 'yoy' ? 'btn-primary' : ''}`} onClick={async () => { setCompareMode('yoy'); setCompareData(await api.getPeriodComparison('yoy')); }}>Year-over-Year</button>
               </div>
             </div>
-            {sankeyVelocity ? (
+            {sankeyVelocity && sankeyVelocity.categories.length > 0 ? (
               <table>
                 <thead>
                   <tr><th>Category (Click to Drill Down)</th><th>6M Velocity</th><th className="num">{sankeyVelocity.current_label}</th><th className="num">{sankeyVelocity.prior_label}</th><th className="num">Variance ($)</th><th className="num">Variance (%)</th></tr>
@@ -1727,7 +1727,7 @@ export function CashFlowHub({
                   ))}
                 </tbody>
               </table>
-            ) : compareData && (
+            ) : compareData && compareData.rows.length > 0 ? (
               <table>
                 <thead>
                   <tr><th>Category (Click to Drill Down)</th><th className="num">{compareData.current_label}</th><th className="num">{compareData.prior_label}</th><th className="num">Variance ($)</th><th className="num">Variance (%)</th></tr>
@@ -1744,6 +1744,8 @@ export function CashFlowHub({
                   ))}
                 </tbody>
               </table>
+            ) : (
+              <div className="empty-state"><p style={{ margin: 0 }}>No category spend data available for this period.</p></div>
             )}
           </div>
         </div>

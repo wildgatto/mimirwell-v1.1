@@ -232,7 +232,7 @@ export function SankeyFlowChart({
   const hubNodes = sankey.nodes.filter((n) => n.group === 'hub');
   const rightNodes = sankey.nodes.filter((n) => n.group !== 'income' && n.group !== 'hub');
 
-  if (sankey.nodes.length === 0) {
+  if (sankey.nodes.length === 0 || sankey.links.length === 0) {
     return <div className="empty-state"><p style={{ margin: 0 }}>No cash-flow movements in this window.</p></div>;
   }
 

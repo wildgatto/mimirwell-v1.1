@@ -2,7 +2,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let tauriDriver;
 
 export const config = {
@@ -14,7 +16,7 @@ export const config = {
     {
       maxInstances: 1,
       'tauri:options': {
-        application: path.resolve('../target/debug/mimirwell'),
+        application: path.resolve(__dirname, '../target/debug/mimirwell'),
       },
     },
   ],
@@ -25,7 +27,7 @@ export const config = {
     timeout: 60000,
   },
   onPrepare: () => {
-    fs.mkdirSync(path.resolve('./artifacts'), { recursive: true });
+    fs.mkdirSync(path.resolve(__dirname, './artifacts'), { recursive: true });
   },
   beforeSession: () => {
     tauriDriver = spawn(

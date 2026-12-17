@@ -929,10 +929,12 @@ export function VaultHub({
             {(vaultSection === 'all' || vaultSection === 'estate') && (
               <>
                 <h2>Estate &amp; Insurance Checklist + ICE Binder</h2>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <input placeholder="Document title (e.g., Will, Life Insurance Policy)" value={estateForm.title} onChange={(e) => setEstateForm({ ...estateForm, title: e.target.value })} style={{ flex: '2 1 260px', minWidth: 0 }} />
+                  <input placeholder="Category" value={estateForm.category} onChange={(e) => setEstateForm({ ...estateForm, category: e.target.value })} style={{ flex: '1 1 140px', width: undefined, maxWidth: 220, minWidth: 0 }} />
+                </div>
                 <div className="row" style={{ marginBottom: 10 }}>
-                  <input placeholder="Document title" value={estateForm.title} onChange={(e) => setEstateForm({ ...estateForm, title: e.target.value })} style={{ flex: 1 }} />
-                  <input placeholder="Category" value={estateForm.category} onChange={(e) => setEstateForm({ ...estateForm, category: e.target.value })} style={{ width: 130 }} />
-                  <input placeholder="Location" value={estateForm.location} onChange={(e) => setEstateForm({ ...estateForm, location: e.target.value })} style={{ flex: 1 }} />
+                  <input placeholder="Location (e.g., Safe deposit box)" value={estateForm.location} onChange={(e) => setEstateForm({ ...estateForm, location: e.target.value })} style={{ flex: '2 1 260px', minWidth: 0 }} />
                   <label style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <input type="checkbox" checked={estateForm.verified} onChange={(e) => setEstateForm({ ...estateForm, verified: e.target.checked })} /> Verified
                   </label>
@@ -1040,8 +1042,9 @@ export function VaultHub({
 
                 <div className="surface-tint" style={{ marginTop: 12, padding: 12 }}>
                   <strong style={{ fontSize: 13 }}>Authenticated Encrypted Backup (.mwbak — DB + Receipts Archive)</strong>
+                  <div className="muted" style={{ fontSize: 12 }}>Encryption passphrase (minimum 4 characters)</div>
                   <div className="row" style={{ marginTop: 8 }}>
-                    <input type="password" placeholder="Encryption passphrase (min 4 chars)" value={encBackupPass} onChange={(e) => setEncBackupPass(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
+                    <input type="password" placeholder="Enter encryption passphrase" value={encBackupPass} onChange={(e) => setEncBackupPass(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
                     <button
                       className="btn btn-primary"
                       onClick={async () => {
@@ -1083,14 +1086,14 @@ export function VaultHub({
                         });
                       }}
                     >
-                      Restore Encrypted (.mwbak)...
+                      Restore Encrypted Backup
                     </button>
                   </div>
                 </div>
 
                 <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: 'var(--bg-elevated)', border: '1px solid var(--border)' }}>
                   <strong style={{ fontSize: 13 }}>Household Multi-Device Sync &amp; Mobile Companion Snapshot</strong>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, marginBottom: 8 }}>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4, marginBottom: 8, whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.45 }}>
                     Sync an encrypted <code>.mwbak</code> snapshot via a shared folder (Google Drive / Syncthing / LAN) with automatic pre-sync safety backup, or export a read-only mobile HTML dashboard.
                   </div>
                   <div className="row" style={{ gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>

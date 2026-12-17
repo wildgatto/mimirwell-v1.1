@@ -130,14 +130,14 @@ export const ScreenerDossierPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="surface-tint" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12, padding: 8 }}>
-          <input value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="Ticker (e.g. MSFT)" style={{ width: 110 }} />
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Company Name" style={{ width: 140 }} />
-          <input value={sector} onChange={(e) => setSector(e.target.value)} placeholder="Sector" style={{ width: 110 }} />
-          <input type="number" step="0.01" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="Price" style={{ width: 80 }} title="Price ($)" />
-          <input type="number" step="0.1" value={forwardPe} onChange={(e) => setForwardPe(e.target.value)} placeholder="Fwd P/E" style={{ width: 70 }} title="Forward P/E" />
-          <input type="number" step="0.1" value={fcfYield} onChange={(e) => setFcfYield(e.target.value)} placeholder="FCF %" style={{ width: 65 }} title="FCF Yield %" />
-          <input type="number" step="0.1" value={divYield} onChange={(e) => setDivYield(e.target.value)} placeholder="Div %" style={{ width: 65 }} title="Dividend Yield %" />
+        <div className="surface-tint" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginBottom: 12, padding: 10 }}>
+          <input value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="Ticker (e.g. MSFT)" style={{ width: 120 }} />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Company Name" style={{ width: 150 }} />
+          <input value={sector} onChange={(e) => setSector(e.target.value)} placeholder="Sector" style={{ width: 115 }} />
+          <input type="number" step="0.01" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="Price" style={{ width: 90 }} title="Price ($)" />
+          <input type="number" step="0.1" value={forwardPe} onChange={(e) => setForwardPe(e.target.value)} placeholder="Fwd P/E" style={{ width: 85 }} title="Forward P/E" />
+          <input type="number" step="0.1" value={fcfYield} onChange={(e) => setFcfYield(e.target.value)} placeholder="FCF %" style={{ width: 85 }} title="FCF Yield %" />
+          <input type="number" step="0.1" value={divYield} onChange={(e) => setDivYield(e.target.value)} placeholder="Div %" style={{ width: 85 }} title="Dividend Yield %" />
           <button className="btn btn-sm btn-primary" onClick={handleAddStock}>+ Add Stock</button>
         </div>
 

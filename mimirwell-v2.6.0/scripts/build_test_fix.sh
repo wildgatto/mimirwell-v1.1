@@ -2,7 +2,7 @@
 set -euo pipefail
 
 MAX_RETRIES=3
-OLLAMA_HOST="${OLLAMA_HOST:-http://192.168.0.140:11434}"
+OLLAMA_HOST="${OLLAMA_HOST:-http://ai.home.fam-lee.net:11434}"
 CODER_MODEL="${CODER_MODEL:-ollama_chat/qwen2.5-coder:7b}"
 BRANCH="ai-autofix/$(date +%Y%m%d-%H%M%S)"
 TEST_DATA_DIR=$(mktemp -d)

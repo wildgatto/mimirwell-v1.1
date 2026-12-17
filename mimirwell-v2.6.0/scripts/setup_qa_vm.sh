@@ -10,10 +10,14 @@ echo "=== Provisioning Proxmox Linux QA VM ==="
 if command -v apt-get >/dev/null 2>&1; then
   echo "[1/4] Installing Ubuntu/Debian system packages..."
   sudo apt-get update
+  WEBKIT_DRIVER_PKG="webkitgtk-webdriver"
+  if ! apt-cache show "$WEBKIT_DRIVER_PKG" >/dev/null 2>&1; then
+    WEBKIT_DRIVER_PKG="webkit2gtk-driver"
+  fi
   sudo apt-get install -y \
     build-essential curl wget file libssl-dev libgtk-3-dev \
     libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
-    webkit2gtk-driver xvfb dbus-x11 sccache python3-requests qemu-guest-agent
+    "$WEBKIT_DRIVER_PKG" xvfb dbus-x11 sccache python3-requests qemu-guest-agent
 elif command -v dnf >/dev/null 2>&1; then
   echo "[1/4] Installing Fedora system packages..."
   sudo dnf install -y \

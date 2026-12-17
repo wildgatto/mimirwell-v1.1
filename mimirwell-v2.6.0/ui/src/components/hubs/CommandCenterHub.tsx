@@ -568,8 +568,8 @@ export function CommandCenterHub({
           )}
 
           <div className="card" style={{ marginBottom: 0 }}>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-              <h2 style={{ margin: 0 }}>Mimir CFO Wealth Assistant</h2>
+            <div className="row" style={{ alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 8 }}>
+              <h2 style={{ margin: 0, lineHeight: 1.2 }}>Mimir CFO Wealth Assistant</h2>
               {aiMessages.length > 0 && (
                 <button className="btn" onClick={() => setAiMessages([])}>Clear</button>
               )}
@@ -589,7 +589,7 @@ export function CommandCenterHub({
             <div className="row">
               <input
                 aria-label="Ask Mimir CFO Wealth Assistant"
-                placeholder="Ask about spending, budgets, tax lots, TLH, net worth, or IRMAA..."
+                placeholder="Ask about spending, budgets, tax lots…"
                 value={aiQuestion}
                 onChange={(e) => setAiQuestion(e.target.value)}
                 onKeyDown={(e) => {
