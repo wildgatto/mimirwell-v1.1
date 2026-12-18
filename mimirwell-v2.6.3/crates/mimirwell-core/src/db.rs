@@ -5430,10 +5430,14 @@ impl Database {
         }
         std::fs::create_dir_all(receipts_dir)?;
         let f = std::fs::File::open(src_tgz)?;
-        let mut gz = flate2::read::GzDecoder::new(f);
-        let mut buf = Vec::new();
+        const MAX_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
         use std::io::Read;
+        let mut gz = flate2::read::GzDecoder::new(f).take(MAX_UNCOMPRESSED_BYTES + 1);
+        let mut buf = Vec::new();
         gz.read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_UNCOMPRESSED_BYTES {
+            return Err(LedgerError::InvalidInput("Receipts archive exceeds 256 MiB safety limit.".into()));
+        }
         let mut pos = 0usize;
         let mut count = 0usize;
         while pos + 512 <= buf.len() {
@@ -5820,10 +5824,14 @@ impl Database {
             return Err(LedgerError::InvalidInput("Wrong passphrase or corrupted encrypted backup.".into()));
         }
         let compressed = Self::xor_ctr_stream(&enc_key, ct);
+        const MAX_BACKUP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
         use std::io::Read;
-        let mut gz = flate2::read::GzDecoder::new(&compressed[..]);
+        let mut gz = flate2::read::GzDecoder::new(&compressed[..]).take(MAX_BACKUP_UNCOMPRESSED_BYTES + 1);
         let mut payload = Vec::new();
         gz.read_to_end(&mut payload)?;
+        if payload.len() as u64 > MAX_BACKUP_UNCOMPRESSED_BYTES {
+            return Err(LedgerError::InvalidInput("Encrypted backup payload exceeds 512 MiB safety limit.".into()));
+        }
 
         let (raw_db, receipts_tgz): (&[u8], &[u8]) = if is_v2 {
             if payload.len() < 8 {

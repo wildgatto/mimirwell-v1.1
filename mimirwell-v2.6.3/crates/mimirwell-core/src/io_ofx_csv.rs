@@ -1922,7 +1922,7 @@ fn extract_pdf_text_pure_rust(bytes: &[u8]) -> String {
 fn parse_pdf_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
     let mut pdf_cmd = std::process::Command::new("pdftotext");
     crate::configure_background_command(&mut pdf_cmd);
-    let text = match pdf_cmd.arg("-layout").arg(path).arg("-").output() {
+    let text = match pdf_cmd.arg("-layout").arg("--").arg(path).arg("-").output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
         _ => {
             let bytes = std::fs::read(path)?;

@@ -33,6 +33,45 @@ fn scrub_url_credentials(msg: &str) -> String {
     out
 }
 
+fn validate_simplefin_host(authority: &str) -> Result<()> {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Err(LedgerError::SimpleFin(
+            "Refusing local/loopback SimpleFIN host.".into(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let disallowed = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if disallowed {
+            return Err(LedgerError::SimpleFin(
+                "Refusing private, loopback, or link-local SimpleFIN IP address.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn split_basic_auth_https_url(access_url: &str) -> Result<(String, Option<String>)> {
     let trimmed = access_url.trim().trim_end_matches('/');
     if !trimmed.starts_with("https://") {
@@ -44,6 +83,7 @@ fn split_basic_auth_https_url(access_url: &str) -> Result<(String, Option<String
     let slash_idx = after.find('/').unwrap_or(after.len());
     let authority = &after[..slash_idx];
     let path_tail = &after[slash_idx..];
+    validate_simplefin_host(authority)?;
     if let Some(at) = authority.find('@') {
         let creds = &authority[..at];
         let host = &authority[at + 1..];
@@ -67,6 +107,9 @@ pub fn claim_setup_token(setup_token: &str) -> Result<String> {
             "Refusing non-HTTPS SimpleFIN claim URL.".into(),
         ));
     }
+    let claim_after = &claim_url[8..];
+    let claim_auth = &claim_after[..claim_after.find('/').unwrap_or(claim_after.len())];
+    validate_simplefin_host(claim_auth)?;
     let resp = ureq::post(&claim_url)
         .timeout(Duration::from_secs(20))
         .set("Content-Length", "0")

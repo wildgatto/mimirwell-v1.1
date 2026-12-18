@@ -2544,17 +2544,19 @@ fn extract_receipt_blocking(
     cfg: &mimirwell_core::AiConfig,
 ) -> mimirwell_ai::ExtractedReceipt {
     let ext = src_read.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (hint, img_pair): (String, Option<(Vec<u8>, &'static str)>) = if ext == "pdf" {
+    let (hint, img_pair): (String, Option<(Vec<u8>, &'static str)>) = if !src_read.is_file() {
+        (String::new(), None)
+    } else if ext == "pdf" {
         let mut cmd = std::process::Command::new("pdftotext");
         mimirwell_core::configure_background_command(&mut cmd);
-        let txt = cmd.arg(src_read).arg("-").output().ok()
+        let txt = cmd.arg("--").arg(src_read).arg("-").output().ok()
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
         (txt, None)
     } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
         let mut cmd = std::process::Command::new("tesseract");
         mimirwell_core::configure_background_command(&mut cmd);
-        let ocr_txt = cmd.arg(src_read).arg("stdout").output().ok()
+        let ocr_txt = cmd.arg("--").arg(src_read).arg("stdout").output().ok()
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
         let mime = match ext.as_str() {

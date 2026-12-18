@@ -98,10 +98,14 @@ pub fn import_gnucash_file(
         let mut bytes = Vec::new();
         let mut f = File::open(path)?;
         f.read_to_end(&mut bytes)?;
+        const MAX_GNUCASH_XML_BYTES: u64 = 256 * 1024 * 1024;
         let xml = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            let mut dec = GzDecoder::new(&bytes[..]);
+            let mut dec = GzDecoder::new(&bytes[..]).take(MAX_GNUCASH_XML_BYTES + 1);
             let mut out = String::new();
             dec.read_to_string(&mut out)?;
+            if out.len() as u64 > MAX_GNUCASH_XML_BYTES {
+                return Err(LedgerError::InvalidInput("GnuCash XML exceeds 256 MiB safety limit.".into()));
+            }
             out
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
