@@ -1,6 +1,17 @@
-# MimirWell — Version `v2.6.3` Handoff & Context
+# MimirWell — Version `v2.6.4` Handoff & Context
 
-## 0. `v2.6.3` Release State (2026-12-17)
+## 0. `v2.6.4` Release State (2026-12-18)
+
+* **Security & Hygiene Completed (on top of `v2.6.3`):**
+  * Enforced `require_unlocked(&state)?;` across all 173 remaining stateful Tauri IPC commands (`0` stateful unguarded commands left).
+  * Capped `GzDecoder` decompression sizes (256 MiB receipts/GnuCash, 512 MiB encrypted backup).
+  * Added `--` CLI argument separator and `is_file()` checks for `pdftotext` / `tesseract`.
+  * Added `validate_simplefin_host()` SSRF check rejecting loopback/private/link-local/unspecified hosts.
+  * Scrubbed personal paths, usernames, LAN IPs, and internal hostnames to env-var defaults (`QA_HOST`, `OLLAMA_HOST`, `GDRIVE_MOUNT`).
+  * Activated root `.github/workflows/build.yml` for `mimirwell-v2.6.3` with `npm --prefix ui test` and removed archived `v2.6.0`/`v2.6.1` folders.
+* **Remaining Architectural Items:** See root `ROADMAP.md` (audited crypto crate migration + SQLCipher vs. OS FDE decision + `mimirwell-core` `f64` boundary audit).
+
+## 0b. `v2.6.3` Baseline (2026-12-17)
 
 * **Status:** Created `mimirwell-v2.6.3/` from `mimirwell-v2.6.1/`, bumped workspace & Tauri version to `2.6.3` (`Cargo.toml`, `src-tauri/tauri.conf.json`), and updated root `AGENTS.md` to point to `mimirwell-v2.6.3/`.
 * **Branch Audit (`chore/setup-qa-pipeline`):** Verified that the two unmerged commits on `chore/setup-qa-pipeline` (`57ef16d` for `db.rs` `Decimal` dashboard/runway math and `b3f543e` for `mimirwell-planner/src/lib.rs` `Decimal` amortization math) are already present in `v2.6.1`/`v2.6.3`.

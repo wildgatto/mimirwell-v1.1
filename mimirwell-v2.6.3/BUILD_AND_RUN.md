@@ -1,4 +1,4 @@
-# MimirWell v2.6.3 (Tauri 2 Wealth OS) — Build & Verification Guide
+# MimirWell v2.6.4 (Tauri 2 Wealth OS) — Build & Verification Guide
 
 ## 1. Architecture
 * **8-Crate Rust Workspace** (`mimirwell-core`, `mimirwell-market`, `mimirwell-planner`, `mimirwell-property`, `mimirwell-business`, `mimirwell-ai`, `mimirwell-cli`, `src-tauri`) + **React 19 / TypeScript / Vite** desktop frontend.

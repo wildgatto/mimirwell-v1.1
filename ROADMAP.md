@@ -4,7 +4,7 @@ Tracking remediation items identified during the `mimirwell-v2.6.3/` audit (2026
 
 ## P0 — High Severity Security
 
-- [ ] **Enforce vault lock on all Tauri IPC commands (213 of 402 unguarded)**
+- [x] **Enforce vault lock on all Tauri IPC commands (213 of 402 unguarded)**
   - **Where:** `mimirwell-v2.6.3/src-tauri/src/lib.rs`, `property_phase2_commands.rs`, `property_phase3_commands.rs`
   - **Issue:** Commands such as `upsert_account`, `list_holdings`, `get_portfolio_analytics`, `list_budgets`, `list_recurring_bills`, `forecast_cashflow`, `import_csv_mapped`, `bulk_recategorize_transactions`, `reconcile_splits`, and `extract_receipt_preview` run even when `vault_unlocked` is `false`.
   - **Action:** Introduce a central wrapper helper (e.g., `with_unlocked_db(&state, |db| ...)`) and require it on every command except explicit pre-unlock endpoints (`is_vault_locked`, `unlock_vault`, etc.). Add an automated test or lint asserting coverage.
@@ -21,21 +21,21 @@ Tracking remediation items identified during the `mimirwell-v2.6.3/` audit (2026
 
 ## P1 — Medium Severity Security
 
-- [ ] **Cap Gzip decompression size (`GzDecoder` OOM / zip-bomb protection)**
+- [x] **Cap Gzip decompression size (`GzDecoder` OOM / zip-bomb protection)**
   - **Where:** `mimirwell-v2.6.3/crates/mimirwell-core/src/db.rs` (`unpack_receipts_tar_gz`, `restore_encrypted_backup`) and `crates/mimirwell-core/src/gnucash_import.rs`
   - **Action:** Wrap `GzDecoder` in `.take(MAX_UNCOMPRESSED_BYTES)` (e.g., 256 MiB) and return an error if the limit is reached.
 
-- [ ] **Prevent CLI argument injection in `pdftotext` and `tesseract`**
+- [x] **Prevent CLI argument injection in `pdftotext` and `tesseract`**
   - **Where:** `mimirwell-v2.6.3/src-tauri/src/lib.rs` (`extract_receipt_blocking`) and `crates/mimirwell-core/src/io_ofx_csv.rs` (`parse_pdf_rows`)
   - **Action:** Insert `--` before user-supplied file paths and verify the path resolves to an existing regular file.
 
-- [ ] **Validate SimpleFIN outbound URL hosts (SSRF hardening)**
+- [x] **Validate SimpleFIN outbound URL hosts (SSRF hardening)**
   - **Where:** `mimirwell-v2.6.3/crates/mimirwell-core/src/simplefin.rs` (`split_basic_auth_https_url`, `claim_setup_token`)
   - **Action:** Reject loopback, link-local, and private RFC1918 IP literals (or allowlist expected SimpleFIN Bridge domains) before making HTTPS requests.
 
 ## P2 — Low Severity, PII & Repository Hygiene
 
-- [ ] **Scrub personal usernames, private LAN IPs, internal hostnames, and local mount paths**
+- [x] **Scrub personal usernames, private LAN IPs, internal hostnames, and local mount paths**
   - **Where:**
     - `AGENTS.md` (lines 16–17, 29, 31)
     - `mimirwell-v2.6.3/AGENTS.md` (line 23)
@@ -46,18 +46,18 @@ Tracking remediation items identified during the `mimirwell-v2.6.3/` audit (2026
   - **Action:** Replace hardcoded values with generic defaults (`http://localhost:11434`, `user@qa-host`, `<REPO_ROOT>`) and load homelab values from environment variables or a gitignored `.env.local`.
 
 - [ ] **Note on Git commit metadata**
-  - Existing commit `6e31b25` carries author email `greg@fam-lee.net`. If you want full privacy in future commits, configure GitHub's `users.noreply.github.com` email locally.
+  - Existing commit `6e31b25` carries author email `<prior-author-email>`. If you want full privacy in future commits, configure GitHub's `users.noreply.github.com` email locally.
 
 ## P3 — CI, Functionality & Documentation Drift
 
-- [ ] **Activate and update GitHub Actions CI workflow**
+- [x] **Activate and update GitHub Actions CI workflow**
   - **Where:** `mimirwell-v2.6.3/.github/workflows/build.yml`
   - **Action:** Move/mirror to root `.github/workflows/build.yml`, update `working-directory` from `mimirwell-v1.6.1` to `mimirwell-v2.6.3`, and add `npm --prefix ui test`.
 
 - [ ] **Audit remaining non-test `f64` usage in financial crates**
-  - **Counts (`v2.6.3`):** `mimirwell-core` (134), `mimirwell-market` (176), `mimirwell-planner` (417), `mimirwell-business` (3), `mimirwell-property` (0).
+  - **Counts (`v2.6.4`):** `mimirwell-core` (134), `mimirwell-market` (176), `mimirwell-planner` (417), `mimirwell-business` (3 — verified display-only `gross_margin_pct` in `operations.rs`), `mimirwell-property` (0).
   - **Action:** Verify none of the `mimirwell-core` or `mimirwell-business` `f64` usages affect ledger balances or monetary totals (statistical/Monte Carlo math in `mimirwell-planner` is expected).
 
-- [ ] **Align version strings in inner release docs**
+- [x] **Align version strings in inner release docs**
   - **Where:** `mimirwell-v2.6.3/README.md` (references `v1.10.0` / `mimirwell-v1.9.0/`) and `mimirwell-v2.6.3/BUILD_AND_RUN.md` (references `v1.6.1` / 6-crate workspace).
   - **Action:** Update headers, crate counts, and folder paths to `mimirwell-v2.6.3/`.

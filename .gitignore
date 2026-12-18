@@ -63,4 +63,4 @@ __pycache__/
 
 #Patches
 /patches/
-.patch
+*.patch
