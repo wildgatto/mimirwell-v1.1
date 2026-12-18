@@ -60,3 +60,7 @@ build_log.txt
 # Python artifacts
 __pycache__/
 *.pyc
+
+#Patches
+/patches/
+.patch
