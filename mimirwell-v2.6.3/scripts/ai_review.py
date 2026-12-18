@@ -5,7 +5,7 @@ import pathlib
 import sys
 import requests
 
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://ai.home.fam-lee.net:11434").rstrip("/")
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 OLLAMA_URL = f"{OLLAMA_HOST}/api/chat"
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen3-vl:8b")
 

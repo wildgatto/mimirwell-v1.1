@@ -21,8 +21,8 @@
 
 ## 2. Automated Linux QA & Release E2E Pipeline
 
-* **QA VM:** `qa-vm` (`greg@192.168.0.116`, Proxmox VMID `102`, Ubuntu 26.04) provisioned via `scripts/setup_qa_vm.sh`.
-* **Ollama Server:** `http://ai.home.fam-lee.net:11434` (`qwen3-vl:8b` for visual QA, `qwen2.5-coder:7b` for `aider` auto-fix).
+* **QA VM:** Configure `QA_HOST` (e.g., `user@qa-host`, Ubuntu 26.04) provisioned via `scripts/setup_qa_vm.sh`.
+* **Ollama Server:** Configure `OLLAMA_HOST` (default: `http://localhost:11434`; `qwen3-vl:8b` for visual QA, `qwen2.5-coder:7b` for `aider` auto-fix).
 * **Running QA for a Release:**
   ```bash
   cd mimirwell-v2.6.3 && ./scripts/run_release_qa.sh 2>&1 | tee /tmp/qa_report.log

@@ -13,8 +13,8 @@
 - For any new release, copy the latest folder (excluding `target/`, `ui/node_modules/`, and `ui/dist/`) into a new incremented folder (e.g., `mimirwell-v1.6.1/`), update the version in both `Cargo.toml` and `src-tauri/tauri.conf.json`, and update this file's **Active Version** pointer.
 
 ## Google Drive Handoff Sync
-- Google Drive is mounted locally on the `ai` build server at `/home/greg/GoogleDrive`.
-- Copy release handoff docs (`HANDOFF.md`, `AGENTS.md`, `README.md`, and root `AGENTS.md` as `ROOT_AGENTS.md`) directly to `/home/greg/GoogleDrive/mimirwell/v<VERSION>/`.
+- If using a local Google Drive mount, set `GDRIVE_MOUNT` (e.g., `$HOME/GoogleDrive`).
+- Copy release handoff docs (`HANDOFF.md`, `AGENTS.md`, `README.md`, and root `AGENTS.md` as `ROOT_AGENTS.md`) to `$GDRIVE_MOUNT/mimirwell/v<VERSION>/`.
 
 ## Agent Initialization Prompt
 If you are starting a new task or session, copy and paste the following block as your first message to initialize your context:
@@ -26,9 +26,9 @@ If you are starting a new task or session, copy and paste the following block as
 **Initial Action (Mandatory):**
 Before performing any tasks or suggesting code changes, you must perform a "Context Discovery" phase. Do not proceed until you have read and summarized the following files:
 
-1.  **Current State & Backlog:** Read `/mnt/ssd/source/mimirwell-v1.1/[ACTIVE_VERSION]/HANDOFF.md`.
+1.  **Current State & Backlog:** Read `<REPO_ROOT>/[ACTIVE_VERSION]/HANDOFF.md`.
     *   *Goal:* Understand what was just completed, current constraints, and the priority backlog.
-2.  **Hard Rules & Verification:** Read `/mnt/ssd/source/mimirwell-v1.1/[ACTIVE_VERSION]/AGENTS.md`.
+2.  **Hard Rules & Verification:** Read `<REPO_ROOT>/[ACTIVE_VERSION]/AGENTS.md`.
     *   *Goal:* Internalize the "Hard Rules" (e.g., double-entry invariants, decimal usage, seed data rules) and the verification checklist.
 3.  **Project Structure:** Briefly scan the root of the version folder to identify the core crates (`core`, `market`, `planner`, `property`, `business`, `ai`) and the `ui` directory.
 

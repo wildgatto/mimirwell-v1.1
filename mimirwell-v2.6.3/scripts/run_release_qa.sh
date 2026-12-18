@@ -8,8 +8,12 @@ set -euo pipefail
 #   cd mimirwell-v2.6.0 && ./scripts/run_release_qa.sh
 #   ./mimirwell-v2.6.0/scripts/run_release_qa.sh mimirwell-v2.6.0
 
-QA_HOST="${QA_HOST:-greg@192.168.0.116}"
-OLLAMA_HOST="${OLLAMA_HOST:-http://ai.home.fam-lee.net:11434}"
+QA_HOST="${QA_HOST:-}"
+OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
+if [[ -z "$QA_HOST" ]]; then
+  echo "Error: set QA_HOST (e.g. export QA_HOST=user@qa-host)" >&2
+  exit 1
+fi
 
 if [[ $# -ge 1 ]]; then
   RELEASE_DIR="$(cd "$1" && pwd)"

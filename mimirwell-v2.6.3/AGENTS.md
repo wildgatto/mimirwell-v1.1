@@ -19,5 +19,5 @@ Read `HANDOFF.md` and `README.md` in this version folder before editing any file
 4. `./target/release/mimirwell-cli --run-screener --digest` runs cleanly (if CLI/core/market crates were touched).
 5. Update `HANDOFF.md` with exact changes, new constraints, and updated next steps.
 
-## Google Drive Mount (`ai`)
-- Google Drive is mounted locally at `/home/greg/GoogleDrive`. Sync release docs directly via `cp` to `/home/greg/GoogleDrive/mimirwell/v<VERSION>/` (no `rclone copy` needed).
+## Google Drive Sync
+- Set `GDRIVE_MOUNT` (e.g., `$HOME/GoogleDrive`) if using a local Google Drive mount, then copy release docs to `$GDRIVE_MOUNT/mimirwell/v<VERSION>/`.
