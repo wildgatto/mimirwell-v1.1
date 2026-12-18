@@ -883,14 +883,14 @@ fn match_child_subaccount<'a>(
     // 1. Exact ticker or exact description match
     if let Some(c) = child_accounts.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
-        n == t_low || (!d_low.is_empty() && n == d_low)
+        (!t_low.is_empty() && n == t_low) || (!d_low.is_empty() && n == d_low)
     }) {
         return Some(c);
     }
     // 2. Substring match (e.g. GnuCash security name is prefix of Fidelity description or vice versa)
     if let Some(c) = child_accounts.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
-        n.contains(&t_low)
+        (!t_low.is_empty() && n.contains(&t_low))
             || (!d_low.is_empty() && (d_low.contains(&n) || n.contains(&d_low)))
     }) {
         return Some(c);
