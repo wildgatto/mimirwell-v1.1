@@ -263,41 +263,34 @@ pub fn import_ofx_file(
     target_account_id: &str,
     offset_account_id: &str,
 ) -> Result<usize> {
-    let raw = std::fs::read_to_string(path)?;
+    let rows = parse_ofx_rows(path)?;
     let mut imported = 0usize;
-    for chunk in raw.split("<STMTTRN>").skip(1) {
-        let extract = |tag: &str| -> String {
-            let needle = format!("<{tag}>");
-            if let Some(pos) = chunk.find(&needle) {
-                let rest = &chunk[pos + needle.len()..];
-                rest.split(['<', '\r', '\n']).next().unwrap_or("").trim().to_string()
-            } else {
-                String::new()
-            }
-        };
-        let fitid = extract("FITID");
-        let amt_s = extract("TRNAMT");
-        let name = extract("NAME");
-        let dt = extract("DTPOSTED");
-        let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| "2026-12-10".into());
-        let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
-        if amt.is_zero() {
+    for row in rows {
+        if row.amount.is_zero() {
             continue;
         }
         let tx_id = Uuid::new_v4().to_string();
         let tx = Transaction {
             id: tx_id.clone(),
-            date,
-            description: if name.is_empty() { "OFX Transaction".into() } else { name },
-            fitid: if fitid.is_empty() { None } else { Some(fitid) },
+            date: row.date,
+            description: if row.description.is_empty() {
+                "OFX Transaction".into()
+            } else {
+                row.description
+            },
+            fitid: row.fitid,
             splits: vec![
                 Split {
                     id: Uuid::new_v4().to_string(),
                     transaction_id: tx_id.clone(),
                     account_id: target_account_id.into(),
                     account_name: String::new(),
-                    amount: amt,
-                    memo: "OFX Import".into(),
+                    amount: row.amount,
+                    memo: if row.memo.is_empty() {
+                        "OFX Import".into()
+                    } else {
+                        row.memo
+                    },
                     reconcile_state: "C".into(),
                 },
                 Split {
@@ -305,7 +298,7 @@ pub fn import_ofx_file(
                     transaction_id: tx_id,
                     account_id: offset_account_id.into(),
                     account_name: String::new(),
-                    amount: -amt,
+                    amount: -row.amount,
                     memo: "OFX Offset".into(),
                     reconcile_state: "N".into(),
                 },
@@ -1560,12 +1553,66 @@ fn extract_ofx_field(chunk: &str, tag: &str) -> String {
     }
 }
 
+fn read_ofx_text_lossy(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_ofx_decimal(raw: &str) -> Decimal {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '$' | ' ' | '\t'))
+        .collect();
+    Decimal::from_str(&cleaned).unwrap_or(Decimal::ZERO)
+}
+
+fn floor_char_boundary_safe(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn build_ofx_security_map(raw: &str, up_raw: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut idx = 0usize;
+    while let Some(rel) = up_raw[idx..].find("<SECINFO>") {
+        let cs = idx + rel + "<SECINFO>".len();
+        let ce = up_raw[cs..]
+            .find("</SECINFO>")
+            .or_else(|| up_raw[cs..].find("<SECINFO>"))
+            .map(|p| cs + p)
+            .unwrap_or_else(|| floor_char_boundary_safe(raw, cs + 1000));
+        let chunk = &raw[cs..ce];
+        idx = ce;
+
+        let uid = extract_ofx_field(chunk, "UNIQUEID");
+        let ticker = unescape_ofx_xml(&extract_ofx_field(chunk, "TICKER"));
+        let name = unescape_ofx_xml(&extract_ofx_field(chunk, "SECNAME"));
+        if !uid.is_empty() {
+            let label = match (ticker.is_empty(), name.is_empty()) {
+                (false, false) => format!("{ticker} — {name}"),
+                (false, true) => ticker,
+                (true, false) => name,
+                (true, true) => continue,
+            };
+            map.insert(uid, label);
+        }
+    }
+    map
+}
+
 fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_ofx_text_lossy(path)?;
     let mut rows = Vec::new();
     let up_raw = raw.to_ascii_uppercase();
+    let sec_map = build_ofx_security_map(&raw, &up_raw);
 
-    // 1. Standard Bank / Credit Card <STMTTRN> blocks (case-insensitive)
+    // 1. Standard Bank / Credit Card / Investment Bank <STMTTRN> blocks (case-insensitive)
     let mut start = 0usize;
     while let Some(rel) = up_raw[start..].find("<STMTTRN>") {
         let chunk_start = start + rel + "<STMTTRN>".len();
@@ -1581,9 +1628,12 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
         let amt_s = extract_ofx_field(chunk, "TRNAMT");
         let name = unescape_ofx_xml(&extract_ofx_field(chunk, "NAME"));
         let memo = unescape_ofx_xml(&extract_ofx_field(chunk, "MEMO"));
-        let dt = extract_ofx_field(chunk, "DTPOSTED");
+        let dt = {
+            let d1 = extract_ofx_field(chunk, "DTPOSTED");
+            if d1.len() >= 8 { d1 } else { extract_ofx_field(chunk, "DTUSER") }
+        };
         let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
-        let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+        let amt = parse_ofx_decimal(&amt_s);
         if amt.is_zero() {
             continue;
         }
@@ -1603,8 +1653,26 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
         });
     }
 
-    // 2. Investment OFX blocks (<BUYSTOCK>, <SELLSTOCK>, <BUYMF>, <SELLMF>, <INCOME>)
-    for inv_tag in ["BUYSTOCK", "SELLSTOCK", "BUYMF", "SELLMF", "INCOME"] {
+    // 2. Investment & Retirement (401k/IRA/Brokerage) OFX transaction blocks
+    for inv_tag in [
+        "BUYSTOCK",
+        "SELLSTOCK",
+        "BUYMF",
+        "SELLMF",
+        "BUYOTHER",
+        "SELLOTHER",
+        "BUYDEBT",
+        "SELLDEBT",
+        "BUYOPT",
+        "SELLOPT",
+        "REINVEST",
+        "INCOME",
+        "TRANSFER",
+        "INVEXPENSE",
+        "RETOFCAP",
+        "JRNLFUND",
+        "JRNLSEC",
+    ] {
         let open_needle = format!("<{inv_tag}>");
         let close_needle = format!("</{inv_tag}>");
         let mut idx = 0usize;
@@ -1612,39 +1680,54 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             let cs = idx + rel + open_needle.len();
             let ce = up_raw[cs..]
                 .find(&close_needle)
+                .or_else(|| up_raw[cs..].find(&open_needle))
+                .or_else(|| up_raw[cs..].find("</INVTRANLIST>"))
                 .map(|p| cs + p)
-                .unwrap_or_else(|| (cs + 1200).min(raw.len()));
+                .unwrap_or_else(|| floor_char_boundary_safe(&raw, cs + 1200));
             let chunk = &raw[cs..ce];
             idx = ce;
 
             let fitid = extract_ofx_field(chunk, "FITID");
-            let amt_s = extract_ofx_field(chunk, "TOTAL");
-            let mut amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+            let mut amt = parse_ofx_decimal(&extract_ofx_field(chunk, "TOTAL"));
             if amt.is_zero() {
-                let units = Decimal::from_str(&extract_ofx_field(chunk, "UNITS")).unwrap_or(Decimal::ZERO);
-                let px = Decimal::from_str(&extract_ofx_field(chunk, "UNITPRICE")).unwrap_or(Decimal::ZERO);
+                let units = parse_ofx_decimal(&extract_ofx_field(chunk, "UNITS"));
+                let px = parse_ofx_decimal(&extract_ofx_field(chunk, "UNITPRICE"));
                 amt = (units * px).round_dp(2);
             }
             if amt.is_zero() {
                 continue;
             }
-            if inv_tag.starts_with("BUY") && amt > Decimal::ZERO {
+            if (inv_tag.starts_with("BUY") || inv_tag == "INVEXPENSE") && amt > Decimal::ZERO {
                 amt = -amt;
             } else if inv_tag.starts_with("SELL") && amt < Decimal::ZERO {
                 amt = -amt;
             }
             let dt = {
                 let d1 = extract_ofx_field(chunk, "DTTRADE");
-                if d1.len() >= 8 { d1 } else { extract_ofx_field(chunk, "DTSETTLE") }
+                if d1.len() >= 8 {
+                    d1
+                } else {
+                    let d2 = extract_ofx_field(chunk, "DTSETTLE");
+                    if d2.len() >= 8 {
+                        d2
+                    } else {
+                        extract_ofx_field(chunk, "DTPOSTED")
+                    }
+                }
             };
             let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
             let sec_id = extract_ofx_field(chunk, "UNIQUEID");
+            let sec_label = sec_map.get(&sec_id).cloned().unwrap_or_else(|| sec_id.clone());
             let units_s = extract_ofx_field(chunk, "UNITS");
             let memo = unescape_ofx_xml(&extract_ofx_field(chunk, "MEMO"));
-            let desc = if !memo.is_empty() {
+            let desc = if !memo.is_empty() && !sec_label.is_empty() && !memo.contains(&sec_label) {
+                format!("{memo} ({sec_label})")
+            } else if !memo.is_empty() {
                 memo.clone()
-            } else if !sec_id.is_empty() && !units_s.is_empty() {
-                format!("{inv_tag} {units_s} ({sec_id})")
+            } else if !sec_label.is_empty() && !units_s.is_empty() {
+                format!("{inv_tag} {units_s} sh — {sec_label}")
+            } else if !sec_label.is_empty() {
+                format!("{inv_tag} — {sec_label}")
             } else {
                 format!("Investment {inv_tag}")
             };
@@ -1744,13 +1827,7 @@ fn date_diff_days(a: &str, b: &str) -> Option<i64> {
 
 
 fn extract_ofx_tag_global(raw: &str, tag: &str) -> String {
-    let needle = format!("<{tag}>");
-    if let Some(pos) = raw.find(&needle) {
-        let rest = &raw[pos + needle.len()..];
-        rest.split(['<', '\r', '\n']).next().unwrap_or("").trim().to_string()
-    } else {
-        String::new()
-    }
+    extract_ofx_field(raw, tag)
 }
 
 pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccountMetadata> {
@@ -1768,7 +1845,8 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
             balance_as_of: None,
         });
     }
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_ofx_text_lossy(path)?;
+    let up_raw = raw.to_ascii_uppercase();
     let raw_org = unescape_ofx_xml(&extract_ofx_tag_global(&raw, "ORG"));
     let org = if raw_org.eq_ignore_ascii_case("GWRS") || raw.to_ascii_lowercase().contains("<brokerid>gwrs.com") {
         "Empower".to_string()
@@ -1780,8 +1858,8 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
     let cur = extract_ofx_tag_global(&raw, "CURDEF");
     let currency = if cur.is_empty() { "USD".to_string() } else { cur };
 
-    let is_cc = raw.contains("<CCACCTFROM>") || raw.contains("<CREDITCARDMSGSRSV1>") || acct_type_raw == "CREDITLINE";
-    let is_inv = raw.contains("<INVACCTFROM>") || raw.contains("<INVSTMTMSGSRSV1>");
+    let is_cc = up_raw.contains("<CCACCTFROM>") || up_raw.contains("<CREDITCARDMSGSRSV1>") || acct_type_raw == "CREDITLINE";
+    let is_inv = up_raw.contains("<INVACCTFROM>") || up_raw.contains("<INVSTMTMSGSRSV1>");
 
     let (account_type, asset_category, label_kind) = if is_cc {
         ("Liability".to_string(), "Debt".to_string(), "Credit Card")
@@ -1809,14 +1887,42 @@ pub fn inspect_statement_metadata(path: &Path) -> Result<crate::models::OfxAccou
         (true, true) => stem,
     };
 
-    let bal_section = raw.split("<LEDGERBAL>").nth(1)
-        .or_else(|| raw.split("<AVAILBAL>").nth(1));
-    let (ledger_balance, balance_as_of) = if let Some(sec) = bal_section {
+    let bal_pos = up_raw
+        .find("<LEDGERBAL>")
+        .map(|p| p + "<LEDGERBAL>".len())
+        .or_else(|| up_raw.find("<AVAILBAL>").map(|p| p + "<AVAILBAL>".len()));
+    let (ledger_balance, balance_as_of) = if let Some(pos) = bal_pos {
+        let sec = &raw[pos..];
         let amt_s = extract_ofx_tag_global(sec, "BALAMT");
         let dt_s = extract_ofx_tag_global(sec, "DTASOF");
-        let bal = Decimal::from_str(&amt_s).ok();
+        let bal = if amt_s.is_empty() { None } else { Some(parse_ofx_decimal(&amt_s)) };
         let as_of = format_ofx_yyyymmdd(&dt_s);
         (bal, as_of)
+    } else if is_inv {
+        // Sum <MKTVAL> across <INVPOSLIST> positions (plus <AVAILCASH> if present) for 401k/brokerage QFX
+        let mut total = Decimal::ZERO;
+        let mut found_any = false;
+        let mut idx = 0usize;
+        while let Some(rel) = up_raw[idx..].find("<MKTVAL>") {
+            let cs = idx + rel + "<MKTVAL>".len();
+            let val_s = raw[cs..].split(['<', '\r', '\n']).next().unwrap_or("");
+            let v = parse_ofx_decimal(val_s);
+            if !v.is_zero() {
+                total += v;
+                found_any = true;
+            }
+            idx = cs;
+        }
+        let cash_s = extract_ofx_tag_global(&raw, "AVAILCASH");
+        if !cash_s.is_empty() {
+            let c = parse_ofx_decimal(&cash_s);
+            if !c.is_zero() {
+                total += c;
+                found_any = true;
+            }
+        }
+        let as_of = format_ofx_yyyymmdd(&extract_ofx_tag_global(&raw, "DTASOF"));
+        (if found_any { Some(total.round_dp(2)) } else { None }, as_of)
     } else {
         (None, None)
     };
@@ -2495,6 +2601,40 @@ mod csv_import_tests {
         let cleared = rows.iter().find(|r| r.id == manual_id).unwrap();
         let chk_split = cleared.splits.iter().find(|s| s.account_id == chk).unwrap();
         assert_eq!(chk_split.reconcile_state, "C");
+    }
+
+    #[test]
+    fn test_ofx_401k_buyother_reinvest_transfer_and_seclist() {
+        let tmp = std::env::temp_dir().join(format!("mw_ofx_401k_{}.qfx", Uuid::new_v4()));
+        let ofx = concat!(
+            "OFXHEADER:100\nCHARSET:1252\n\n",
+            "<OFX><SIGNONMSGSRSV1><SONRS><FI><ORG>Principal</ORG></FI></SONRS></SIGNONMSGSRSV1>",
+            "<INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS><INVACCTFROM><ACCTID>401K-98765</ACCTID></INVACCTFROM>",
+            "<INVTRANLIST>",
+            "<BUYOTHER><INVBUY><INVTRAN><FITID>P-1<DTTRADE>20261115</INVTRAN><SECID><UNIQUEID>74255L100</SECID><UNITS>10.5000<UNITPRICE>50.00<TOTAL>-525.00</INVBUY></BUYOTHER>",
+            "<REINVEST><INVTRAN><FITID>P-2<DTTRADE>20261201<MEMO>Dividend Reinvest</INVTRAN><SECID><UNIQUEID>74255L100</SECID><TOTAL>42.15<UNITS>0.843</REINVEST>",
+            "<TRANSFER><INVTRAN><FITID>P-3<DTTRADE>20261205<MEMO>Employer Match</INVTRAN><SECID><UNIQUEID>74255L100</SECID><UNITS>5.0<UNITPRICE>51.00</TRANSFER>",
+            "<INVEXPENSE><INVTRAN><FITID>P-4<DTTRADE>20261210<MEMO>Plan Admin Fee</INVTRAN><TOTAL>12.50</INVEXPENSE>",
+            "</INVTRANLIST>",
+            "<INVPOSLIST><POSOTHER><INVPOS><SECID><UNIQUEID>74255L100</SECID><MKTVAL>12,345.67</INVPOS></POSOTHER></INVPOSLIST>",
+            "<DTASOF>20261215</DTASOF>",
+            "</INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>",
+            "<SECLISTMSGSRSV1><SECLIST><OTHERINFO><SECINFO><SECID><UNIQUEID>74255L100</SECID><SECNAME>Principal LargeCap S&amp;P 500 Index<TICKER>PLFIX</SECINFO></OTHERINFO></SECLIST></SECLISTMSGSRSV1>",
+            "</OFX>"
+        );
+        std::fs::write(&tmp, ofx).unwrap();
+        let rows = parse_ofx_rows(&tmp).unwrap();
+        let meta = inspect_statement_metadata(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(meta.org, "Principal");
+        assert_eq!(meta.asset_category, "Investments");
+        assert_eq!(meta.ledger_balance, Some(Decimal::from_str("12345.67").unwrap()));
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|r| r.fitid.as_deref() == Some("P-1") && r.amount == Decimal::from_str("-525.00").unwrap() && r.description.contains("PLFIX")));
+        assert!(rows.iter().any(|r| r.fitid.as_deref() == Some("P-2") && r.amount == Decimal::from_str("42.15").unwrap()));
+        assert!(rows.iter().any(|r| r.fitid.as_deref() == Some("P-3") && r.amount == Decimal::from_str("255.00").unwrap()));
+        assert!(rows.iter().any(|r| r.fitid.as_deref() == Some("P-4") && r.amount == Decimal::from_str("-12.50").unwrap()));
     }
 
     #[test]
