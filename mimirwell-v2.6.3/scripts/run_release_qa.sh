@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+set -a && source .env.local && set +a
+
+
 set -euo pipefail
 
 # One-command remote QA runner: syncs the current (or specified) release folder
