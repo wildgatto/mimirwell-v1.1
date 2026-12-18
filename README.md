@@ -4,12 +4,12 @@
 
 ## Active Release
 
-* **Current / Latest:** [`mimirwell-v2.6.3/`](mimirwell-v2.6.3/README.md) — 8-crate Rust workspace, 8-hub React/TypeScript UI, SQLite schema `v30` (`PRAGMA user_version = 30`), `rust_decimal` double-entry ledger enforcement (`SUM(splits) == 0`), typed `thiserror` Tauri error taxonomy, production wash-sale simulation, and Vitest frontend test suite.
+* **Current / Latest:** [`mimirwell-v2.6.4/`](mimirwell-v2.6.4/README.md) — 8-crate Rust workspace, 8-hub React/TypeScript UI, SQLite schema `v30` (`PRAGMA user_version = 30`), `rust_decimal` double-entry ledger enforcement (`SUM(splits) == 0`), typed `thiserror` Tauri error taxonomy, production wash-sale simulation, and Vitest frontend test suite.
 * **Archived Versions (Read-Only):** `mimirwell-v2.6.0/`, `mimirwell-v2.6.1/`.
 
 ## Architecture & Workspace
 
-* **Backend Crates (`mimirwell-v2.6.3/crates/`):**
+* **Backend Crates (`mimirwell-v2.6.4/crates/`):**
   * `mimirwell-core` — SQLite3 double-entry ledger, GnuCash/QFX/OFX/QIF/CSV/SimpleFIN I/O, reports, and encrypted `MWBAK2` backups
   * `mimirwell-market` — Quotes, quantitative stock screener, tax lots, wash-sale engine, options wheel, and rebalance basket
   * `mimirwell-planner` — Dual-spouse Monte Carlo, 2026/2027 IRS limits, IRMAA/ACA cliffs, Roth ladder, and debt payoff
@@ -31,7 +31,7 @@
 
 ### Linux (`.deb`, `.rpm`, `.AppImage` + CLI)
 ```bash
-cd mimirwell-v2.6.3
+cd mimirwell-v2.6.4
 cargo test --workspace
 npm --prefix ui install
 npm --prefix ui test
@@ -45,18 +45,18 @@ APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build   # or ./build_v1.sh
 ### Windows 10/11 (`.exe` NSIS & `.msi` + CLI)
 Prerequisites: Visual Studio Build Tools 2022 (`Desktop development with C++` + Windows 10/11 SDK), Rust (`x86_64-pc-windows-msvc`), Node.js 20+, and Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).
 ```powershell
-cd mimirwell-v2.6.3
+cd mimirwell-v2.6.4
 .\build_windows.ps1
 ```
 Outputs are written to `target\release\mimirwell.exe`, `target\release\mimirwell-cli.exe`, `target\release\bundle\nsis\`, and `target\release\bundle\msi\`.
 
 ### Cross-Compile Windows from Linux & CI
 * **Linux -> Windows (`build_windows_cross.sh`):** Install `rustup target add x86_64-pc-windows-msvc`, `cargo install --locked cargo-xwin`, and `nsis lld llvm clang`, then run `./build_windows_cross.sh`.
-* **GitHub Actions:** Move or mirror [`mimirwell-v2.6.3/.github/workflows/build.yml`](mimirwell-v2.6.3/.github/workflows/build.yml) to `.github/workflows/build.yml` at the repository root (and update its `working-directory` to `mimirwell-v2.6.3`) to enable automated `ubuntu-24.04` and `windows-latest` CI builds.
+* **GitHub Actions:** Move or mirror [`mimirwell-v2.6.4/.github/workflows/build.yml`](mimirwell-v2.6.4/.github/workflows/build.yml) to `.github/workflows/build.yml` at the repository root (and update its `working-directory` to `mimirwell-v2.6.4`) to enable automated `ubuntu-24.04` and `windows-latest` CI builds.
 
 ## Documentation & Handoff
 
-* [mimirwell-v2.6.3/HANDOFF.md](mimirwell-v2.6.3/HANDOFF.md) — Current `v2.6.3` release state, verification status, and backlog
-* [mimirwell-v2.6.3/AGENTS.md](mimirwell-v2.6.3/AGENTS.md) — Development rules and verification checklist
-* [mimirwell-v2.6.3/README.md](mimirwell-v2.6.3/README.md) — Workspace details and platform prerequisites
-* [mimirwell-v2.6.3/BUILD_AND_RUN.md](mimirwell-v2.6.3/BUILD_AND_RUN.md) — Architecture & platform setup guide
+* [mimirwell-v2.6.4/HANDOFF.md](mimirwell-v2.6.4/HANDOFF.md) — Current `v2.6.3` release state, verification status, and backlog
+* [mimirwell-v2.6.4/AGENTS.md](mimirwell-v2.6.4/AGENTS.md) — Development rules and verification checklist
+* [mimirwell-v2.6.4/README.md](mimirwell-v2.6.4/README.md) — Workspace details and platform prerequisites
+* [mimirwell-v2.6.4/BUILD_AND_RUN.md](mimirwell-v2.6.4/BUILD_AND_RUN.md) — Architecture & platform setup guide
