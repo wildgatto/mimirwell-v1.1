@@ -19,3 +19,6 @@ base64.workspace = true
 regex.workspace = true
 mimirwell-property = { path = "../mimirwell-property" }
 mimirwell-business = { path = "../mimirwell-business" }
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+getrandom = "0.4.4"
