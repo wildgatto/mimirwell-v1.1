@@ -285,8 +285,8 @@ pub fn import_ofx_file(
         if row.amount.is_zero() {
             continue;
         }
-        let row_target_id = if child_accounts.is_empty() {
-            target_account_id
+        let matched_child = if child_accounts.is_empty() {
+            None
         } else {
             match_statement_row_child_subaccount(
                 &child_accounts,
@@ -294,9 +294,14 @@ pub fn import_ofx_file(
                 &row.description,
                 &row.memo,
             )
-            .map(|a| a.id.as_str())
-            .unwrap_or(target_account_id)
         };
+        let row_target_id = matched_child.map(|a| a.id.as_str()).unwrap_or(target_account_id);
+        let row_amount = normalize_amount_for_matched_subaccount(
+            matched_child,
+            &row.description,
+            &row.memo,
+            row.amount,
+        );
         let tx_id = Uuid::new_v4().to_string();
         let tx = Transaction {
             id: tx_id.clone(),
@@ -313,7 +318,7 @@ pub fn import_ofx_file(
                     transaction_id: tx_id.clone(),
                     account_id: row_target_id.into(),
                     account_name: String::new(),
-                    amount: row.amount,
+                    amount: row_amount,
                     memo: if row.memo.is_empty() {
                         "OFX Import".into()
                     } else {
@@ -326,7 +331,7 @@ pub fn import_ofx_file(
                     transaction_id: tx_id,
                     account_id: offset_account_id.into(),
                     account_name: String::new(),
-                    amount: -row.amount,
+                    amount: -row_amount,
                     memo: "OFX Offset".into(),
                     reconcile_state: "N".into(),
                 },
@@ -1056,6 +1061,56 @@ fn match_statement_row_child_subaccount<'a>(
         }
     }
     None
+}
+
+fn is_cash_or_mm_account_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "cash"
+        || n.contains("money market")
+        || n.contains("spaxx")
+        || n.contains("fdrxx")
+        || n.contains("vmfxx")
+        || n.contains("swvxx")
+        || n.contains("core cash")
+        || n.contains("sweep")
+}
+
+/// OFX `<INVTRANLIST>` encodes `BUY*` as negative and `SELL*` as positive (cash-leg perspective).
+/// When a row is routed directly into a non-cash security/fund child sub-account, flip `BUY*` to
+/// positive (fund asset increases) and `SELL*` to negative (fund asset decreases).
+fn normalize_amount_for_matched_subaccount(
+    matched_child: Option<&crate::models::Account>,
+    description: &str,
+    memo: &str,
+    amount: Decimal,
+) -> Decimal {
+    let Some(acct) = matched_child else {
+        return amount;
+    };
+    if is_cash_or_mm_account_name(&acct.name) {
+        return amount;
+    }
+    let d_up = description.trim().to_ascii_uppercase();
+    let m_up = memo.trim().to_ascii_uppercase();
+    let is_buy = d_up.starts_with("BUY")
+        || m_up == "OFX BUYOTHER"
+        || m_up == "OFX BUYMF"
+        || m_up == "OFX BUYSTOCK"
+        || m_up == "OFX BUYDEBT"
+        || m_up == "OFX BUYOPT";
+    let is_sell = d_up.starts_with("SELL")
+        || m_up == "OFX SELLOTHER"
+        || m_up == "OFX SELLMF"
+        || m_up == "OFX SELLSTOCK"
+        || m_up == "OFX SELLDEBT"
+        || m_up == "OFX SELLOPT";
+    if is_buy && amount < Decimal::ZERO {
+        -amount
+    } else if is_sell && amount > Decimal::ZERO {
+        -amount
+    } else {
+        amount
+    }
 }
 
 /// Compares a Brokerage Positions CSV (e.g., Fidelity Positions export) against
@@ -1872,7 +1927,7 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             }
             if (inv_tag.starts_with("BUY") || inv_tag == "INVEXPENSE") && amt > Decimal::ZERO {
                 amt = -amt;
-            } else if inv_tag.starts_with("SELL") && amt < Decimal::ZERO {
+            } else if (inv_tag.starts_with("SELL") || inv_tag == "REINVEST" || inv_tag == "INCOME") && amt < Decimal::ZERO {
                 amt = -amt;
             }
             let dt = {
@@ -2340,7 +2395,7 @@ pub fn preview_statement_import_filtered(
     let mut matched_count = 0usize;
     let mut duplicate_count = 0usize;
 
-    for (idx, row) in rows.into_iter().enumerate() {
+    for (idx, mut row) in rows.into_iter().enumerate() {
         let matched_child = if child_accounts.is_empty() {
             None
         } else {
@@ -2351,6 +2406,12 @@ pub fn preview_statement_import_filtered(
                 &row.memo,
             )
         };
+        row.amount = normalize_amount_for_matched_subaccount(
+            matched_child,
+            &row.description,
+            &row.memo,
+            row.amount,
+        );
         let child_id = matched_child.map(|a| a.id.clone());
         let child_name = matched_child.map(|a| a.name.clone());
 
@@ -2944,74 +3005,74 @@ mod csv_import_tests {
     #[test]
     fn test_statement_import_matches_child_subaccounts_under_parent() {
         let db = Database::open_in_memory().unwrap();
-        let parent = db
-            .upsert_account(&crate::models::Account {
-                id: String::new(),
-                name: "Principal 401(k)".into(),
-                account_type: crate::models::AccountType::Asset,
-                parent_id: None,
-                currency: "USD".into(),
-                tax_bucket: crate::models::TaxBucket::Traditional,
-                owner: "Primary".into(),
-                is_liquid: false,
-                asset_category: "Retirement".into(),
-                linked_asset_id: None,
-                hidden: false,
-                closed: false,
-                beneficiary: String::new(),
-            })
-            .unwrap();
-        let child_v500 = db
-            .upsert_account(&crate::models::Account {
-                id: String::new(),
-                name: "Vanguard 500 Index".into(),
-                account_type: crate::models::AccountType::Asset,
-                parent_id: Some(parent.clone()),
-                currency: "USD".into(),
-                tax_bucket: crate::models::TaxBucket::Traditional,
-                owner: "Primary".into(),
-                is_liquid: false,
-                asset_category: "Retirement".into(),
-                linked_asset_id: None,
-                hidden: false,
-                closed: false,
-                beneficiary: String::new(),
-            })
-            .unwrap();
-        let child_midcap = db
-            .upsert_account(&crate::models::Account {
-                id: String::new(),
-                name: "Principal MidCap".into(),
-                account_type: crate::models::AccountType::Asset,
-                parent_id: Some(parent.clone()),
-                currency: "USD".into(),
-                tax_bucket: crate::models::TaxBucket::Traditional,
-                owner: "Primary".into(),
-                is_liquid: false,
-                asset_category: "Retirement".into(),
-                linked_asset_id: None,
-                hidden: false,
-                closed: false,
-                beneficiary: String::new(),
-            })
-            .unwrap();
-        let offset = db
-            .upsert_account(&crate::models::Account {
-                id: String::new(),
-                name: "401(k) Contributions".into(),
-                account_type: crate::models::AccountType::Income,
-                parent_id: None,
-                currency: "USD".into(),
-                tax_bucket: crate::models::TaxBucket::Taxable,
-                owner: "Primary".into(),
-                is_liquid: true,
-                asset_category: "Income".into(),
-                linked_asset_id: None,
-                hidden: false,
-                closed: false,
-                beneficiary: String::new(),
-            })
-            .unwrap();
+        let parent = "test_p401k_parent".to_string();
+        let child_v500 = "test_p401k_v500".to_string();
+        let child_midcap = "test_p401k_midcap".to_string();
+        let offset = "test_p401k_offset".to_string();
+        db.upsert_account(&crate::models::Account {
+            id: parent.clone(),
+            name: "Principal 401(k)".into(),
+            account_type: crate::models::AccountType::Asset,
+            parent_id: None,
+            currency: "USD".into(),
+            tax_bucket: crate::models::TaxBucket::Traditional,
+            owner: "Primary".into(),
+            is_liquid: false,
+            asset_category: "Retirement".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        })
+        .unwrap();
+        db.upsert_account(&crate::models::Account {
+            id: child_v500.clone(),
+            name: "Vanguard 500 Index".into(),
+            account_type: crate::models::AccountType::Asset,
+            parent_id: Some(parent.clone()),
+            currency: "USD".into(),
+            tax_bucket: crate::models::TaxBucket::Traditional,
+            owner: "Primary".into(),
+            is_liquid: false,
+            asset_category: "Retirement".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        })
+        .unwrap();
+        db.upsert_account(&crate::models::Account {
+            id: child_midcap.clone(),
+            name: "Principal MidCap".into(),
+            account_type: crate::models::AccountType::Asset,
+            parent_id: Some(parent.clone()),
+            currency: "USD".into(),
+            tax_bucket: crate::models::TaxBucket::Traditional,
+            owner: "Primary".into(),
+            is_liquid: false,
+            asset_category: "Retirement".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        })
+        .unwrap();
+        db.upsert_account(&crate::models::Account {
+            id: offset.clone(),
+            name: "401(k) Contributions".into(),
+            account_type: crate::models::AccountType::Income,
+            parent_id: None,
+            currency: "USD".into(),
+            tax_bucket: crate::models::TaxBucket::Taxable,
+            owner: "Primary".into(),
+            is_liquid: true,
+            asset_category: "Income".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        })
+        .unwrap();
 
         let qfx = r#"OFXHEADER:100
 DATA:OFXSGML
@@ -3022,8 +3083,8 @@ CHARSET:1252
 <INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>
 <INVACCTFROM><BROKERID>principal.com<ACCTID>401K-9999</INVACCTFROM>
 <INVTRANLIST>
-<BUYOTHER><INVBUY><INVTRAN><FITID>P401K-CHILD-1<DTTRADE>20261201120000<MEMO>Payroll Contribution</INVTRAN><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-500.00</INVBUY></BUYOTHER>
-<REINVEST><INVTRAN><FITID>P401K-CHILD-2<DTTRADE>20261205120000<MEMO>Dividend Reinvest</INVTRAN><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>42.50</REINVEST>
+<BUYOTHER><INVBUY><INVTRAN><FITID>P401K-CHILD-1<DTTRADE>20261201120000<MEMO></INVTRAN><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-500.00</INVBUY></BUYOTHER>
+<REINVEST><INVTRAN><FITID>P401K-CHILD-2<DTTRADE>20261205120000<MEMO></INVTRAN><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-42.50</REINVEST>
 <INVEXPENSE><INVTRAN><FITID>P401K-CHILD-3<DTTRADE>20261210120000<MEMO>Quarterly Plan Admin Fee</INVTRAN><TOTAL>-10.00</INVEXPENSE>
 </INVTRANLIST>
 </INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>
@@ -3038,8 +3099,11 @@ CHARSET:1252
         let preview = preview_statement_import(&db, &tmp, &parent, None).unwrap();
         assert_eq!(preview.total_rows, 3);
         assert_eq!(preview.candidates[0].matched_target_account_id.as_deref(), Some(child_v500.as_str()));
+        assert_eq!(preview.candidates[0].amount, Decimal::from_str("500.00").unwrap());
         assert_eq!(preview.candidates[1].matched_target_account_id.as_deref(), Some(child_midcap.as_str()));
+        assert_eq!(preview.candidates[1].amount, Decimal::from_str("42.50").unwrap());
         assert_eq!(preview.candidates[2].matched_target_account_id, None);
+        assert_eq!(preview.candidates[2].amount, Decimal::from_str("-10.00").unwrap());
 
         let decisions: Vec<crate::models::StatementImportDecision> = preview
             .candidates
