@@ -2,6 +2,18 @@
 
 MimirWell is a local-first, privacy-focused personal finance and wealth management desktop application built with a **7-crate Rust Cargo Workspace**, **Tauri 2**, **React 19 / TypeScript / Vite**, and bundled **SQLite3** (`rusqlite`).
 
+## Personal Project and Financial Disclaimer
+
+MimirWell is a personal, independently developed project. It is provided for general informational and educational purposes only and **must not be used as a substitute for professional financial advice**.
+
+Nothing in MimirWell constitutes investment, tax, legal, retirement, insurance, or accounting advice. Results, estimates, projections, quotes, and automated recommendations may be incomplete or incorrect. Consult a qualified professional before making financial decisions.
+
+**Use MimirWell at your own risk.** The project is provided "as is," without warranty of any kind. You are solely responsible for your data, account entries, backups, tax reporting, and all actions taken based on the software.
+
+## License
+
+MimirWell is free software licensed under the **GNU General Public License v3.0 or later**. See the repository [LICENSE](../../LICENSE).
+
 ---
 
 ## Architecture & Workspace Layout

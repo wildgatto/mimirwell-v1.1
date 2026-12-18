@@ -2,6 +2,18 @@
 
 **MimirWell** is an offline-first, local SQLite personal finance, double-entry accounting, portfolio analytics, property & asset management, small-business/CRM, tax-lot optimization, retirement planning, and local-AI wealth workspace built with **Rust**, **Tauri 2**, **React 19**, **TypeScript**, and **SQLite3** (`rusqlite`).
 
+## Personal Project and Financial Disclaimer
+
+MimirWell is a personal, independently developed project. It is provided for general informational and educational purposes only and **must not be used as a substitute for professional financial advice**.
+
+Nothing in MimirWell constitutes investment, tax, legal, retirement, insurance, or accounting advice. Results, estimates, projections, quotes, and automated recommendations may be incomplete or incorrect. Consult a qualified professional before making financial decisions.
+
+**Use MimirWell at your own risk.** The project is provided "as is," without warranty of any kind. You are solely responsible for your data, account entries, backups, tax reporting, and all actions taken based on the software.
+
+## License
+
+MimirWell is free software licensed under the **GNU General Public License v3.0 or later**. See [LICENSE](LICENSE).
+
 ## Active Release
 
 * **Current / Latest:** [`mimirwell-v2.6.4/`](mimirwell-v2.6.4/README.md) — 8-crate Rust workspace, 8-hub React/TypeScript UI, SQLite schema `v30` (`PRAGMA user_version = 30`), `rust_decimal` double-entry ledger enforcement (`SUM(splits) == 0`), typed `thiserror` Tauri error taxonomy, production wash-sale simulation, and Vitest frontend test suite.

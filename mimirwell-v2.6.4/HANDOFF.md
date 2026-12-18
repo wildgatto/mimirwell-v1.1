@@ -50,3 +50,8 @@
 
 * *No open backlog items from `v2.6.1` remain.* Add new feature requests, bug fixes, or technical debt items here as they are scoped.
 
+## 5. Licensing and Risk Disclaimer
+
+* Added the GNU General Public License v3.0 or later as the repository-root `LICENSE`.
+* Added prominent personal-project, financial-advice, and use-at-your-own-risk disclaimers to the root README and active `v2.6.4` README.
+
