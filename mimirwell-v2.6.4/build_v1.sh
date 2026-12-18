@@ -12,7 +12,7 @@ npm --prefix ui install
 npm --prefix ui run build
 
 echo "==> 4. Building Tauri 2 desktop bundles (.deb, .rpm, .AppImage)..."
-APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build
+APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build --config '{"build":{"beforeBuildCommand":""}}'
 
 echo "==> Done! Artifacts:"
 echo "  CLI:     target/release/mimirwell-cli"
