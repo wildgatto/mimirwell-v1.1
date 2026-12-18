@@ -264,11 +264,39 @@ pub fn import_ofx_file(
     offset_account_id: &str,
 ) -> Result<usize> {
     let rows = parse_ofx_rows(path)?;
+    let descendant_ids = db.get_descendant_ids(target_account_id)?;
+    let child_accounts: Vec<crate::models::Account> = db
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.id != target_account_id && !a.closed && descendant_ids.contains(&a.id))
+        .collect();
+    let descendant_holdings: Vec<crate::models::Holding> = if child_accounts.is_empty() {
+        Vec::new()
+    } else {
+        db.list_holdings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| descendant_ids.contains(&h.account_id))
+            .collect()
+    };
     let mut imported = 0usize;
     for row in rows {
         if row.amount.is_zero() {
             continue;
         }
+        let row_target_id = if child_accounts.is_empty() {
+            target_account_id
+        } else {
+            match_statement_row_child_subaccount(
+                &child_accounts,
+                &descendant_holdings,
+                &row.description,
+                &row.memo,
+            )
+            .map(|a| a.id.as_str())
+            .unwrap_or(target_account_id)
+        };
         let tx_id = Uuid::new_v4().to_string();
         let tx = Transaction {
             id: tx_id.clone(),
@@ -283,7 +311,7 @@ pub fn import_ofx_file(
                 Split {
                     id: Uuid::new_v4().to_string(),
                     transaction_id: tx_id.clone(),
-                    account_id: target_account_id.into(),
+                    account_id: row_target_id.into(),
                     account_name: String::new(),
                     amount: row.amount,
                     memo: if row.memo.is_empty() {
@@ -877,6 +905,151 @@ fn match_child_subaccount<'a>(
                     best = Some((a, hits));
                 }
             }
+            if let Some((a, _)) = best {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+/// Attempts to match a statement transaction row (e.g., QFX/OFX investment row like
+/// `BUYOTHER — VFIAX — Vanguard 500 Index` or `REINVEST — Principal MidCap`) to an
+/// existing child sub-account under the selected parent account.
+fn match_statement_row_child_subaccount<'a>(
+    child_accounts: &'a [crate::models::Account],
+    holdings: &[crate::models::Holding],
+    description: &str,
+    memo: &str,
+) -> Option<&'a crate::models::Account> {
+    if child_accounts.is_empty() {
+        return None;
+    }
+    const OFX_PREFIXES: &[&str] = &[
+        "BUYOTHER", "SELLOTHER", "BUYMF", "SELLMF", "BUYSTOCK", "SELLSTOCK",
+        "BUYDEBT", "SELLDEBT", "BUYOPT", "SELLOPT", "REINVEST", "INCOME",
+        "TRANSFER", "INVEXPENSE", "RETOFCAP", "JRNLFUND", "JRNLSEC",
+        "DIV", "BUY", "SELL",
+    ];
+    let mut body = description.trim();
+    for sep in [" — ", " - ", ": "] {
+        if let Some((head, rest)) = body.split_once(sep) {
+            let h_up = head.trim().to_ascii_uppercase();
+            if OFX_PREFIXES.contains(&h_up.as_str()) {
+                body = rest.trim();
+                break;
+            }
+        }
+    }
+    let (ticker_cand, name_cand) = if let Some((first, rest)) = body.split_once(" — ").or_else(|| body.split_once(" - ")) {
+        let f = first.trim();
+        let looks_like_ticker = !f.is_empty()
+            && f.len() <= 10
+            && !f.contains(' ')
+            && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+        if looks_like_ticker {
+            (f, rest.trim())
+        } else {
+            ("", body)
+        }
+    } else {
+        let looks_like_ticker = !body.is_empty()
+            && body.len() <= 10
+            && !body.contains(' ')
+            && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+        if looks_like_ticker {
+            (body, "")
+        } else {
+            ("", body)
+        }
+    };
+
+    // 1. Direct holding ticker match under the selected parent account
+    if !ticker_cand.is_empty() {
+        if let Some(h) = holdings.iter().find(|h| h.ticker.eq_ignore_ascii_case(ticker_cand)) {
+            if let Some(c) = child_accounts.iter().find(|a| a.id == h.account_id) {
+                return Some(c);
+            }
+        }
+    }
+    let combined_lc = format!("{} {}", body, memo).to_ascii_lowercase();
+    for h in holdings {
+        let t_lc = h.ticker.trim().to_ascii_lowercase();
+        if t_lc.len() >= 2
+            && combined_lc
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == t_lc)
+        {
+            if let Some(c) = child_accounts.iter().find(|a| a.id == h.account_id) {
+                return Some(c);
+            }
+        }
+    }
+
+    let is_money_market = combined_lc.contains("money market")
+        || combined_lc.contains("spaxx")
+        || combined_lc.contains("fdrxx")
+        || combined_lc.contains("vmfxx")
+        || combined_lc.contains("swvxx")
+        || combined_lc.contains("core cash")
+        || combined_lc.contains("sweep")
+        || combined_lc.contains("stable value")
+        || combined_lc
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "cash");
+
+    // 2. Standard child sub-account matcher on parsed ticker + fund name
+    if !ticker_cand.is_empty() || !name_cand.is_empty() || is_money_market {
+        if let Some(c) = match_child_subaccount(child_accounts, ticker_cand, name_cand, is_money_market) {
+            return Some(c);
+        }
+    }
+    // 3. Fallback on memo text (many 401(k)/brokerage QFX files put the fund name in <MEMO>)
+    let memo_trim = memo.trim();
+    if !memo_trim.is_empty() {
+        if let Some(c) = match_child_subaccount(child_accounts, ticker_cand, memo_trim, is_money_market) {
+            return Some(c);
+        }
+    }
+    // 4. Unique distinctive word fallback (len >= 4, excluding generic finance stopwords)
+    const STOPWORDS: &[&str] = &[
+        "fund", "funds", "trust", "class", "index", "share", "shares", "plan",
+        "account", "investment", "investments", "retirement", "contribution",
+        "contributions", "dividend", "dividends", "transfer", "reinvest",
+        "reinvestment", "purchase", "sale", "expense", "income", "principal",
+        "vanguard", "fidelity", "schwab", "employer", "employee", "match",
+        "deferral", "payroll", "401k", "inst", "institutional", "admiral",
+        "select", "series", "portfolio", "core", "target", "date", "auto",
+    ];
+    let tokens: Vec<&str> = combined_lc
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4 && !STOPWORDS.contains(w))
+        .collect();
+    if !tokens.is_empty() {
+        let mut best: Option<(&crate::models::Account, usize)> = None;
+        let mut tied = false;
+        for a in child_accounts {
+            let n_lc = a.name.to_ascii_lowercase();
+            let hits = tokens.iter().filter(|w| n_lc.contains(**w)).count();
+            if hits == 0 {
+                continue;
+            }
+            match best {
+                None => {
+                    best = Some((a, hits));
+                    tied = false;
+                }
+                Some((_, bh)) if hits > bh => {
+                    best = Some((a, hits));
+                    tied = false;
+                }
+                Some((_, bh)) if hits == bh => {
+                    tied = true;
+                }
+                _ => {}
+            }
+        }
+        if !tied {
             if let Some((a, _)) = best {
                 return Some(a);
             }
@@ -2136,7 +2309,28 @@ pub fn preview_statement_import_filtered(
         }
     }
 
-    let existing = db.list_account_transactions_for_matching(target_account_id)?;
+    let descendant_ids = db.get_descendant_ids(target_account_id)?;
+    let all_accounts = db.list_accounts().unwrap_or_default();
+    let child_accounts: Vec<crate::models::Account> = all_accounts
+        .iter()
+        .filter(|a| a.id != target_account_id && !a.closed && descendant_ids.contains(&a.id))
+        .cloned()
+        .collect();
+    let acct_name_map: std::collections::HashMap<String, String> = child_accounts
+        .iter()
+        .map(|a| (a.id.clone(), a.name.clone()))
+        .collect();
+    let descendant_holdings: Vec<crate::models::Holding> = if child_accounts.is_empty() {
+        Vec::new()
+    } else {
+        db.list_holdings()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| descendant_ids.contains(&h.account_id))
+            .collect()
+    };
+
+    let existing = db.list_accounts_transactions_for_matching(&descendant_ids)?;
     let all_fitids = db.list_all_fitids()?;
     let rules = db.list_smart_rules().unwrap_or_default();
     let mut claimed_ids = std::collections::HashSet::<String>::new();
@@ -2147,15 +2341,37 @@ pub fn preview_statement_import_filtered(
     let mut duplicate_count = 0usize;
 
     for (idx, row) in rows.into_iter().enumerate() {
-        // 1. Exact FITID duplicate check (across entire ledger + within this file)
+        let matched_child = if child_accounts.is_empty() {
+            None
+        } else {
+            match_statement_row_child_subaccount(
+                &child_accounts,
+                &descendant_holdings,
+                &row.description,
+                &row.memo,
+            )
+        };
+        let child_id = matched_child.map(|a| a.id.clone());
+        let child_name = matched_child.map(|a| a.name.clone());
+
+        // 1. Exact FITID duplicate check (across target + child accounts, entire ledger, and within this file)
         let exact_target = row.fitid.as_ref().and_then(|fid| {
-            existing.iter().find(|(_, _, _, f, _, _)| f.as_deref() == Some(fid.as_str()))
+            existing.iter().find(|(_, _, _, f, _, _, _)| f.as_deref() == Some(fid.as_str()))
         });
 
-        if let Some((etx_id, etx_date, etx_desc, _, etx_amt, etx_rec)) = exact_target {
+        if let Some((etx_id, etx_date, etx_desc, _, etx_amt, etx_rec, etx_acct_id)) = exact_target {
             duplicate_count += 1;
             claimed_ids.insert(etx_id.clone());
             if let Some(ref fid) = row.fitid { seen_file_fitids.insert(fid.clone()); }
+            let row_child_id = if etx_acct_id != target_account_id {
+                Some(etx_acct_id.clone())
+            } else {
+                child_id
+            };
+            let row_child_name = row_child_id
+                .as_ref()
+                .and_then(|id| acct_name_map.get(id).cloned())
+                .or(child_name);
             candidates.push(crate::models::StatementImportCandidate {
                 row_index: idx,
                 date: row.date,
@@ -2175,6 +2391,8 @@ pub fn preview_statement_import_filtered(
                 suggested_payee: None,
                 matched_rule_pattern: None,
                 has_split_template: false,
+                matched_target_account_id: row_child_id,
+                matched_target_account_name: row_child_name,
             });
             continue;
         }
@@ -2202,6 +2420,8 @@ pub fn preview_statement_import_filtered(
                 suggested_payee: None,
                 matched_rule_pattern: None,
                 has_split_template: false,
+                matched_target_account_id: child_id,
+                matched_target_account_name: child_name,
             });
             continue;
         }
@@ -2228,13 +2448,15 @@ pub fn preview_statement_import_filtered(
                     suggested_payee: None,
                     matched_rule_pattern: None,
                     has_split_template: false,
+                    matched_target_account_id: child_id,
+                    matched_target_account_name: child_name,
                 });
                 continue;
             }
         }
 
-        // 2. Potential match: same amount on target account within +/- 4 days
-        let mut best: Option<(i64, bool, &(String, String, String, Option<String>, Decimal, String))> = None;
+        // 2. Potential match: same amount on target account (or child sub-account) within +/- 4 days
+        let mut best: Option<(i64, bool, &(String, String, String, Option<String>, Decimal, String, String))> = None;
         let row_desc_lc = row.description.to_ascii_lowercase();
         for etx in &existing {
             if claimed_ids.contains(&etx.0) || etx.4 != row.amount {
@@ -2272,6 +2494,15 @@ pub fn preview_statement_import_filtered(
         if let Some((_, _, etx)) = best {
             matched_count += 1;
             claimed_ids.insert(etx.0.clone());
+            let row_child_id = if etx.6 != target_account_id {
+                Some(etx.6.clone())
+            } else {
+                child_id
+            };
+            let row_child_name = row_child_id
+                .as_ref()
+                .and_then(|id| acct_name_map.get(id).cloned())
+                .or(child_name);
             candidates.push(crate::models::StatementImportCandidate {
                 row_index: idx,
                 date: row.date,
@@ -2291,6 +2522,8 @@ pub fn preview_statement_import_filtered(
                 suggested_payee,
                 matched_rule_pattern,
                 has_split_template,
+                matched_target_account_id: row_child_id,
+                matched_target_account_name: row_child_name,
             });
         } else {
             new_count += 1;
@@ -2313,6 +2546,8 @@ pub fn preview_statement_import_filtered(
                 suggested_payee,
                 matched_rule_pattern,
                 has_split_template,
+                matched_target_account_id: child_id,
+                matched_target_account_name: child_name,
             });
         }
     }
@@ -2588,6 +2823,7 @@ mod csv_import_tests {
                 create_account_name: None,
                 create_account_type: None,
                 normalized_payee: None,
+                target_account_id: None,
             })
             .collect();
 
@@ -2703,5 +2939,139 @@ mod csv_import_tests {
         let _ = std::fs::remove_file(&csv_path);
         assert!(audit_n >= 1);
         assert!(csv_text.contains("Timestamp,Action,EntityType,EntityId,Summary,DetailsJson"));
+    }
+
+    #[test]
+    fn test_statement_import_matches_child_subaccounts_under_parent() {
+        let db = Database::open_in_memory().unwrap();
+        let parent = db
+            .upsert_account(&crate::models::Account {
+                id: String::new(),
+                name: "Principal 401(k)".into(),
+                account_type: crate::models::AccountType::Asset,
+                parent_id: None,
+                currency: "USD".into(),
+                tax_bucket: crate::models::TaxBucket::Traditional,
+                owner: "Primary".into(),
+                is_liquid: false,
+                asset_category: "Retirement".into(),
+                linked_asset_id: None,
+                hidden: false,
+                closed: false,
+                beneficiary: String::new(),
+            })
+            .unwrap();
+        let child_v500 = db
+            .upsert_account(&crate::models::Account {
+                id: String::new(),
+                name: "Vanguard 500 Index".into(),
+                account_type: crate::models::AccountType::Asset,
+                parent_id: Some(parent.clone()),
+                currency: "USD".into(),
+                tax_bucket: crate::models::TaxBucket::Traditional,
+                owner: "Primary".into(),
+                is_liquid: false,
+                asset_category: "Retirement".into(),
+                linked_asset_id: None,
+                hidden: false,
+                closed: false,
+                beneficiary: String::new(),
+            })
+            .unwrap();
+        let child_midcap = db
+            .upsert_account(&crate::models::Account {
+                id: String::new(),
+                name: "Principal MidCap".into(),
+                account_type: crate::models::AccountType::Asset,
+                parent_id: Some(parent.clone()),
+                currency: "USD".into(),
+                tax_bucket: crate::models::TaxBucket::Traditional,
+                owner: "Primary".into(),
+                is_liquid: false,
+                asset_category: "Retirement".into(),
+                linked_asset_id: None,
+                hidden: false,
+                closed: false,
+                beneficiary: String::new(),
+            })
+            .unwrap();
+        let offset = db
+            .upsert_account(&crate::models::Account {
+                id: String::new(),
+                name: "401(k) Contributions".into(),
+                account_type: crate::models::AccountType::Income,
+                parent_id: None,
+                currency: "USD".into(),
+                tax_bucket: crate::models::TaxBucket::Taxable,
+                owner: "Primary".into(),
+                is_liquid: true,
+                asset_category: "Income".into(),
+                linked_asset_id: None,
+                hidden: false,
+                closed: false,
+                beneficiary: String::new(),
+            })
+            .unwrap();
+
+        let qfx = r#"OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+CHARSET:1252
+
+<OFX>
+<INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>
+<INVACCTFROM><BROKERID>principal.com<ACCTID>401K-9999</INVACCTFROM>
+<INVTRANLIST>
+<BUYOTHER><INVBUY><INVTRAN><FITID>P401K-CHILD-1<DTTRADE>20261201120000<MEMO>Payroll Contribution</INVTRAN><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-500.00</INVBUY></BUYOTHER>
+<REINVEST><INVTRAN><FITID>P401K-CHILD-2<DTTRADE>20261205120000<MEMO>Dividend Reinvest</INVTRAN><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>42.50</REINVEST>
+<INVEXPENSE><INVTRAN><FITID>P401K-CHILD-3<DTTRADE>20261210120000<MEMO>Quarterly Plan Admin Fee</INVTRAN><TOTAL>-10.00</INVEXPENSE>
+</INVTRANLIST>
+</INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>
+<SECLISTMSGSRSV1><SECLIST>
+<MFINFO><SECINFO><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><SECNAME>Vanguard 500 Index Institutional<TICKER>VFIAX</SECINFO></MFINFO>
+<MFINFO><SECINFO><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><SECNAME>Principal MidCap R6<TICKER>PMAQX</SECINFO></MFINFO>
+</SECLIST></SECLISTMSGSRSV1>
+</OFX>"#;
+        let tmp = std::env::temp_dir().join("mimirwell_test_child_subaccount_match.qfx");
+        std::fs::write(&tmp, qfx).unwrap();
+
+        let preview = preview_statement_import(&db, &tmp, &parent, None).unwrap();
+        assert_eq!(preview.total_rows, 3);
+        assert_eq!(preview.candidates[0].matched_target_account_id.as_deref(), Some(child_v500.as_str()));
+        assert_eq!(preview.candidates[1].matched_target_account_id.as_deref(), Some(child_midcap.as_str()));
+        assert_eq!(preview.candidates[2].matched_target_account_id, None);
+
+        let decisions: Vec<crate::models::StatementImportDecision> = preview
+            .candidates
+            .iter()
+            .map(|c| crate::models::StatementImportDecision {
+                date: c.date.clone(),
+                description: c.description.clone(),
+                amount: c.amount,
+                memo: c.memo.clone(),
+                fitid: c.fitid.clone(),
+                action: c.default_action.clone(),
+                matched_tx_id: c.matched_tx_id.clone(),
+                offset_account_id: None,
+                create_account_name: None,
+                create_account_type: None,
+                normalized_payee: None,
+                target_account_id: c.matched_target_account_id.clone(),
+            })
+            .collect();
+        let res = commit_statement_import(&db, &parent, &offset, &decisions).unwrap();
+        assert_eq!(res.imported, 3);
+        assert_eq!(res.failed, 0);
+
+        let v500_rows = db.get_account_register(Some(&child_v500), false, None).unwrap();
+        assert_eq!(v500_rows.len(), 1);
+        let midcap_rows = db.get_account_register(Some(&child_midcap), false, None).unwrap();
+        assert_eq!(midcap_rows.len(), 1);
+
+        // Re-previewing should detect all 3 as exact_fitid duplicates across parent + child accounts
+        let preview2 = preview_statement_import(&db, &tmp, &parent, None).unwrap();
+        assert_eq!(preview2.duplicate_count, 3);
+        assert_eq!(preview2.new_count, 0);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

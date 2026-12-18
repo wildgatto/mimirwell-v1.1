@@ -1650,6 +1650,45 @@ impl Database {
         self.insert_transaction_with_review(tx_in, false)
     }
 
+    /// Unbounded lookup of all transactions touching any account in `account_ids` (parent + child sub-accounts)
+    /// for statement matching, returning `(tx_id, date, description, fitid, amount, reconcile_state, account_id)`.
+    pub fn list_accounts_transactions_for_matching(
+        &self,
+        account_ids: &HashSet<String>,
+    ) -> Result<Vec<(String, String, String, Option<String>, Decimal, String, String)>> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.date, t.description, t.fitid, s.amount, s.reconcile_state, s.account_id
+             FROM transactions t
+             JOIN splits s ON s.transaction_id = t.id
+             WHERE s.account_id = ?1
+             ORDER BY t.date DESC, t.id DESC",
+        )?;
+        for aid in account_ids {
+            let rows = stmt.query_map(params![aid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, date, desc, fitid, amt_s, rec, acct_id) = row?;
+                let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
+                out.push((id, date, desc, fitid, amt, rec, acct_id));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        Ok(out)
+    }
+
     /// Unbounded lookup of all transactions touching `account_id` (no LIMIT 300) for statement matching.
     pub fn list_account_transactions_for_matching(&self, account_id: &str) -> Result<Vec<(String, String, String, Option<String>, Decimal, String)>> {
         let mut stmt = self.conn.prepare(
@@ -1747,10 +1786,16 @@ impl Database {
                 }
                 "match" => {
                     if let Some(ref tx_id) = d.matched_tx_id {
+                        let row_target_id = d
+                            .target_account_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(target_account_id);
                         if let Err(e) = tx.execute(
                             "UPDATE splits SET reconcile_state = 'C'
                              WHERE transaction_id = ?1 AND account_id = ?2 AND reconcile_state = 'N'",
-                            params![tx_id, target_account_id],
+                            params![tx_id, row_target_id],
                         ) {
                             failed += 1;
                             if first_error.is_none() { first_error = Some(e.to_string()); }
@@ -1836,9 +1881,15 @@ impl Database {
                         if first_error.is_none() { first_error = Some(e.to_string()); }
                         continue;
                     }
+                    let row_target_id = d
+                        .target_account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(target_account_id);
                     let s_acct = d.amount;
                     let target_cur: String = tx
-                        .query_row("SELECT currency FROM accounts WHERE id = ?1", params![target_account_id], |r| r.get(0))
+                        .query_row("SELECT currency FROM accounts WHERE id = ?1", params![row_target_id], |r| r.get(0))
                         .unwrap_or_else(|_| "USD".into());
                     let off_cur: String = tx
                         .query_row("SELECT currency FROM accounts WHERE id = ?1", params![&row_offset_id], |r| r.get(0))
@@ -1855,7 +1906,7 @@ impl Database {
                     let s1 = tx.execute(
                         "INSERT INTO splits (id, transaction_id, account_id, amount, memo, reconcile_state, currency, base_amount)
                          VALUES (?1, ?2, ?3, ?4, ?5, 'C', ?6, ?7)",
-                        params![Uuid::new_v4().to_string(), tx_id, target_account_id, s_acct.to_string(), d.memo, target_cur, b1.to_string()],
+                        params![Uuid::new_v4().to_string(), tx_id, row_target_id, s_acct.to_string(), d.memo, target_cur, b1.to_string()],
                     );
                     let mut split_err = s1.err();
                     // If user didn't override the offset account and the matched rule has a multi-split template,
@@ -11508,6 +11559,7 @@ mod v125_tests {
             create_account_name: Some("Travel Card".into()),
             create_account_type: Some("Liability".into()),
             normalized_payee: Some("Travel Card Payment".into()),
+            target_account_id: None,
         }];
         let res = db.commit_statement_decisions_batch(&chk, &uncat, &decisions).unwrap();
         assert_eq!(res.imported, 1);

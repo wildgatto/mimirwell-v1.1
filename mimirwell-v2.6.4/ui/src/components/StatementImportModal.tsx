@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccountTreeNode,
   AiCategorySuggestion,
@@ -64,6 +64,7 @@ export function StatementImportModal({
   const [aiProgress, setAiProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const cancelRef = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [targetOverrides, setTargetOverrides] = useState<Record<number, string>>({});
   const [quickAcct, setQuickAcct] = useState<{
     rowIndex: number;
     name: string;
@@ -71,7 +72,35 @@ export function StatementImportModal({
     assetCategory: string;
   } | null>(null);
 
+  useEffect(() => {
+    setTargetOverrides({});
+  }, [preview, activeTarget]);
+
+  const { parentNode, childTargetNodes } = useMemo(() => {
+    const parent = tree.find((n) => n.account.id === activeTarget) ?? null;
+    if (!parent) return { parentNode: null, childTargetNodes: [] as AccountTreeNode[] };
+    const parentMap = new Map<string, string | null>();
+    tree.forEach((n) => parentMap.set(n.account.id, n.account.parent_id ?? null));
+    const isDescendant = (id: string): boolean => {
+      let cur = parentMap.get(id) ?? null;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        if (cur === activeTarget) return true;
+        seen.add(cur);
+        cur = parentMap.get(cur) ?? null;
+      }
+      return false;
+    };
+    const children = tree.filter((n) => !n.account.closed && isDescendant(n.account.id));
+    return { parentNode: parent, childTargetNodes: children };
+  }, [tree, activeTarget]);
+
   if (!preview) return null;
+
+  const autoMatchedSubCount =
+    childTargetNodes.length > 0
+      ? preview.candidates.filter((c) => Boolean(c.matched_target_account_id)).length
+      : 0;
 
   const runCategorize = async (forceOffline: boolean) => {
     const toCategorize = preview.candidates.filter(
@@ -157,6 +186,14 @@ export function StatementImportModal({
               <span className="badge badge-strong">{preview.new_count} New</span>{' '}
               <span className="badge badge-watch">{preview.matched_count} Potential Matches</span>{' '}
               <span className="badge badge-hold">{preview.duplicate_count} Exact Duplicates</span>
+              {childTargetNodes.length > 0 && (
+                <>
+                  {' '}
+                  <span className="badge" style={{ background: 'var(--sky-soft)', color: 'var(--sky)' }}>
+                    {autoMatchedSubCount}/{preview.total_rows} Sub-Account Matched
+                  </span>
+                </>
+              )}
             </div>
           </div>
           <button className="btn" onClick={onClose}>Close</button>
@@ -323,6 +360,7 @@ export function StatementImportModal({
               <tr>
                 <th>Date</th>
                 <th>Statement Entry</th>
+                {childTargetNodes.length > 0 && <th>Target Sub-Account</th>}
                 <th className="num">Amount</th>
                 <th>Category / Transfer Account</th>
                 <th>Existing Ledger Match</th>
@@ -372,6 +410,32 @@ export function StatementImportModal({
                         </div>
                       )}
                     </td>
+                    {childTargetNodes.length > 0 && (
+                      <td style={{ minWidth: 180 }}>
+                        <select
+                          style={{ width: '100%', fontSize: 12 }}
+                          value={targetOverrides[c.row_index] ?? c.matched_target_account_id ?? activeTarget}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setTargetOverrides((prev) => ({ ...prev, [c.row_index]: v }));
+                          }}
+                        >
+                          <option value={activeTarget}>
+                            [Parent] {parentNode?.account.name ?? 'Selected Account'}
+                          </option>
+                          {childTargetNodes.map((n) => (
+                            <option key={n.account.id} value={n.account.id}>
+                              {n.account.name}
+                            </option>
+                          ))}
+                        </select>
+                        {!targetOverrides[c.row_index] && c.matched_target_account_name && (
+                          <div style={{ fontSize: 10, color: 'var(--accent)', marginTop: 2 }}>
+                            Auto-matched under {parentNode?.account.name}
+                          </div>
+                        )}
+                      </td>
+                    )}
                     <td className="num" style={{ whiteSpace: 'nowrap', fontFamily: 'monospace' }}>{c.amount}</td>
                     <td style={{ minWidth: 210 }}>
                       {act === 'import' ? (
@@ -517,15 +581,18 @@ export function StatementImportModal({
                   const decisions: StatementImportDecision[] = preview.candidates.map((c) => {
                     const ov = rowOverrides[c.row_index];
                     const sugg = aiSuggestions[c.row_index];
-                    const offsetId = ov ? ov.offsetAccountId || null : sugg?.matched_account_id ?? null;
+                    const offsetId = ov
+                      ? ov.offsetAccountId || null
+                      : sugg?.matched_account_id ?? c.suggested_account_id ?? null;
                     const createName = ov
                       ? ov.offsetAccountId
                         ? null
                         : ov.createName || null
-                      : sugg?.matched_account_id
+                      : sugg?.matched_account_id || c.suggested_account_id
                         ? null
                         : sugg?.proposed_new_account_name ?? null;
                     const createType = ov ? ov.createType || null : sugg?.proposed_account_type ?? null;
+                    const chosenTarget = targetOverrides[c.row_index] ?? c.matched_target_account_id ?? null;
                     return {
                       date: c.date,
                       description: c.description,
@@ -538,6 +605,7 @@ export function StatementImportModal({
                       create_account_name: createName,
                       create_account_type: createType,
                       normalized_payee: sugg?.normalized_payee ?? null,
+                      target_account_id: chosenTarget && chosenTarget !== activeTarget ? chosenTarget : null,
                     };
                   });
                   const res = await api.commitStatementImport(activeTarget, activeOffset, decisions);

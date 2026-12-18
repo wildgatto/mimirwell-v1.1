@@ -574,6 +574,10 @@ pub struct StatementImportCandidate {
     pub matched_rule_pattern: Option<String>,
     #[serde(default)]
     pub has_split_template: bool,
+    #[serde(default)]
+    pub matched_target_account_id: Option<String>,
+    #[serde(default)]
+    pub matched_target_account_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +611,8 @@ pub struct StatementImportDecision {
     pub create_account_type: Option<String>,
     #[serde(default)]
     pub normalized_payee: Option<String>,
+    #[serde(default)]
+    pub target_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

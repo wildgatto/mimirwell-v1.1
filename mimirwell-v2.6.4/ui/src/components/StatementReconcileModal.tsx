@@ -259,10 +259,11 @@ export function StatementReconcileModal({
           fitid: c.fitid,
           action: 'import',
           matched_tx_id: null,
-          offset_account_id: offsetAcctId || null,
+          offset_account_id: c.suggested_account_id || offsetAcctId || null,
           create_account_name: null,
           create_account_type: null,
           normalized_payee: null,
+          target_account_id: c.matched_target_account_id ?? null,
         }));
 
       if (toImport.length > 0) {

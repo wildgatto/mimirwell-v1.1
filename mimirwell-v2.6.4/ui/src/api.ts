@@ -438,6 +438,8 @@ export interface StatementImportCandidate {
   suggested_payee?: string | null;
   matched_rule_pattern?: string | null;
   has_split_template?: boolean;
+  matched_target_account_id?: string | null;
+  matched_target_account_name?: string | null;
 }
 
 export interface StatementImportPreview {
@@ -464,6 +466,7 @@ export interface StatementImportDecision {
   create_account_name?: string | null;
   create_account_type?: string | null;
   normalized_payee?: string | null;
+  target_account_id?: string | null;
 }
 
 export interface StatementImportCommitResult {
