@@ -578,6 +578,12 @@ pub struct StatementImportCandidate {
     pub matched_target_account_id: Option<String>,
     #[serde(default)]
     pub matched_target_account_name: Option<String>,
+    #[serde(default)]
+    pub ticker: Option<String>,
+    #[serde(default)]
+    pub shares: Option<Decimal>,
+    #[serde(default)]
+    pub unit_price: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +619,12 @@ pub struct StatementImportDecision {
     pub normalized_payee: Option<String>,
     #[serde(default)]
     pub target_account_id: Option<String>,
+    #[serde(default)]
+    pub ticker: Option<String>,
+    #[serde(default)]
+    pub shares: Option<Decimal>,
+    #[serde(default)]
+    pub unit_price: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

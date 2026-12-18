@@ -264,6 +264,9 @@ export function StatementReconcileModal({
           create_account_type: null,
           normalized_payee: null,
           target_account_id: c.matched_target_account_id ?? null,
+          ticker: c.ticker ?? null,
+          shares: c.shares ?? null,
+          unit_price: c.unit_price ?? null,
         }));
 
       if (toImport.length > 0) {

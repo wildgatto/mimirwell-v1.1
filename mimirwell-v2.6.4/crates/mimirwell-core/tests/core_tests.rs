@@ -426,6 +426,9 @@ fn v180_property_business_rules_sync_and_mobile_work_offline() {
                 create_account_type: None,
                 normalized_payee: None,
                 target_account_id: None,
+                ticker: None,
+                shares: None,
+                unit_price: None,
             }],
         )
         .unwrap();

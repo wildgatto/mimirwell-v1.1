@@ -997,7 +997,20 @@ export function CashFlowHub({
                                 <div className="row" style={{ gap: 7 }}>
                                   <span className="avatar-chip">{initials}</span>
                                   <span>{row.description}</span>
-                                  {row.needs_review && <span className="badge badge-buy">Review</span>}
+                                  {row.needs_review && (
+                                    <span
+                                      className="badge badge-buy"
+                                      style={{ cursor: 'pointer' }}
+                                      title="Click to mark reviewed"
+                                      onClick={async (e) => {
+                                        e.stopPropagation();
+                                        notify(await api.bulkSetNeedsReview([row.id], false));
+                                        loadRegister();
+                                      }}
+                                    >
+                                      Review
+                                    </span>
+                                  )}
                                   {rowReceipts.length > 0 && <span className="badge badge-strong">Receipt ({rowReceipts.length})</span>}
                                   {(row.tags ?? []).map((tg) => (
                                     <span key={tg} className="badge badge-hold" style={{ cursor: 'pointer' }} onClick={(e) => { e.stopPropagation(); setSearch(`#${tg}`); }}>#{tg}</span>
@@ -1009,6 +1022,20 @@ export function CashFlowHub({
                               <td className={`num ${parseFloat(row.account_amount) < 0 ? 'neg' : 'pos'}`}>{fmtUsd(row.account_amount)}</td>
                               {selectedAcctId && <td className="num">{row.running_balance !== null ? fmtUsd(row.running_balance) : '—'}</td>}
                               <td className="num" onClick={(e) => e.stopPropagation()}>
+                                {row.needs_review && (
+                                  <>
+                                    <button
+                                      className="btn btn-primary"
+                                      title="Mark transaction reviewed"
+                                      onClick={async () => {
+                                        notify(await api.bulkSetNeedsReview([row.id], false));
+                                        loadRegister();
+                                      }}
+                                    >
+                                      Reviewed ✓
+                                    </button>{' '}
+                                  </>
+                                )}
                                 {row.reconcile_state === 'R' && (
                                   <button className="btn" onClick={async () => { notify(await api.unreconcileTransaction(row.id)); loadRegister(); }}>Unlock</button>
                                 )}{' '}

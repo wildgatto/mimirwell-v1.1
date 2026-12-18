@@ -479,6 +479,23 @@ export function PortfolioHub({
               >
                 Repair $0.00 Brokerage Splits
               </button>
+              {portLedgerRows.some((r) => r.needs_review) && (
+                <button
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    try {
+                      const ids = portLedgerRows.filter((r) => r.needs_review).map((r) => r.id);
+                      notify(await api.bulkSetNeedsReview(ids, false));
+                      await reloadPortLedger();
+                      await onRefresh();
+                    } catch (e) {
+                      notify(`${e}`);
+                    }
+                  }}
+                >
+                  Mark All Reviewed ({portLedgerRows.filter((r) => r.needs_review).length})
+                </button>
+              )}
             </div>
           </div>
 
@@ -596,7 +613,24 @@ export function PortfolioHub({
                     <td className="tabular">{row.date}</td>
                     <td>
                       {row.description}
-                      {row.needs_review && <span className="badge badge-warn" style={{ marginLeft: 6 }}>Review</span>}
+                      {row.needs_review && (
+                        <span
+                          className="badge badge-warn"
+                          style={{ marginLeft: 6, cursor: 'pointer' }}
+                          title="Click to mark reviewed"
+                          onClick={async () => {
+                            try {
+                              notify(await api.bulkSetNeedsReview([row.id], false));
+                              await reloadPortLedger();
+                              await onRefresh();
+                            } catch (e) {
+                              notify(`${e}`);
+                            }
+                          }}
+                        >
+                          Review
+                        </span>
+                      )}
                     </td>
                     <td style={{ color: 'var(--muted)', fontSize: 12 }}>{row.transfer_summary}</td>
                     <td><span className="badge badge-hold">{row.reconcile_state}</span></td>
@@ -606,6 +640,23 @@ export function PortfolioHub({
                     <td className="num">{row.running_balance !== null ? fmtUsd(row.running_balance) : '—'}</td>
                     <td>
                       <div style={{ display: 'flex', gap: 4 }}>
+                        {row.needs_review && (
+                          <button
+                            className="btn btn-sm btn-primary"
+                            title="Mark transaction reviewed"
+                            onClick={async () => {
+                              try {
+                                notify(await api.bulkSetNeedsReview([row.id], false));
+                                await reloadPortLedger();
+                                await onRefresh();
+                              } catch (e) {
+                                notify(`${e}`);
+                              }
+                            }}
+                          >
+                            Reviewed ✓
+                          </button>
+                        )}
                         {row.reconcile_state === 'R' && (
                           <button
                             className="btn btn-sm"

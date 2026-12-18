@@ -606,6 +606,9 @@ export function StatementImportModal({
                       create_account_type: createType,
                       normalized_payee: sugg?.normalized_payee ?? null,
                       target_account_id: chosenTarget && chosenTarget !== activeTarget ? chosenTarget : null,
+                      ticker: c.ticker ?? null,
+                      shares: c.shares ?? null,
+                      unit_price: c.unit_price ?? null,
                     };
                   });
                   const res = await api.commitStatementImport(activeTarget, activeOffset, decisions);

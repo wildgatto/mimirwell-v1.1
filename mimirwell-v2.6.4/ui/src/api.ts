@@ -440,6 +440,9 @@ export interface StatementImportCandidate {
   has_split_template?: boolean;
   matched_target_account_id?: string | null;
   matched_target_account_name?: string | null;
+  ticker?: string | null;
+  shares?: string | null;
+  unit_price?: string | null;
 }
 
 export interface StatementImportPreview {
@@ -467,6 +470,9 @@ export interface StatementImportDecision {
   create_account_type?: string | null;
   normalized_payee?: string | null;
   target_account_id?: string | null;
+  ticker?: string | null;
+  shares?: string | null;
+  unit_price?: string | null;
 }
 
 export interface StatementImportCommitResult {

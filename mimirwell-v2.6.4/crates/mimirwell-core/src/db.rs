@@ -1778,6 +1778,7 @@ impl Database {
         }
 
         let mut imported_bill_checks: Vec<(String, String, Decimal)> = Vec::new();
+        let mut imported_holding_updates: Vec<(String, String, String, Decimal, Decimal, Option<Decimal>)> = Vec::new();
         let tx = self.conn.unchecked_transaction()?;
         for d in decisions {
             match d.action.as_str() {
@@ -2006,6 +2007,19 @@ impl Database {
                     }
                     imported += 1;
                     imported_bill_checks.push((d.date.clone(), desc, d.amount));
+                    if let (Some(ref tkr), Some(qty)) = (&d.ticker, d.shares) {
+                        let clean_tkr = tkr.trim();
+                        if !clean_tkr.is_empty() && !qty.is_zero() {
+                            imported_holding_updates.push((
+                                row_target_id.to_string(),
+                                clean_tkr.to_string(),
+                                d.date.clone(),
+                                qty,
+                                d.amount,
+                                d.unit_price,
+                            ));
+                        }
+                    }
                 }
                 _ => {
                     skipped += 1;
@@ -2016,6 +2030,9 @@ impl Database {
         for (dt, desc, amt) in imported_bill_checks {
             let _ = self.match_and_advance_recurring_bill(&dt, &desc, amt);
         }
+        for (acct_id, tkr, dt, qty, amt, px) in imported_holding_updates {
+            let _ = self.apply_imported_holding_delta(&acct_id, &tkr, &dt, qty, amt, px);
+        }
         Ok(StatementImportCommitResult {
             imported,
             matched,
@@ -2023,6 +2040,132 @@ impl Database {
             failed,
             first_error,
         })
+    }
+
+    /// Applies a share/cost-basis delta from an imported investment statement row (QFX/OFX/CSV)
+    /// to the matching holding and tax lots in `target_account_id` (or its matching child sub-account).
+    pub fn apply_imported_holding_delta(
+        &self,
+        target_account_id: &str,
+        ticker: &str,
+        date: &str,
+        shares_delta: Decimal,
+        total_amount: Decimal,
+        unit_price: Option<Decimal>,
+    ) -> Result<()> {
+        let sym = ticker.trim().to_ascii_uppercase();
+        if sym.is_empty() || shares_delta.is_zero() {
+            return Ok(());
+        }
+        let holding_acct_id = self
+            .resolve_holding_account(target_account_id, &sym)
+            .unwrap_or_else(|_| target_account_id.to_string());
+        let holdings = self.list_holdings().unwrap_or_default();
+
+        // Prefer exact ticker match in holding_acct_id; if absent (e.g. CUSIP on a 401k CIT fund)
+        // and holding_acct_id has exactly 1 existing holding, update that holding rather than duplicating.
+        let existing_match = holdings
+            .iter()
+            .find(|h| h.account_id == holding_acct_id && h.ticker.eq_ignore_ascii_case(&sym))
+            .cloned()
+            .or_else(|| {
+                let in_acct: Vec<_> = holdings
+                    .iter()
+                    .filter(|h| {
+                        h.account_id == holding_acct_id
+                            && !h.ticker.eq_ignore_ascii_case("CASH")
+                    })
+                    .collect();
+                if in_acct.len() == 1 {
+                    Some(in_acct[0].clone())
+                } else {
+                    None
+                }
+            });
+
+        let derived_price = unit_price.filter(|p| *p > Decimal::ZERO).unwrap_or_else(|| {
+            if !total_amount.is_zero() {
+                (total_amount.abs() / shares_delta.abs()).round_dp(4)
+            } else {
+                Decimal::ZERO
+            }
+        });
+
+        if let Some(h) = existing_match {
+            let eff_sym = h.ticker.clone();
+            let new_shares = (h.shares + shares_delta).max(Decimal::ZERO);
+            let new_cb = if shares_delta > Decimal::ZERO {
+                h.cost_basis + total_amount.abs()
+            } else if !h.shares.is_zero() {
+                let ratio = (new_shares / h.shares).max(Decimal::ZERO);
+                (h.cost_basis * ratio).round_dp(2)
+            } else {
+                h.cost_basis
+            };
+            let eff_price = if derived_price > Decimal::ZERO {
+                derived_price
+            } else {
+                h.current_price
+            };
+            let _ = self.ensure_ticker_in_db(
+                &eff_sym,
+                None,
+                if eff_price > Decimal::ZERO { Some(eff_price) } else { None },
+                Some(&h.asset_class),
+                Some(&h.sector),
+            );
+            let _ = self.upsert_holding(
+                &holding_acct_id,
+                &eff_sym,
+                &h.asset_class,
+                &h.sector,
+                new_shares,
+                new_cb,
+                eff_price,
+                h.expense_ratio_pct,
+                h.dividend_yield_pct,
+            );
+            if shares_delta > Decimal::ZERO {
+                let bps = if derived_price > Decimal::ZERO {
+                    derived_price
+                } else {
+                    (total_amount.abs() / shares_delta).round_dp(4)
+                };
+                let _ = self.add_tax_lot(&holding_acct_id, &eff_sym, date, shares_delta, bps);
+            } else {
+                let _ = self.dispose_tax_lots(
+                    &holding_acct_id,
+                    &eff_sym,
+                    date,
+                    shares_delta.abs(),
+                    eff_price,
+                    "fifo",
+                    None,
+                );
+            }
+        } else if shares_delta > Decimal::ZERO {
+            let eff_price = derived_price;
+            let _ = self.ensure_ticker_in_db(
+                &sym,
+                None,
+                if eff_price > Decimal::ZERO { Some(eff_price) } else { None },
+                Some("Equity"),
+                Some("Unknown"),
+            );
+            let _ = self.upsert_holding(
+                &holding_acct_id,
+                &sym,
+                "Equity",
+                "Unknown",
+                shares_delta,
+                total_amount.abs(),
+                eff_price,
+                0.0,
+                0.0,
+            );
+            let _ = self.add_tax_lot(&holding_acct_id, &sym, date, shares_delta, eff_price);
+        }
+        Ok(())
     }
 
     pub fn mark_statement_match(&self, tx_id: &str, account_id: &str, fitid: Option<&str>) -> Result<()> {
@@ -11560,6 +11703,9 @@ mod v125_tests {
             create_account_type: Some("Liability".into()),
             normalized_payee: Some("Travel Card Payment".into()),
             target_account_id: None,
+            ticker: None,
+            shares: None,
+            unit_price: None,
         }];
         let res = db.commit_statement_decisions_batch(&chk, &uncat, &decisions).unwrap();
         assert_eq!(res.imported, 1);

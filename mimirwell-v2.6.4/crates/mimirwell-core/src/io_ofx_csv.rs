@@ -339,6 +339,16 @@ pub fn import_ofx_file(
         };
         if db.insert_transaction_with_review(&tx, true).is_ok() {
             imported += 1;
+            if let (Some(ref tkr), Some(qty)) = (&row.ticker, row.shares) {
+                let _ = db.apply_imported_holding_delta(
+                    row_target_id,
+                    tkr,
+                    &tx.date,
+                    qty,
+                    row_amount,
+                    row.unit_price,
+                );
+            }
         }
     }
     Ok(imported)
@@ -1696,6 +1706,9 @@ struct ParsedStatementRow {
     amount: Decimal,
     memo: String,
     fitid: Option<String>,
+    ticker: Option<String>,
+    shares: Option<Decimal>,
+    unit_price: Option<Decimal>,
 }
 
 fn parse_qif_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
@@ -1720,6 +1733,9 @@ fn parse_qif_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
                     amount,
                     memo: memo.clone(),
                     fitid: None,
+                    ticker: None,
+                    shares: None,
+                    unit_price: None,
                 });
             }
             amount = Decimal::ZERO;
@@ -1747,6 +1763,9 @@ fn parse_qif_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             amount,
             memo,
             fitid: None,
+            ticker: None,
+            shares: None,
+            unit_price: None,
         });
     }
     Ok(rows)
@@ -1805,7 +1824,7 @@ fn floor_char_boundary_safe(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn build_ofx_security_map(raw: &str, up_raw: &str) -> std::collections::HashMap<String, String> {
+fn build_ofx_security_map(raw: &str, up_raw: &str) -> std::collections::HashMap<String, (String, String)> {
     let mut map = std::collections::HashMap::new();
     let mut idx = 0usize;
     while let Some(rel) = up_raw[idx..].find("<SECINFO>") {
@@ -1824,11 +1843,11 @@ fn build_ofx_security_map(raw: &str, up_raw: &str) -> std::collections::HashMap<
         if !uid.is_empty() {
             let label = match (ticker.is_empty(), name.is_empty()) {
                 (false, false) => format!("{ticker} — {name}"),
-                (false, true) => ticker,
+                (false, true) => ticker.clone(),
                 (true, false) => name,
                 (true, true) => continue,
             };
-            map.insert(uid, label);
+            map.insert(uid, (ticker, label));
         }
     }
     map
@@ -1878,6 +1897,9 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             amount: amt,
             memo: if memo.is_empty() { "OFX Import".into() } else { memo },
             fitid: if fitid.is_empty() { None } else { Some(fitid) },
+            ticker: None,
+            shares: None,
+            unit_price: None,
         });
     }
 
@@ -1945,8 +1967,33 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             };
             let date = format_ofx_yyyymmdd(&dt).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
             let sec_id = extract_ofx_field(chunk, "UNIQUEID");
-            let sec_label = sec_map.get(&sec_id).cloned().unwrap_or_else(|| sec_id.clone());
+            let (sec_ticker, sec_label) = sec_map
+                .get(&sec_id)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), sec_id.clone()));
             let units_s = extract_ofx_field(chunk, "UNITS");
+            let mut units_dec = parse_ofx_decimal(&units_s);
+            if (inv_tag.starts_with("BUY") || inv_tag == "REINVEST") && units_dec < Decimal::ZERO {
+                units_dec = -units_dec;
+            } else if inv_tag.starts_with("SELL") && units_dec > Decimal::ZERO {
+                units_dec = -units_dec;
+            }
+            let unit_price_dec = parse_ofx_decimal(&extract_ofx_field(chunk, "UNITPRICE"));
+            let row_ticker = if !sec_ticker.trim().is_empty() {
+                Some(sec_ticker.trim().to_ascii_uppercase())
+            } else if !sec_id.trim().is_empty() {
+                Some(sec_id.trim().to_ascii_uppercase())
+            } else {
+                None
+            };
+            let row_shares = if !units_dec.is_zero() { Some(units_dec) } else { None };
+            let row_unit_price = if unit_price_dec > Decimal::ZERO {
+                Some(unit_price_dec)
+            } else if !units_dec.is_zero() && !amt.is_zero() {
+                Some((amt.abs() / units_dec.abs()).round_dp(4))
+            } else {
+                None
+            };
             let memo = unescape_ofx_xml(&extract_ofx_field(chunk, "MEMO"));
             let desc = if !memo.is_empty() && !sec_label.is_empty() && !memo.contains(&sec_label) {
                 format!("{memo} ({sec_label})")
@@ -1965,6 +2012,9 @@ fn parse_ofx_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
                 amount: amt,
                 memo: if memo.is_empty() { format!("OFX {inv_tag}") } else { memo },
                 fitid: if fitid.is_empty() { None } else { Some(fitid) },
+                ticker: row_ticker,
+                shares: row_shares,
+                unit_price: row_unit_price,
             });
         }
     }
@@ -2042,6 +2092,9 @@ fn parse_csv_rows(
             amount: amt,
             memo,
             fitid: Some(fitid),
+            ticker: None,
+            shares: None,
+            unit_price: None,
         });
     }
     Ok(rows)
@@ -2310,6 +2363,9 @@ fn parse_pdf_rows(path: &Path) -> Result<Vec<ParsedStatementRow>> {
             amount,
             memo: "PDF Extracted".into(),
             fitid: Some(fitid),
+            ticker: None,
+            shares: None,
+            unit_price: None,
         });
     }
     Ok(rows)
@@ -2454,6 +2510,9 @@ pub fn preview_statement_import_filtered(
                 has_split_template: false,
                 matched_target_account_id: row_child_id,
                 matched_target_account_name: row_child_name,
+                ticker: row.ticker,
+                shares: row.shares,
+                unit_price: row.unit_price,
             });
             continue;
         }
@@ -2483,6 +2542,9 @@ pub fn preview_statement_import_filtered(
                 has_split_template: false,
                 matched_target_account_id: child_id,
                 matched_target_account_name: child_name,
+                ticker: row.ticker,
+                shares: row.shares,
+                unit_price: row.unit_price,
             });
             continue;
         }
@@ -2511,6 +2573,9 @@ pub fn preview_statement_import_filtered(
                     has_split_template: false,
                     matched_target_account_id: child_id,
                     matched_target_account_name: child_name,
+                    ticker: row.ticker,
+                    shares: row.shares,
+                    unit_price: row.unit_price,
                 });
                 continue;
             }
@@ -2585,6 +2650,9 @@ pub fn preview_statement_import_filtered(
                 has_split_template,
                 matched_target_account_id: row_child_id,
                 matched_target_account_name: row_child_name,
+                ticker: row.ticker,
+                shares: row.shares,
+                unit_price: row.unit_price,
             });
         } else {
             new_count += 1;
@@ -2609,6 +2677,9 @@ pub fn preview_statement_import_filtered(
                 has_split_template,
                 matched_target_account_id: child_id,
                 matched_target_account_name: child_name,
+                ticker: row.ticker,
+                shares: row.shares,
+                unit_price: row.unit_price,
             });
         }
     }
@@ -2885,6 +2956,9 @@ mod csv_import_tests {
                 create_account_type: None,
                 normalized_payee: None,
                 target_account_id: None,
+                ticker: c.ticker.clone(),
+                shares: c.shares,
+                unit_price: c.unit_price,
             })
             .collect();
 
@@ -3083,8 +3157,8 @@ CHARSET:1252
 <INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>
 <INVACCTFROM><BROKERID>principal.com<ACCTID>401K-9999</INVACCTFROM>
 <INVTRANLIST>
-<BUYOTHER><INVBUY><INVTRAN><FITID>P401K-CHILD-1<DTTRADE>20261201120000<MEMO></INVTRAN><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-500.00</INVBUY></BUYOTHER>
-<REINVEST><INVTRAN><FITID>P401K-CHILD-2<DTTRADE>20261205120000<MEMO></INVTRAN><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><TOTAL>-42.50</REINVEST>
+<BUYOTHER><INVBUY><INVTRAN><FITID>P401K-CHILD-1<DTTRADE>20261201120000<MEMO></INVTRAN><SECID><UNIQUEID>922908710<UNIQUEIDTYPE>CUSIP</SECID><UNITS>10.0000<UNITPRICE>50.00<TOTAL>-500.00</INVBUY></BUYOTHER>
+<REINVEST><INVTRAN><FITID>P401K-CHILD-2<DTTRADE>20261205120000<MEMO></INVTRAN><SECID><UNIQUEID>74253Q747<UNIQUEIDTYPE>CUSIP</SECID><UNITS>1.2500<UNITPRICE>34.00<TOTAL>-42.50</REINVEST>
 <INVEXPENSE><INVTRAN><FITID>P401K-CHILD-3<DTTRADE>20261210120000<MEMO>Quarterly Plan Admin Fee</INVTRAN><TOTAL>-10.00</INVEXPENSE>
 </INVTRANLIST>
 </INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>
@@ -3121,6 +3195,9 @@ CHARSET:1252
                 create_account_type: None,
                 normalized_payee: None,
                 target_account_id: c.matched_target_account_id.clone(),
+                ticker: c.ticker.clone(),
+                shares: c.shares,
+                unit_price: c.unit_price,
             })
             .collect();
         let res = commit_statement_import(&db, &parent, &offset, &decisions).unwrap();
@@ -3131,6 +3208,13 @@ CHARSET:1252
         assert_eq!(v500_rows.len(), 1);
         let midcap_rows = db.get_account_register(Some(&child_midcap), false, None).unwrap();
         assert_eq!(midcap_rows.len(), 1);
+
+        // Verify holdings & share counts updated for both matched child sub-accounts
+        let holdings = db.list_holdings().unwrap();
+        let h_v500 = holdings.iter().find(|h| h.account_id == child_v500 && h.ticker == "VFIAX").unwrap();
+        assert_eq!(h_v500.shares, Decimal::from_str("10.0000").unwrap());
+        let h_midcap = holdings.iter().find(|h| h.account_id == child_midcap && h.ticker == "PMAQX").unwrap();
+        assert_eq!(h_midcap.shares, Decimal::from_str("1.2500").unwrap());
 
         // Re-previewing should detect all 3 as exact_fitid duplicates across parent + child accounts
         let preview2 = preview_statement_import(&db, &tmp, &parent, None).unwrap();
