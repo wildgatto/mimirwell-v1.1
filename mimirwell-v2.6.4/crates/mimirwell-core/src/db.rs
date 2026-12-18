@@ -1778,7 +1778,7 @@ impl Database {
         }
 
         let mut imported_bill_checks: Vec<(String, String, Decimal)> = Vec::new();
-        let mut imported_holding_updates: Vec<(String, String, String, Decimal, Decimal, Option<Decimal>)> = Vec::new();
+        let mut imported_holding_updates: Vec<(String, String, String, String, Decimal, Decimal, Option<Decimal>)> = Vec::new();
         let tx = self.conn.unchecked_transaction()?;
         for d in decisions {
             match d.action.as_str() {
@@ -2011,6 +2011,7 @@ impl Database {
                         let clean_tkr = tkr.trim();
                         if !clean_tkr.is_empty() && !qty.is_zero() {
                             imported_holding_updates.push((
+                                tx_id.clone(),
                                 row_target_id.to_string(),
                                 clean_tkr.to_string(),
                                 d.date.clone(),
@@ -2030,7 +2031,8 @@ impl Database {
         for (dt, desc, amt) in imported_bill_checks {
             let _ = self.match_and_advance_recurring_bill(&dt, &desc, amt);
         }
-        for (acct_id, tkr, dt, qty, amt, px) in imported_holding_updates {
+        for (tx_id, acct_id, tkr, dt, qty, amt, px) in imported_holding_updates {
+            let _ = self.mark_holding_tx_synced(&tx_id);
             let _ = self.apply_imported_holding_delta(&acct_id, &tkr, &dt, qty, amt, px);
         }
         Ok(StatementImportCommitResult {
@@ -2044,6 +2046,30 @@ impl Database {
 
     /// Applies a share/cost-basis delta from an imported investment statement row (QFX/OFX/CSV)
     /// to the matching holding and tax lots in `target_account_id` (or its matching child sub-account).
+    fn ensure_holding_tx_sync_table(&self) -> Result<()> {
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS holding_tx_sync (
+                transaction_id TEXT PRIMARY KEY,
+                synced_at TEXT NOT NULL
+            )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_holding_tx_synced(&self, tx_id: &str) -> Result<()> {
+        if tx_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.ensure_holding_tx_sync_table()?;
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO holding_tx_sync (transaction_id, synced_at) VALUES (?1, ?2)",
+            params![tx_id, now],
+        )?;
+        Ok(())
+    }
+
     pub fn apply_imported_holding_delta(
         &self,
         target_account_id: &str,
@@ -2057,10 +2083,18 @@ impl Database {
         if sym.is_empty() || shares_delta.is_zero() {
             return Ok(());
         }
-        let holding_acct_id = self
-            .resolve_holding_account(target_account_id, &sym)
-            .unwrap_or_else(|_| target_account_id.to_string());
-        let holdings = self.list_holdings().unwrap_or_default();
+        let holdings = self.list_holdings_raw().unwrap_or_default();
+        let desc = self.get_descendant_ids(target_account_id).unwrap_or_default();
+        let holding_acct_id = holdings
+            .iter()
+            .find(|h| h.account_id == target_account_id && h.ticker.eq_ignore_ascii_case(&sym))
+            .or_else(|| {
+                holdings
+                    .iter()
+                    .find(|h| desc.contains(&h.account_id) && h.ticker.eq_ignore_ascii_case(&sym))
+            })
+            .map(|h| h.account_id.clone())
+            .unwrap_or_else(|| target_account_id.to_string());
 
         // Prefer exact ticker match in holding_acct_id; if absent (e.g. CUSIP on a 401k CIT fund)
         // and holding_acct_id has exactly 1 existing holding, update that holding rather than duplicating.
@@ -2125,6 +2159,9 @@ impl Database {
                 h.expense_ratio_pct,
                 h.dividend_yield_pct,
             );
+            if eff_price > Decimal::ZERO {
+                let _ = self.update_symbol_price_with_source(&eff_sym, eff_price, "qfx_import", true);
+            }
             if shares_delta > Decimal::ZERO {
                 let bps = if derived_price > Decimal::ZERO {
                     derived_price
@@ -2163,6 +2200,9 @@ impl Database {
                 0.0,
                 0.0,
             );
+            if eff_price > Decimal::ZERO {
+                let _ = self.update_symbol_price_with_source(&sym, eff_price, "qfx_import", true);
+            }
             let _ = self.add_tax_lot(&holding_acct_id, &sym, date, shares_delta, eff_price);
         }
         Ok(())
@@ -3125,6 +3165,10 @@ impl Database {
 
     pub fn list_holdings(&self) -> Result<Vec<Holding>> {
         let _ = self.sync_investment_portfolios();
+        self.list_holdings_raw()
+    }
+
+    fn list_holdings_raw(&self) -> Result<Vec<Holding>> {
         let mut stmt = self.conn.prepare(
             "SELECT h.id, h.account_id, a.name, a.tax_bucket, h.ticker, h.asset_class, h.sector, h.shares, h.cost_basis, h.current_price, h.expense_ratio_pct, h.dividend_yield_pct, COALESCE(t.last_price, '')
              FROM holdings h
@@ -3739,20 +3783,17 @@ impl Database {
         if rows == 0 {
             return Err(LedgerError::InvalidInput(format!("Holding {id} not found")));
         }
-        // Ensure ticker exists in tickers DB so dynamic pricing stays linked
-        let _ = self.upsert_ticker(&TickerRecord {
-            symbol: sym.clone(),
-            name: sym.clone(),
-            asset_class: asset_class.to_string(),
-            sector: sector.to_string(),
-            last_price: current_price,
-            currency: "USD".into(),
-            price_source: "manual".into(),
-            manual_override: false,
-            updated_at: Utc::now().to_rfc3339(),
-            exchange: String::new(),
-            prev_close: Decimal::ZERO,
-        });
+        // Ensure ticker exists in tickers DB without wiping existing manual_override locks
+        let _ = self.ensure_ticker_in_db(
+            &sym,
+            None,
+            if current_price > Decimal::ZERO { Some(current_price) } else { None },
+            Some(asset_class),
+            Some(sector),
+        );
+        if current_price > Decimal::ZERO {
+            let _ = self.update_symbol_price_with_source(&sym, current_price, "holding", true);
+        }
         Ok(())
     }
 
@@ -7550,7 +7591,98 @@ impl Database {
             )?;
             created += 1;
         }
+
+        // 2. Backfill share counts from any already-imported QFX/OFX investment ledger rows
+        // (e.g. `REINVEST 5.499435665 sh — FTIHX — ...` or `BUYOTHER 10.0 sh — VFIAX — ...`)
+        // that have not yet been applied to holdings.
+        let _ = self.ensure_holding_tx_sync_table();
+        let mut unsynced_rows: Vec<(String, String, String, String, Decimal, String)> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT t.id, t.date, t.description, s.account_id, s.amount, a.name
+             FROM transactions t
+             JOIN splits s ON s.transaction_id = t.id
+             JOIN accounts a ON a.id = s.account_id
+             WHERE t.fitid IS NOT NULL AND t.fitid != ''
+               AND a.account_type = 'Asset'
+               AND t.description LIKE '% sh %'
+               AND t.id NOT IN (SELECT transaction_id FROM holding_tx_sync)
+             ORDER BY t.date ASC, t.id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    let amt = Decimal::from_str(&r.4).unwrap_or(Decimal::ZERO);
+                    unsynced_rows.push((r.0, r.1, r.2, r.3, amt, r.5));
+                }
+            }
+        }
+        let mut synced_tx_ids: HashSet<String> = HashSet::new();
+        for (tx_id, dt, desc, acct_id, amt, acct_name) in unsynced_rows {
+            if synced_tx_ids.contains(&tx_id) {
+                continue;
+            }
+            let name_lc = acct_name.to_ascii_lowercase();
+            if name_lc == "cash" || name_lc.contains("money market") || name_lc.contains("core cash") {
+                continue;
+            }
+            let Some((signed_units, ticker)) = Self::parse_ofx_share_description(&desc) else {
+                continue;
+            };
+            if self.mark_holding_tx_synced(&tx_id).is_ok() {
+                synced_tx_ids.insert(tx_id);
+                if self
+                    .apply_imported_holding_delta(&acct_id, &ticker, &dt, signed_units, amt, None)
+                    .is_ok()
+                {
+                    created += 1;
+                }
+            }
+        }
+
         Ok(created)
+    }
+
+    /// Parses `<OFX_ACTION> <UNITS> sh — <TICKER> [— <NAME>]` from an imported QFX/OFX description.
+    fn parse_ofx_share_description(desc: &str) -> Option<(Decimal, String)> {
+        let (left, right) = desc.split_once(" sh — ").or_else(|| desc.split_once(" sh - "))?;
+        let mut parts = left.trim().split_whitespace();
+        let action = parts.next()?.to_ascii_uppercase();
+        let units_str = parts.next()?.replace(',', "");
+        let mut units = Decimal::from_str(&units_str).ok()?;
+        if units.is_zero() {
+            return None;
+        }
+        if action.starts_with("BUY") || action == "REINVEST" {
+            if units < Decimal::ZERO {
+                units = -units;
+            }
+        } else if action.starts_with("SELL") {
+            if units > Decimal::ZERO {
+                units = -units;
+            }
+        } else if action != "TRANSFER" {
+            return None;
+        }
+        let ticker_raw = right
+            .split(" — ")
+            .next()
+            .unwrap_or(right)
+            .split(" - ")
+            .next()
+            .unwrap_or(right)
+            .trim();
+        if ticker_raw.is_empty() || ticker_raw.len() > 16 || ticker_raw.contains(' ') {
+            return None;
+        }
+        Some((units, ticker_raw.to_ascii_uppercase()))
     }
 
     pub fn get_investment_rollups(&self) -> Result<Vec<AccountInvestmentRollup>> {

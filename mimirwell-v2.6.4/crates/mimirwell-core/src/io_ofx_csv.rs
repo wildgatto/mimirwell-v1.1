@@ -340,6 +340,7 @@ pub fn import_ofx_file(
         if db.insert_transaction_with_review(&tx, true).is_ok() {
             imported += 1;
             if let (Some(ref tkr), Some(qty)) = (&row.ticker, row.shares) {
+                let _ = db.mark_holding_tx_synced(&tx.id);
                 let _ = db.apply_imported_holding_delta(
                     row_target_id,
                     tkr,
@@ -3215,6 +3216,62 @@ CHARSET:1252
         assert_eq!(h_v500.shares, Decimal::from_str("10.0000").unwrap());
         let h_midcap = holdings.iter().find(|h| h.account_id == child_midcap && h.ticker == "PMAQX").unwrap();
         assert_eq!(h_midcap.shares, Decimal::from_str("1.2500").unwrap());
+
+        // Verify QFX unit prices were pulled into the Ticker DB and manual locks are respected
+        let tickers = db.list_tickers().unwrap();
+        let t_vfiax = tickers.iter().find(|t| t.symbol == "VFIAX").unwrap();
+        assert_eq!(t_vfiax.last_price, Decimal::from_str("50.00").unwrap());
+        assert_eq!(t_vfiax.price_source, "qfx_import");
+        db.set_ticker_manual_price("VFIAX", Decimal::from_str("99.99").unwrap(), true).unwrap();
+        db.apply_imported_holding_delta(
+            &child_v500,
+            "VFIAX",
+            "2026-12-12",
+            Decimal::from_str("0.5000").unwrap(),
+            Decimal::from_str("25.00").unwrap(),
+            Some(Decimal::from_str("50.00").unwrap()),
+        )
+        .unwrap();
+        let t_vfiax_locked = db.list_tickers().unwrap().into_iter().find(|t| t.symbol == "VFIAX").unwrap();
+        assert!(t_vfiax_locked.manual_override);
+        assert_eq!(t_vfiax_locked.last_price, Decimal::from_str("99.99").unwrap());
+
+        // Verify Sync Ledger to Holdings backfills already-imported QFX share rows idempotently
+        let pre_tx_id = "pre_patch_reinvest_tx".to_string();
+        db.insert_transaction(&crate::models::Transaction {
+            id: pre_tx_id.clone(),
+            date: "2026-12-11".into(),
+            description: "REINVEST 2.5000 sh — VFIAX — Vanguard 500 Index".into(),
+            fitid: Some("P401K-PRE-SYNC-1".into()),
+            splits: vec![
+                crate::models::Split {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    transaction_id: pre_tx_id.clone(),
+                    account_id: child_v500.clone(),
+                    account_name: String::new(),
+                    amount: Decimal::from_str("125.00").unwrap(),
+                    memo: "OFX REINVEST".into(),
+                    reconcile_state: "C".into(),
+                },
+                crate::models::Split {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    transaction_id: pre_tx_id,
+                    account_id: offset.clone(),
+                    account_name: String::new(),
+                    amount: Decimal::from_str("-125.00").unwrap(),
+                    memo: "OFX REINVEST".into(),
+                    reconcile_state: "N".into(),
+                },
+            ],
+        })
+        .unwrap();
+        let synced1 = db.sync_investment_portfolios().unwrap();
+        assert!(synced1 >= 1);
+        let synced2 = db.sync_investment_portfolios().unwrap();
+        assert_eq!(synced2, 0);
+        let holdings_after = db.list_holdings().unwrap();
+        let h_v500_after = holdings_after.iter().find(|h| h.account_id == child_v500 && h.ticker == "VFIAX").unwrap();
+        assert_eq!(h_v500_after.shares, Decimal::from_str("13.0000").unwrap());
 
         // Re-previewing should detect all 3 as exact_fitid duplicates across parent + child accounts
         let preview2 = preview_statement_import(&db, &tmp, &parent, None).unwrap();

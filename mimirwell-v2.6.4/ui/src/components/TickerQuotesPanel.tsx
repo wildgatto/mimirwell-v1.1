@@ -367,7 +367,26 @@ export const TickerQuotesPanel: React.FC<Props> = ({ notify, onPricesUpdated }) 
                     <input
                       type="checkbox"
                       checked={manualFlags[t.symbol] ?? t.manual_override}
-                      onChange={(e) => setManualFlags((f) => ({ ...f, [t.symbol]: e.target.checked }))}
+                      onChange={async (e) => {
+                        const locked = e.target.checked;
+                        setManualFlags((f) => ({ ...f, [t.symbol]: locked }));
+                        try {
+                          const draftPx = (priceDrafts[t.symbol] ?? t.last_price).trim();
+                          const usePx = draftPx && !Number.isNaN(Number(draftPx)) ? draftPx : t.last_price;
+                          await api.upsertTicker({
+                            ...t,
+                            last_price: usePx,
+                            price_source: locked ? 'manual' : t.price_source,
+                            manual_override: locked,
+                          });
+                          notify(`${t.symbol} manual price lock ${locked ? 'enabled' : 'disabled'}.`);
+                          await loadAll();
+                          onPricesUpdated();
+                        } catch (err) {
+                          setManualFlags((f) => ({ ...f, [t.symbol]: !locked }));
+                          notify(`Failed to save lock for ${t.symbol}: ${err}`);
+                        }
+                      }}
                     />
                     Lock
                   </label>

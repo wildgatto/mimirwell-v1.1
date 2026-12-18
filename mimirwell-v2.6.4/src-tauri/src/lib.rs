@@ -2371,19 +2371,16 @@ fn upsert_holding(
     db.upsert_holding(&account_id, &ticker, &asset_class, &sector, sh, cb, pr, expense_ratio_pct, dividend_yield_pct)
         .map_err(crate::AppError::from)?;
     let sym = ticker.trim().to_uppercase();
-    let _ = db.upsert_ticker(&mimirwell_core::TickerRecord {
-        symbol: sym.clone(),
-        name: sym,
-        asset_class,
-        sector,
-        last_price: pr,
-        currency: "USD".into(),
-        price_source: "manual".into(),
-        manual_override: false,
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        exchange: String::new(),
-        prev_close: Decimal::ZERO,
-    });
+    let _ = db.ensure_ticker_in_db(
+        &sym,
+        None,
+        if pr > Decimal::ZERO { Some(pr) } else { None },
+        Some(&asset_class),
+        Some(&sector),
+    );
+    if pr > Decimal::ZERO {
+        let _ = db.update_symbol_price_with_source(&sym, pr, "holding", true);
+    }
     Ok("Holding saved.".into())
 }
 
