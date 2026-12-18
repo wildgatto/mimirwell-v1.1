@@ -232,6 +232,7 @@ async fn list_ai_models(
 
 #[tauri::command]
 fn list_dashboards(state: State<'_, AppState>) -> AppResult<Vec<mimirwell_core::models::DashboardRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_dashboards().map_err(crate::AppError::from)
 }
@@ -243,12 +244,14 @@ fn upsert_dashboard(
     name: String,
     is_default: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_dashboard(id.as_deref(), &name, is_default).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_dashboard(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_dashboard(&id).map_err(crate::AppError::from)
 }
@@ -258,18 +261,21 @@ fn upsert_dashboard_widget(
     state: State<'_, AppState>,
     widget: mimirwell_core::models::DashboardWidgetRecord,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_dashboard_widget(&widget).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_dashboard_widget(state: State<'_, AppState>, widget_id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_dashboard_widget(&widget_id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn reset_dashboard_widgets(state: State<'_, AppState>, dashboard_id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.reset_dashboard_widgets(&dashboard_id).map_err(crate::AppError::from)
 }
@@ -286,6 +292,7 @@ async fn suggest_ai_categories(
     allow_auto_create: Option<bool>,
     force_offline: Option<bool>,
 ) -> AppResult<Vec<mimirwell_core::models::AiCategorySuggestion>> {
+    require_unlocked(&state)?;
     let (cfg, acct_opts) = {
         let db = state.db.lock().map_err(crate::AppError::from)?;
         let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
@@ -446,6 +453,7 @@ fn delete_transaction(state: State<AppState>, transaction_id: String) -> AppResu
 
 #[tauri::command]
 fn upsert_account(state: State<AppState>, mut account: mimirwell_core::Account) -> AppResult<String> {
+    require_unlocked(&state)?;
     if account.id.trim().is_empty() {
         account.id = uuid::Uuid::new_v4().to_string();
     }
@@ -463,6 +471,7 @@ fn reparent_accounts(
     account_ids: Vec<String>,
     new_parent_id: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     if account_ids.is_empty() {
         return Err("Select at least one account to move.".into());
     }
@@ -475,6 +484,7 @@ fn reparent_accounts(
 
 #[tauri::command]
 fn list_smart_rules(state: State<AppState>) -> AppResult<Vec<mimirwell_core::SmartRule>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_smart_rules().map_err(crate::AppError::from)
 }
@@ -488,6 +498,7 @@ fn upsert_smart_rule(
     target_account_id: String,
     priority: i32,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_smart_rule(id.as_deref(), &pattern, &normalized_payee, &target_account_id, priority)
         .map_err(crate::AppError::from)?;
@@ -526,6 +537,7 @@ fn upsert_smart_rule_full(
 
 #[tauri::command]
 fn delete_smart_rule(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_smart_rule(&id).map_err(crate::AppError::from)?;
     Ok("Smart rule deleted.".into())
@@ -538,6 +550,7 @@ fn preview_smart_rule(
     normalized_payee: String,
     target_account_id: String,
 ) -> AppResult<Vec<mimirwell_core::SmartRuleMatchPreview>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.preview_smart_rule(&pattern, &normalized_payee, &target_account_id)
         .map_err(crate::AppError::from)
@@ -545,6 +558,7 @@ fn preview_smart_rule(
 
 #[tauri::command]
 fn apply_smart_rules(state: State<AppState>, only_needs_review: bool) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let (matched, recat) = db.apply_smart_rules(only_needs_review).map_err(crate::AppError::from)?;
     Ok(format!("Applied rules to {matched} transaction(s) ({recat} recategorized)."))
@@ -552,12 +566,14 @@ fn apply_smart_rules(state: State<AppState>, only_needs_review: bool) -> AppResu
 
 #[tauri::command]
 fn propose_smart_rules(state: State<AppState>) -> AppResult<Vec<mimirwell_core::ProposedRule>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.suggest_smart_rules_heuristic().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn bulk_set_needs_review(state: State<AppState>, tx_ids: Vec<String>, needs_review: bool) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db.bulk_set_needs_review(&tx_ids, needs_review).map_err(crate::AppError::from)?;
     Ok(if needs_review { format!("Flagged {n} transaction(s) for review.") } else { format!("Approved {n} transaction(s).") })
@@ -570,6 +586,7 @@ fn bulk_recategorize_transactions(
     target_account_id: String,
     context_account_id: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db
         .bulk_recategorize_transactions(&tx_ids, &target_account_id, context_account_id.as_deref())
@@ -579,6 +596,7 @@ fn bulk_recategorize_transactions(
 
 #[tauri::command]
 fn bulk_normalize_payees(state: State<AppState>, tx_ids: Vec<String>, new_payee: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db.bulk_normalize_payees(&tx_ids, &new_payee).map_err(crate::AppError::from)?;
     Ok(format!("Normalized payee on {n} transaction(s)."))
@@ -586,6 +604,7 @@ fn bulk_normalize_payees(state: State<AppState>, tx_ids: Vec<String>, new_payee:
 
 #[tauri::command]
 fn reconcile_splits(state: State<AppState>, account_id: String, split_ids: Vec<String>) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db.reconcile_splits(&account_id, &split_ids).map_err(crate::AppError::from)?;
     Ok(format!("Reconciled and locked {n} split(s) as R."))
@@ -609,6 +628,7 @@ fn unreconcile_transaction(state: State<AppState>, transaction_id: String) -> Ap
 
 #[tauri::command]
 fn list_reconciliation_sessions(state: State<AppState>, account_id: Option<String>) -> AppResult<Vec<mimirwell_core::models::ReconciliationSession>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_reconciliation_sessions(account_id.as_deref()).map_err(crate::AppError::from)
 }
@@ -649,6 +669,7 @@ fn import_csv_mapped(
     offset_account_id: String,
     mapping: mimirwell_core::CsvColumnMapping,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = mimirwell_core::io_ofx_csv::import_csv_mapped(
         &db,
@@ -665,42 +686,49 @@ fn import_csv_mapped(
 
 #[tauri::command]
 fn list_budgets(state: State<AppState>) -> AppResult<Vec<BudgetStatus>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_budgets().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_recurring_bills(state: State<AppState>) -> AppResult<Vec<RecurringBill>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_recurring_bills().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn forecast_cashflow(state: State<AppState>, days_ahead: i64) -> AppResult<Vec<CashflowForecastPoint>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.forecast_cashflow(days_ahead).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_holdings(state: State<AppState>) -> AppResult<Vec<Holding>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_holdings().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_portfolio_analytics(state: State<AppState>) -> AppResult<PortfolioAnalytics> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     compute_portfolio_analytics(&db).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_watchlist(state: State<AppState>) -> AppResult<Vec<WatchlistItem>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_watchlist().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn add_watchlist_item(state: State<AppState>, ticker: String, target_price: String, notes: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let px = Decimal::from_str(target_price.trim()).map_err(|_| "Invalid target price".to_string())?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_watchlist(&ticker, px, &notes).map_err(crate::AppError::from)?;
@@ -709,36 +737,42 @@ fn add_watchlist_item(state: State<AppState>, ticker: String, target_price: Stri
 
 #[tauri::command]
 fn delete_watchlist_item(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_watchlist_item(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn detect_anomalies(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::ActionItem>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.detect_anomalies_and_duplicates().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn dismiss_action_alert(state: State<AppState>, alert_key: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.dismiss_action_alert(&alert_key).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn clear_dismissed_action_alerts(state: State<AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.clear_dismissed_action_alerts().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_dismissed_action_alerts(state: State<AppState>) -> AppResult<Vec<String>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_dismissed_action_alerts().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_goals(state: State<AppState>) -> AppResult<Vec<SavingsGoal>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_goals().map_err(crate::AppError::from)
 }
@@ -750,12 +784,14 @@ fn compare_debts(debts: Vec<DebtAccountInput>, extra_monthly: f64) -> AppResult<
 
 #[tauri::command]
 fn run_screener(state: State<AppState>, weights: Option<ScreenerWeights>) -> AppResult<Vec<ScreenerResult>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     run_quantitative_screener(&db, weights.unwrap_or_default()).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_screener_results(state: State<AppState>) -> AppResult<Vec<ScreenerResult>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let existing = db.list_screener_results().map_err(crate::AppError::from)?;
     if existing.is_empty() {
@@ -771,6 +807,7 @@ async fn generate_ai_thesis(
     _ollama_url: Option<String>,
     _model: Option<String>,
 ) -> AppResult<AiThesisCard> {
+    require_unlocked(&state)?;
     let (cand, cfg) = {
         let db = state.db.lock().map_err(crate::AppError::from)?;
         let list = db.list_screener_results().map_err(crate::AppError::from)?;
@@ -980,30 +1017,35 @@ async fn ask_ai(
 
 #[tauri::command]
 fn find_tlh_opportunities(state: State<AppState>) -> AppResult<Vec<TlhCandidate>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     find_tlh_candidates(&db).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_allocation_target(state: State<AppState>, asset_class: String, target_pct: f64) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_allocation_target(&asset_class, target_pct).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_allocation_target(state: State<AppState>, asset_class: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_allocation_target(&asset_class).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_advanced_portfolio_analytics(state: State<AppState>) -> AppResult<mimirwell_market::AdvancedPortfolioAnalytics> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     Ok(mimirwell_market::compute_advanced_portfolio_analytics(&db)?)
 }
 
 #[tauri::command]
 fn sync_subaccount_tax_buckets(state: State<AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.sync_subaccount_tax_buckets().map_err(crate::AppError::from)
 }
@@ -1015,6 +1057,7 @@ fn optimize_tax_lots_spec_id(
     shares_to_sell: String,
     current_price: String,
 ) -> AppResult<Vec<mimirwell_market::SpecIdLotRecommendation>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let shares = Decimal::from_str(shares_to_sell.trim()).unwrap_or(Decimal::ZERO);
     let price = Decimal::from_str(current_price.trim()).unwrap_or(Decimal::ZERO);
@@ -1023,6 +1066,7 @@ fn optimize_tax_lots_spec_id(
 
 #[tauri::command]
 fn generate_rebalance_basket(state: State<AppState>) -> AppResult<Vec<mimirwell_market::RebalanceLeg>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     mimirwell_market::generate_rebalance_basket(&db).map_err(crate::AppError::from)
 }
@@ -1033,6 +1077,7 @@ fn import_brokerage_1099b_lots_csv(
     account_id: String,
     csv_text: String,
 ) -> AppResult<(usize, usize)> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     mimirwell_core::io_ofx_csv::import_brokerage_1099b_lots_csv(&db, &account_id, &csv_text)
         .map_err(crate::AppError::from)
@@ -1076,6 +1121,7 @@ fn compare_debt_vs_invest(
 
 #[tauri::command]
 fn detect_subscription_price_hikes(state: State<AppState>) -> AppResult<Vec<(String, String, String)>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let rows = db.detect_subscription_price_hikes().map_err(crate::AppError::from)?;
     Ok(rows.into_iter().map(|(p, prev, cur)| (p, prev.to_string(), cur.to_string())).collect())
@@ -1083,66 +1129,77 @@ fn detect_subscription_price_hikes(state: State<AppState>) -> AppResult<Vec<(Str
 
 #[tauri::command]
 fn get_ledger_imbalance_count(state: State<AppState>) -> AppResult<i64> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.conn_query_imbalance_count().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_entities(state: State<AppState>) -> AppResult<Vec<mimirwell_core::EntityRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_entities().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_entity(state: State<AppState>, record: mimirwell_core::EntityRecord) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_entity(&record).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_entity(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_entity(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn assign_account_entity(state: State<AppState>, account_id: String, entity_id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.assign_account_entity(&account_id, &entity_id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_trust_models(state: State<AppState>) -> AppResult<Vec<mimirwell_core::TrustModelRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_trust_models().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_trust_model(state: State<AppState>, record: mimirwell_core::TrustModelRecord) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_trust_model(&record).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_trust_model(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_trust_model(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_qsbs_lots(state: State<AppState>) -> AppResult<Vec<mimirwell_core::QsbsLotRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_qsbs_lots().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_qsbs_lot(state: State<AppState>, record: mimirwell_core::QsbsLotRecord) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_qsbs_lot(&record).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_qsbs_lot(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_qsbs_lot(&id).map_err(crate::AppError::from)
 }
@@ -1150,106 +1207,132 @@ fn delete_qsbs_lot(state: State<AppState>, id: String) -> AppResult<()> {
 // ── Business & CRM Operations (v2.5.1) ────────────────────────────────────────
 #[tauri::command]
 fn list_biz_vendors(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizVendor>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_vendors().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_vendor(state: State<AppState>, record: mimirwell_core::BizVendor) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_vendor(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_vendor(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_vendor(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_bills(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizBill>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_bills().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_bill(state: State<AppState>, record: mimirwell_core::BizBill) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_bill(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_bill(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_bill(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn record_biz_bill_payment(state: State<AppState>, payment: mimirwell_core::BizBillPayment) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.record_biz_bill_payment(&payment).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_projects(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizProject>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_projects().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_project(state: State<AppState>, record: mimirwell_core::BizProject) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_project(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_project(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_project(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_time_entries(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizTimeEntry>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_time_entries().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_time_entry(state: State<AppState>, record: mimirwell_core::BizTimeEntry) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_time_entry(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_time_entry(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_time_entry(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_mileage_logs(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizMileageLog>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_mileage_logs().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_mileage_log(state: State<AppState>, record: mimirwell_core::BizMileageLog) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_mileage_log(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_mileage_log(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_mileage_log(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_contacts(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizContact>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_contacts().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_contact(state: State<AppState>, record: mimirwell_core::BizContact) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_contact(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_contact(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_contact(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_interactions(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizInteraction>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_interactions().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_interaction(state: State<AppState>, record: mimirwell_core::BizInteraction) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_interaction(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_interaction(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_interaction(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn list_biz_catalog_items(state: State<AppState>) -> AppResult<Vec<mimirwell_core::BizCatalogItem>> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.list_biz_catalog_items().map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn upsert_biz_catalog_item(state: State<AppState>, record: mimirwell_core::BizCatalogItem) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.upsert_biz_catalog_item(&record).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn delete_biz_catalog_item(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     state.db.lock().map_err(crate::AppError::from)?.delete_biz_catalog_item(&id).map_err(crate::AppError::from)
 }
 #[tauri::command]
 fn get_biz_operations_summary(state: State<AppState>, cash_on_hand: String) -> AppResult<serde_json::Value> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let vendors = db.list_biz_vendors().map_err(crate::AppError::from)?;
     let bills = db.list_biz_bills().map_err(crate::AppError::from)?;
@@ -1287,6 +1370,7 @@ fn get_biz_operations_summary(state: State<AppState>, cash_on_hand: String) -> A
 
 #[tauri::command]
 fn get_portfolio_benchmark(state: State<AppState>, horizon: String) -> AppResult<mimirwell_market::PortfolioBenchmarkResult> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     Ok(mimirwell_market::compute_portfolio_benchmark(&db, &horizon))
 }
@@ -1317,6 +1401,7 @@ fn evaluate_cash_sweep_rules(
 
 #[tauri::command]
 fn get_estate_trust_projections(state: State<AppState>) -> AppResult<mimirwell_planner::EstateTrustSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     Ok(mimirwell_planner::compute_estate_trust_summary(&db)?)
 }
@@ -1330,6 +1415,7 @@ fn get_entity_pnl_summary(gross_revenue: String, deductible_expenses: String) ->
 
 #[tauri::command]
 fn run_monte_carlo_and_what_if(state: State<AppState>, major_purchase: String, market_crash_pct: f64) -> AppResult<mimirwell_planner::PredictiveModelingResult> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let purchase = Decimal::from_str(major_purchase.trim()).unwrap_or(Decimal::ZERO);
     Ok(mimirwell_planner::run_predictive_modeling(&db, purchase, market_crash_pct)?)
@@ -1337,12 +1423,14 @@ fn run_monte_carlo_and_what_if(state: State<AppState>, major_purchase: String, m
 
 #[tauri::command]
 fn get_qsbs_and_wash_sale_summary(state: State<AppState>) -> AppResult<mimirwell_market::QsbsAndWashSaleSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     Ok(mimirwell_market::compute_qsbs_and_wash_sale_summary(&db)?)
 }
 
 #[tauri::command]
 fn simulate_trade(state: State<AppState>, req: PreTradeRequest) -> AppResult<PreTradeSimulation> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     simulate_pre_trade(&db, &req).map_err(crate::AppError::from)
 }
@@ -1458,6 +1546,7 @@ async fn preview_statement_import(
     date_from: Option<String>,
     date_to: Option<String>,
 ) -> AppResult<mimirwell_core::StatementImportPreview> {
+    require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
         let db = db_arc.lock().map_err(crate::AppError::from)?;
@@ -1522,6 +1611,7 @@ fn import_statement(
 
 #[tauri::command]
 fn create_starter_accounts(state: State<AppState>) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db.create_starter_accounts().map_err(crate::AppError::from)?;
     Ok(format!("Created {n} starter account(s): Checking, Credit Card, Uncategorized Expenses, and Deposits & Income."))
@@ -1546,6 +1636,7 @@ fn clear_database(state: State<AppState>) -> AppResult<String> {
 
 #[tauri::command]
 fn list_estate_docs(state: State<AppState>) -> AppResult<Vec<EstateDocument>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_estate_documents().map_err(crate::AppError::from)
 }
@@ -1560,6 +1651,7 @@ fn upsert_estate_doc(
     notes: String,
     verified: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_estate_document(id.as_deref(), &title, &category, &location, &notes, verified)
         .map_err(crate::AppError::from)
@@ -1567,6 +1659,7 @@ fn upsert_estate_doc(
 
 #[tauri::command]
 fn delete_estate_doc(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_estate_document(&id).map_err(crate::AppError::from)
 }
@@ -1690,6 +1783,7 @@ async fn restore_encrypted_backup(state: State<'_, AppState>, path: String, pass
 
 #[tauri::command]
 fn list_tickers(state: State<AppState>) -> AppResult<Vec<mimirwell_core::TickerRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_tickers().map_err(crate::AppError::from)
 }
@@ -1699,6 +1793,7 @@ fn upsert_ticker(
     state: State<AppState>,
     ticker: mimirwell_core::TickerRecord,
 ) -> AppResult<mimirwell_core::TickerRecord> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_ticker(&ticker).map_err(crate::AppError::from)
 }
@@ -1710,6 +1805,7 @@ fn set_ticker_manual_price(
     price: String,
     manual_override: bool,
 ) -> AppResult<mimirwell_core::TickerRecord> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let px = Decimal::from_str(price.trim()).map_err(|e| format!("Invalid price: {e}"))?;
     db.set_ticker_manual_price(&symbol, px, manual_override).map_err(crate::AppError::from)
@@ -1717,6 +1813,7 @@ fn set_ticker_manual_price(
 
 #[tauri::command]
 fn delete_ticker(state: State<AppState>, symbol: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_ticker(&symbol).map_err(crate::AppError::from)
 }
@@ -1727,6 +1824,7 @@ fn list_ticker_price_history(
     symbol: String,
     limit: Option<usize>,
 ) -> AppResult<Vec<mimirwell_core::TickerPricePoint>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_ticker_price_history(&symbol, limit.unwrap_or(60)).map_err(crate::AppError::from)
 }
@@ -1791,6 +1889,7 @@ async fn refresh_quotes_report(
     provider_override: Option<String>,
     respect_manual_override: Option<bool>,
 ) -> AppResult<mimirwell_core::QuoteRefreshReport> {
+    require_unlocked(&state)?;
     let (mut cfg, tickers) = {
         let db = state.db.lock().map_err(crate::AppError::from)?;
         (
@@ -1859,6 +1958,7 @@ async fn refresh_quotes_report(
 
 #[tauri::command]
 async fn update_quotes(state: State<'_, AppState>, provider: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let report = refresh_quotes_report(state, Some(provider.clone()), Some(true)).await?;
     Ok(format!(
         "Updated {} / {} ticker(s) ({} manual skipped, {} failed).",
@@ -1878,6 +1978,7 @@ fn upsert_recurring_bill(
     category: String,
     is_income: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let amt = rust_decimal::Decimal::from_str(amount.trim()).map_err(|_| "Invalid amount".to_string())?;
     db.upsert_recurring_bill(id.as_deref(), &description, amt, cadence_days, &next_due_date, &category, is_income)
@@ -1898,6 +1999,7 @@ fn upsert_recurring_bill_full(
     category_account_id: Option<String>,
     auto_post: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let amt = rust_decimal::Decimal::from_str(amount.trim()).map_err(|_| "Invalid amount".to_string())?;
     db.upsert_recurring_bill_full(
@@ -1909,12 +2011,14 @@ fn upsert_recurring_bill_full(
 
 #[tauri::command]
 fn process_due_recurring_bills(state: State<AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.process_due_recurring_bills().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_recurring_bill(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_recurring_bill(&id).map_err(crate::AppError::from)?;
     Ok("Recurring bill deleted.".into())
@@ -1928,6 +2032,7 @@ fn upsert_budget(
     monthly_limit: String,
     rollover: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let lim = rust_decimal::Decimal::from_str(monthly_limit.trim()).map_err(|_| "Invalid monthly limit".to_string())?;
     db.upsert_budget(id.as_deref(), &account_id, lim, rollover).map_err(crate::AppError::from)
@@ -1935,6 +2040,7 @@ fn upsert_budget(
 
 #[tauri::command]
 fn delete_budget(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_budget(&id).map_err(crate::AppError::from)?;
     Ok("Budget deleted.".into())
@@ -1942,18 +2048,21 @@ fn delete_budget(state: State<AppState>, id: String) -> AppResult<String> {
 
 #[tauri::command]
 fn detect_subscriptions(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::DetectedSubscription>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.detect_subscriptions().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn set_transaction_tags(state: State<AppState>, tx_id: String, tags: Vec<String>) -> AppResult<Vec<String>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.set_transaction_tags(&tx_id, &tags).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn bulk_add_tag(state: State<AppState>, tx_ids: Vec<String>, tag: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let n = db.bulk_add_tag(&tx_ids, &tag).map_err(crate::AppError::from)?;
     Ok(format!("Added tag to {n} transaction(s)."))
@@ -1961,12 +2070,14 @@ fn bulk_add_tag(state: State<AppState>, tx_ids: Vec<String>, tag: String) -> App
 
 #[tauri::command]
 fn list_tags(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::TagSummary>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_tags().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_spending_watchlists(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::SpendingWatchlistStatus>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_spending_watchlists().map_err(crate::AppError::from)
 }
@@ -1982,6 +2093,7 @@ fn upsert_spending_watchlist(
     monthly_cap: String,
     pinned: bool,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let cap = rust_decimal::Decimal::from_str(monthly_cap.trim()).map_err(|_| "Invalid monthly cap".to_string())?;
     db.upsert_spending_watchlist(id.as_deref(), &name, &tag_filter, account_id.as_deref(), &payee_pattern, cap, pinned)
@@ -1990,6 +2102,7 @@ fn upsert_spending_watchlist(
 
 #[tauri::command]
 fn delete_spending_watchlist(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_spending_watchlist(&id).map_err(crate::AppError::from)?;
     Ok("Spending watchlist deleted.".into())
@@ -2007,6 +2120,7 @@ fn upsert_goal(
     priority: i32,
     linked_account_id: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let target = rust_decimal::Decimal::from_str(target_amount.trim()).map_err(|_| "Invalid target amount".to_string())?;
     let current = rust_decimal::Decimal::from_str(current_amount.trim()).map_err(|_| "Invalid current amount".to_string())?;
@@ -2016,6 +2130,7 @@ fn upsert_goal(
 
 #[tauri::command]
 fn delete_goal(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_goal(&id).map_err(crate::AppError::from)?;
     Ok("Goal deleted.".into())
@@ -2023,6 +2138,7 @@ fn delete_goal(state: State<AppState>, id: String) -> AppResult<String> {
 
 #[tauri::command]
 fn list_debt_items(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::DebtItem>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_debt_items().map_err(crate::AppError::from)
 }
@@ -2037,6 +2153,7 @@ fn upsert_debt_item(
     min_payment: String,
     linked_account_id: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let bal = rust_decimal::Decimal::from_str(balance.trim()).map_err(|_| "Invalid balance".to_string())?;
     let min_p = rust_decimal::Decimal::from_str(min_payment.trim()).map_err(|_| "Invalid minimum payment".to_string())?;
@@ -2046,6 +2163,7 @@ fn upsert_debt_item(
 
 #[tauri::command]
 fn delete_debt_item(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_debt_item(&id).map_err(crate::AppError::from)?;
     Ok("Debt item deleted.".into())
@@ -2054,6 +2172,7 @@ fn delete_debt_item(state: State<AppState>, id: String) -> AppResult<String> {
 
 #[tauri::command]
 fn record_daily_net_worth_snapshot(state: State<AppState>) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let recorded = db.record_daily_net_worth_snapshot().map_err(crate::AppError::from)?;
     Ok(if recorded { "Daily net worth snapshot recorded.".into() } else { "No accounts in book yet.".into() })
@@ -2061,6 +2180,7 @@ fn record_daily_net_worth_snapshot(state: State<AppState>) -> AppResult<String> 
 
 #[tauri::command]
 fn list_tax_lots(state: State<AppState>) -> AppResult<Vec<mimirwell_core::TaxLot>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_tax_lots().map_err(crate::AppError::from)
 }
@@ -2074,6 +2194,7 @@ fn add_tax_lot(
     shares: String,
     cost_basis_per_share: String,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let sh = Decimal::from_str(shares.trim()).map_err(crate::AppError::from)?;
     let cb = Decimal::from_str(cost_basis_per_share.trim()).map_err(crate::AppError::from)?;
@@ -2083,6 +2204,7 @@ fn add_tax_lot(
 
 #[tauri::command]
 fn delete_tax_lot(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_tax_lot(&id).map_err(crate::AppError::from)?;
     Ok("Tax lot deleted.".into())
@@ -2117,12 +2239,14 @@ fn dispose_tax_lots(
 
 #[tauri::command]
 fn list_lot_disposals(state: State<AppState>, year: Option<i32>) -> AppResult<Vec<mimirwell_core::LotDisposalRecord>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_lot_disposals(year).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_annual_tax_summary(state: State<AppState>, year: i32) -> AppResult<mimirwell_core::AnnualTaxSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_annual_tax_summary(year).map_err(crate::AppError::from)
 }
@@ -2143,24 +2267,28 @@ fn export_financial_report(
 
 #[tauri::command]
 fn get_cash_flow_sankey(state: State<AppState>, months: i64) -> AppResult<mimirwell_core::CashFlowSankey> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_cash_flow_sankey(months).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_period_comparison(state: State<AppState>, mode: String) -> AppResult<mimirwell_core::PeriodComparisonReport> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_period_comparison(&mode).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn set_budget_mode(state: State<AppState>, mode: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.set_budget_mode(&mode).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_envelope_budget_summary(state: State<AppState>, month: Option<String>) -> AppResult<mimirwell_core::EnvelopeBudgetSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_envelope_budget_summary(month.as_deref()).map_err(crate::AppError::from)
 }
@@ -2207,6 +2335,7 @@ fn set_account_ending_balance(
     as_of_date: Option<String>,
     is_raw_ofx_sign: bool,
 ) -> AppResult<Option<String>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let bal = std::str::FromStr::from_str(target_balance.trim())
         .map_err(|e: rust_decimal::Error| e.to_string())?;
@@ -2216,6 +2345,7 @@ fn set_account_ending_balance(
 
 #[tauri::command]
 fn sync_investment_portfolios(state: State<AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.sync_investment_portfolios().map_err(crate::AppError::from)
 }
@@ -2233,6 +2363,7 @@ fn upsert_holding(
     expense_ratio_pct: f64,
     dividend_yield_pct: f64,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let sh = Decimal::from_str(&shares).map_err(|e| format!("Invalid shares: {e}"))?;
     let cb = Decimal::from_str(&cost_basis).map_err(|e| format!("Invalid cost basis: {e}"))?;
     let pr = Decimal::from_str(&current_price).map_err(|e| format!("Invalid price: {e}"))?;
@@ -2270,6 +2401,7 @@ fn update_holding(
     expense_ratio_pct: f64,
     dividend_yield_pct: f64,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let sh = Decimal::from_str(&shares).map_err(|e| format!("Invalid shares: {e}"))?;
     let cb = Decimal::from_str(&cost_basis).map_err(|e| format!("Invalid cost basis: {e}"))?;
     let pr = Decimal::from_str(&current_price).map_err(|e| format!("Invalid price: {e}"))?;
@@ -2281,6 +2413,7 @@ fn update_holding(
 
 #[tauri::command]
 fn delete_holding(state: State<AppState>, id: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_holding(&id).map_err(crate::AppError::from)?;
     Ok("Holding deleted.".into())
@@ -2297,6 +2430,7 @@ fn upsert_market_snapshot(
     fcf_yield_pct: f64,
     dividend_yield_pct: f64,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let pr = Decimal::from_str(&price).map_err(|e| format!("Invalid price: {e}"))?;
     let snap = mimirwell_core::MarketSnapshot {
         ticker: ticker.trim().to_uppercase(),
@@ -2320,6 +2454,7 @@ fn upsert_market_snapshot(
 
 #[tauri::command]
 fn delete_market_snapshot(state: State<AppState>, ticker: String) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_market_snapshot(&ticker).map_err(crate::AppError::from)?;
     Ok("Stock removed from screener.".into())
@@ -2327,30 +2462,35 @@ fn delete_market_snapshot(state: State<AppState>, ticker: String) -> AppResult<S
 
 #[tauri::command]
 fn sync_screener_from_tickers(state: State<AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.sync_screener_from_tickers().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn scan_account_issues(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::AccountIssue>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.scan_account_issues().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn merge_accounts(state: State<AppState>, source_id: String, target_id: String) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.merge_accounts(&source_id, &target_id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_investment_rollups(state: State<AppState>) -> AppResult<Vec<mimirwell_core::AccountInvestmentRollup>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_investment_rollups().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_simplefin_mappings(state: State<AppState>) -> AppResult<Vec<mimirwell_core::SimpleFinMapping>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_simplefin_mappings().map_err(crate::AppError::from)
 }
@@ -2363,6 +2503,7 @@ fn upsert_simplefin_mapping(
     external_org: String,
     local_account_id: Option<String>,
 ) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let lid = local_account_id.filter(|s| !s.trim().is_empty());
     db.upsert_simplefin_mapping(&external_id, &external_name, &external_org, lid.as_deref())
@@ -2371,24 +2512,28 @@ fn upsert_simplefin_mapping(
 
 #[tauri::command]
 fn delete_simplefin_mapping(state: State<AppState>, external_id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_simplefin_mapping(&external_id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_custom_categories(state: State<AppState>) -> AppResult<Vec<mimirwell_core::CustomCategory>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_custom_categories().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_custom_category(state: State<AppState>, name: String, kind: String) -> AppResult<mimirwell_core::CustomCategory> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_custom_category(&name, &kind).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_custom_category(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_custom_category(&id).map_err(crate::AppError::from)
 }
@@ -2434,6 +2579,7 @@ fn extract_receipt_blocking(
 
 #[tauri::command]
 async fn extract_receipt_preview(state: State<'_, AppState>, source_path: String) -> AppResult<mimirwell_ai::ExtractedReceipt> {
+    require_unlocked(&state)?;
     let src_read = std::path::PathBuf::from(source_path.trim());
     let fname = src_read.file_name().and_then(|n| n.to_str()).unwrap_or("receipt").to_string();
     let cfg = {
@@ -2454,6 +2600,7 @@ async fn attach_receipt(
     _ollama_url: Option<String>,
     _ollama_model: Option<String>,
 ) -> AppResult<mimirwell_core::ReceiptAttachment> {
+    require_unlocked(&state)?;
     let src_owned = std::path::PathBuf::from(source_path.trim());
     let file_name = src_owned
         .file_name()
@@ -2484,42 +2631,49 @@ async fn attach_receipt(
 
 #[tauri::command]
 fn list_receipts(state: State<AppState>, transaction_id: Option<String>) -> AppResult<Vec<mimirwell_core::ReceiptAttachment>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_receipts(transaction_id.as_deref()).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_receipt(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_receipt(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_insurance_policies(state: State<AppState>) -> AppResult<Vec<mimirwell_core::InsurancePolicy>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_insurance_policies().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_insurance_policy(state: State<AppState>, policy: mimirwell_core::InsurancePolicy) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_insurance_policy(&policy).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn delete_insurance_policy(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_insurance_policy(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn check_insurance_coverage_gaps(state: State<AppState>) -> AppResult<Vec<mimirwell_core::CoverageGapWarning>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.check_insurance_coverage_gaps().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_alert_rules(state: State<AppState>) -> AppResult<Vec<mimirwell_core::AlertRule>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_alert_rules().map_err(crate::AppError::from)
 }
@@ -2533,6 +2687,7 @@ fn upsert_alert_rule(
     enabled: bool,
     label: String,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let th = std::str::FromStr::from_str(threshold.trim())
         .map_err(|e: rust_decimal::Error| e.to_string())?;
@@ -2542,6 +2697,7 @@ fn upsert_alert_rule(
 
 #[tauri::command]
 fn delete_alert_rule(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_alert_rule(&id).map_err(crate::AppError::from)
 }
@@ -2556,18 +2712,21 @@ fn export_bills_ics(state: State<AppState>, path: String) -> AppResult<String> {
 
 #[tauri::command]
 fn list_fx_rates(state: State<AppState>) -> AppResult<Vec<mimirwell_core::FxRateRow>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_fx_rates().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn upsert_fx_rate(state: State<AppState>, currency: String, usd_rate: f64) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.upsert_fx_rate(&currency, usd_rate).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 async fn refresh_fx_rates(state: State<'_, AppState>) -> AppResult<usize> {
+    require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
     let rates = tauri::async_runtime::spawn_blocking(Database::fetch_fx_rates_online)
         .await
@@ -2665,6 +2824,7 @@ fn upsert_budget_with_period(
     rollover: bool,
     period: String,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let lim = Decimal::from_str(monthly_limit.trim()).map_err(|e| format!("Invalid limit: {e}"))?;
     db.upsert_budget_with_period(id.as_deref(), &account_id, lim, rollover, &period)
@@ -2673,6 +2833,7 @@ fn upsert_budget_with_period(
 
 #[tauri::command]
 fn list_subscription_trackers(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::SubscriptionTracker>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_subscription_trackers().map_err(crate::AppError::from)
 }
@@ -2690,6 +2851,7 @@ fn upsert_subscription_tracker(
     notes: String,
     last_price: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let amt = Decimal::from_str(amount.trim()).map_err(|e| format!("Invalid amount: {e}"))?;
     let lp = last_price.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| Decimal::from_str(s).ok());
@@ -2699,12 +2861,14 @@ fn upsert_subscription_tracker(
 
 #[tauri::command]
 fn delete_subscription_tracker(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_subscription_tracker(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn list_sinking_funds(state: State<AppState>) -> AppResult<Vec<mimirwell_core::models::SinkingFund>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_sinking_funds().map_err(crate::AppError::from)
 }
@@ -2720,6 +2884,7 @@ fn upsert_sinking_fund(
     category: String,
     linked_account_id: Option<String>,
 ) -> AppResult<String> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let target = Decimal::from_str(target_amount.trim()).map_err(|e| format!("Invalid target: {e}"))?;
     let saved = Decimal::from_str(current_saved.trim()).unwrap_or(Decimal::ZERO);
@@ -2729,30 +2894,35 @@ fn upsert_sinking_fund(
 
 #[tauri::command]
 fn delete_sinking_fund(state: State<AppState>, id: String) -> AppResult<()> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.delete_sinking_fund(&id).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_safe_to_spend(state: State<AppState>) -> AppResult<mimirwell_core::models::SafeToSpendSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_safe_to_spend().map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_cash_flow_calendar(state: State<AppState>, year: i32, month: u32) -> AppResult<Vec<mimirwell_core::models::CalendarDay>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_cash_flow_calendar(year, month).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_merchant_analytics(state: State<AppState>, months: Option<i64>) -> AppResult<Vec<mimirwell_core::models::MerchantAnalytics>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_merchant_analytics(months.unwrap_or(12)).map_err(crate::AppError::from)
 }
 
 #[tauri::command]
 fn get_household_summary(state: State<AppState>) -> AppResult<mimirwell_core::models::HouseholdSummary> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.get_household_summary().map_err(crate::AppError::from)
 }
@@ -2763,6 +2933,7 @@ fn list_account_match_candidates(
     account_id: String,
     limit: Option<usize>,
 ) -> AppResult<Vec<mimirwell_core::models::LedgerAccountCandidate>> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     db.list_account_match_candidates(&account_id, limit.unwrap_or(150))
         .map_err(crate::AppError::from)
@@ -2779,6 +2950,7 @@ fn import_receipt_to_ledger(
     amount: String,
     notes: String,
 ) -> AppResult<mimirwell_core::models::ReceiptAttachment> {
+    require_unlocked(&state)?;
     let db = state.db.lock().map_err(crate::AppError::from)?;
     let amt = Decimal::from_str(amount.trim()).map_err(|e| format!("Invalid amount: {e}"))?;
     let receipts_dir = default_db_path()
@@ -2800,6 +2972,7 @@ fn import_receipt_to_ledger(
 
 #[tauri::command]
 async fn run_budget_health_audit(state: State<'_, AppState>) -> AppResult<mimirwell_core::models::BudgetHealthAudit> {
+    require_unlocked(&state)?;
     let (base, cfg, ctx) = {
         let db = state.db.lock().map_err(crate::AppError::from)?;
         let base = db.compute_budget_health_audit().map_err(crate::AppError::from)?;
