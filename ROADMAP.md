@@ -9,7 +9,7 @@ Tracking remediation items identified during the `mimirwell-v2.6.3/` audit (2026
   - **Issue:** Commands such as `upsert_account`, `list_holdings`, `get_portfolio_analytics`, `list_budgets`, `list_recurring_bills`, `forecast_cashflow`, `import_csv_mapped`, `bulk_recategorize_transactions`, `reconcile_splits`, and `extract_receipt_preview` run even when `vault_unlocked` is `false`.
   - **Action:** Introduce a central wrapper helper (e.g., `with_unlocked_db(&state, |db| ...)`) and require it on every command except explicit pre-unlock endpoints (`is_vault_locked`, `unlock_vault`, etc.). Add an automated test or lint asserting coverage.
 
-- [ ] **Replace hand-rolled cryptography & disk-adjacent `.vault.key`**
+- [x] **Replace hand-rolled cryptography & disk-adjacent `.vault.key`** *(wired `crypto_v2` `argon2id:` / `enc2:` + `getrandom` CSPRNG; legacy `pbkdf2:` / `enc1:` read-only upgrade)*
   - **Where:** `mimirwell-v2.6.3/crates/mimirwell-core/src/db.rs` (`local_vault_key`, `seal_secret_value`, `pbkdf2_hmac_sha256`, `xor_ctr_stream`)
   - **Issue:** Custom SHA-256/HMAC/CTR/PBKDF2 implementations (note `pbkdf2_hmac_sha256` uses a 32-byte key block instead of HMAC-SHA256's 64-byte block size for passphrases >32 bytes). Secret-sealing key `.vault.key` is generated from two `Uuid::new_v4()` values and stored beside `mimirwell.db`.
   - **Action:** Migrate to audited crates (`argon2`, `chacha20poly1305` or `aes-gcm`, `getrandom`). Store the master key in the OS credential store (`keyring`) or derive it from the vault passphrase. Keep legacy decryption strictly read-only for one-way migration.

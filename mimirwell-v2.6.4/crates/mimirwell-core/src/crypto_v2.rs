@@ -8,7 +8,7 @@
 //! user vaults and `MWBAK2` backups can still be unlocked and upgraded one-way on save.
 
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
 use chacha20poly1305::{
@@ -26,9 +26,8 @@ pub fn hash_passphrase_v2(passphrase: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Passphrase cannot be empty.".into());
     }
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(trimmed.as_bytes(), &salt)
+        .hash_password(trimmed.as_bytes())
         .map_err(|e| format!("Argon2id hashing failed: {e}"))?;
     Ok(format!("{HASH_PREFIX_V2}{hash}"))
 }
@@ -53,12 +52,12 @@ pub fn seal_secret_v2(key: &[u8; 32], plaintext: &str) -> Result<String, String>
         return Ok(trimmed.to_string());
     }
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    getrandom::getrandom(&mut nonce_bytes)
+    getrandom::fill(&mut nonce_bytes)
         .map_err(|e| format!("CSPRNG failed: {e}"))?;
     let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce = XNonce::from(nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, trimmed.as_bytes())
+        .encrypt(&nonce, trimmed.as_bytes())
         .map_err(|e| format!("AEAD encryption failed: {e}"))?;
     Ok(format!(
         "{SEAL_PREFIX_V2}{}:{}",
@@ -72,20 +71,18 @@ pub fn unseal_secret_v2(key: &[u8; 32], stored: &str) -> Option<String> {
     let rest = stored.strip_prefix(SEAL_PREFIX_V2)?;
     let (nonce_hex, ct_hex) = rest.split_once(':')?;
     let nonce_bytes = hex_decode(nonce_hex)?;
-    if nonce_bytes.len() != NONCE_LEN {
-        return None;
-    }
+    let nonce_arr: [u8; NONCE_LEN] = nonce_bytes.try_into().ok()?;
     let ct = hex_decode(ct_hex)?;
     let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::from_slice(&nonce_bytes);
-    let pt = cipher.decrypt(nonce, ct.as_ref()).ok()?;
+    let nonce = XNonce::from(nonce_arr);
+    let pt = cipher.decrypt(&nonce, ct.as_ref()).ok()?;
     String::from_utf8(pt).ok()
 }
 
 /// Generate a cryptographically random 32-byte key (for initial vault key creation).
 pub fn generate_random_key_32() -> Result<[u8; 32], String> {
     let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    getrandom::fill(&mut key).map_err(|e| format!("CSPRNG failed: {e}"))?;
     Ok(key)
 }
 

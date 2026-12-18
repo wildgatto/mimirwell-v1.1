@@ -5,7 +5,7 @@
 ## Active Release
 
 * **Current / Latest:** [`mimirwell-v2.6.4/`](mimirwell-v2.6.4/README.md) — 8-crate Rust workspace, 8-hub React/TypeScript UI, SQLite schema `v30` (`PRAGMA user_version = 30`), `rust_decimal` double-entry ledger enforcement (`SUM(splits) == 0`), typed `thiserror` Tauri error taxonomy, production wash-sale simulation, and Vitest frontend test suite.
-* **Archived Versions (Read-Only):** `mimirwell-v2.6.0/`, `mimirwell-v2.6.1/`.
+* **Archived Versions (Read-Only):** `mimirwell-v2.6.3/`.
 
 ## Architecture & Workspace
 

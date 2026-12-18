@@ -2,6 +2,7 @@ pub mod biz_ops_db;
 pub mod business_db;
 pub mod cashflow_radar;
 pub mod closing_binder;
+pub mod crypto_v2;
 pub mod db;
 pub mod entity_db;
 pub mod envelopes;

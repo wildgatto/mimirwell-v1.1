@@ -5619,12 +5619,14 @@ impl Database {
         }
         let _ = std::fs::create_dir_all(&app_dir);
         crate::restrict_dir_perms(&app_dir);
-        let mut raw = [0u8; 32];
-        let u1 = Uuid::new_v4();
-        let u2 = Uuid::new_v4();
-        raw[..16].copy_from_slice(u1.as_bytes());
-        raw[16..].copy_from_slice(u2.as_bytes());
-        let key = Self::sha256_bytes(&raw);
+        let key = crate::crypto_v2::generate_random_key_32().unwrap_or_else(|_| {
+            let mut raw = [0u8; 32];
+            let u1 = Uuid::new_v4();
+            let u2 = Uuid::new_v4();
+            raw[..16].copy_from_slice(u1.as_bytes());
+            raw[16..].copy_from_slice(u2.as_bytes());
+            Self::sha256_bytes(&raw)
+        });
         let _ = std::fs::write(&key_path, key);
         crate::restrict_file_perms(&key_path);
         key
@@ -5648,10 +5650,16 @@ impl Database {
 
     fn seal_secret_value(plain: &str) -> String {
         let trimmed = plain.trim();
-        if trimmed.is_empty() || trimmed.starts_with("enc1:") {
+        if trimmed.is_empty()
+            || trimmed.starts_with(crate::crypto_v2::SEAL_PREFIX_V2)
+            || trimmed.starts_with("enc1:")
+        {
             return trimmed.to_string();
         }
         let master = Self::local_vault_key();
+        if let Ok(sealed) = crate::crypto_v2::seal_secret_v2(&master, trimmed) {
+            return sealed;
+        }
         let salt = *Uuid::new_v4().as_bytes();
         let mut enc_in = Vec::with_capacity(32 + 16 + 4);
         enc_in.extend_from_slice(&master);
@@ -5667,6 +5675,10 @@ impl Database {
     }
 
     fn unseal_secret_value(stored: &str) -> String {
+        if stored.starts_with(crate::crypto_v2::SEAL_PREFIX_V2) {
+            let master = Self::local_vault_key();
+            return crate::crypto_v2::unseal_secret_v2(&master, stored).unwrap_or_default();
+        }
         let Some(rest) = stored.strip_prefix("enc1:") else {
             return stored.to_string();
         };
@@ -8941,9 +8953,9 @@ impl Database {
         if trimmed.len() < 4 {
             return Err(LedgerError::InvalidInput("Passphrase must be at least 4 characters.".into()));
         }
-        let salt = Uuid::new_v4().to_string();
-        let hash = Self::hash_passphrase(&salt, trimmed);
-        self.set_setting("vault_passphrase_salt", &salt)?;
+        let hash = crate::crypto_v2::hash_passphrase_v2(trimmed)
+            .map_err(LedgerError::InvalidInput)?;
+        self.set_setting("vault_passphrase_salt", "")?;
         self.set_setting("vault_passphrase_hash", &hash)?;
         Ok(())
     }
@@ -8959,9 +8971,19 @@ impl Database {
             return true;
         }
         let trimmed = passphrase.trim();
-        if let Some(hex) = expected.strip_prefix("pbkdf2:") {
+        if expected.starts_with(crate::crypto_v2::HASH_PREFIX_V2) {
+            crate::crypto_v2::verify_passphrase_v2(&expected, trimmed).unwrap_or(false)
+        } else if let Some(hex) = expected.strip_prefix("pbkdf2:") {
             let dk = Self::pbkdf2_hmac_sha256(trimmed.as_bytes(), salt.as_bytes(), 100_000);
-            Self::constant_time_eq(Self::hex_encode(&dk).as_bytes(), hex.as_bytes())
+            if Self::constant_time_eq(Self::hex_encode(&dk).as_bytes(), hex.as_bytes()) {
+                if let Ok(upgraded) = crate::crypto_v2::hash_passphrase_v2(trimmed) {
+                    let _ = self.set_setting("vault_passphrase_hash", &upgraded);
+                    let _ = self.set_setting("vault_passphrase_salt", "");
+                }
+                true
+            } else {
+                false
+            }
         } else if let Some(hex) = expected.strip_prefix("v2:") {
             let calc = Self::hash_passphrase_rounds(&salt, trimmed, 100_000);
             if Self::constant_time_eq(calc.as_bytes(), hex.as_bytes()) {
