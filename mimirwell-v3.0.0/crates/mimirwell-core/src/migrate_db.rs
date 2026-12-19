@@ -52,7 +52,7 @@ fn count_unbalanced_transactions(conn: &mut DbConn) -> Result<i64> {
     if !table_exists(conn, "splits")? {
         return Ok(0);
     }
-    let sql = "SELECT COUNT(*) FROM (SELECT tx_id FROM splits GROUP BY tx_id HAVING ABS(SUM(CAST(amount AS REAL))) > 0.005) AS bad";
+    let sql = "SELECT COUNT(*) FROM (SELECT transaction_id FROM splits GROUP BY transaction_id HAVING ABS(SUM(CAST(amount AS REAL))) > 0.005) AS bad";
     match conn.query_row(sql, &[]) {
         Ok(row) => row.get_i64(0),
         Err(_) => Ok(0),
@@ -316,10 +316,10 @@ mod tests {
             .execute_batch(
                 "INSERT INTO accounts (id, name, account_type) VALUES ('acct_chk', 'Test Checking', 'Asset');
                  INSERT INTO accounts (id, name, account_type) VALUES ('acct_inc', 'Test Income', 'Income');
-                 INSERT INTO transactions (id, post_date, description) VALUES ('tx_1', '2026-01-15', 'Paycheck');
-                 INSERT INTO splits (id, tx_id, account_id, amount) VALUES ('sp_1', 'tx_1', 'acct_chk', '1250.50');
-                 INSERT INTO splits (id, tx_id, account_id, amount) VALUES ('sp_2', 'tx_1', 'acct_inc', '-1250.50');
-                 INSERT INTO holdings (id, account_id, symbol, shares, cost_basis) VALUES ('h_1', 'acct_chk', 'VTI', '12.5000', '2500.00');
+                 INSERT INTO transactions (id, date, description) VALUES ('tx_1', '2026-01-15', 'Paycheck');
+                 INSERT INTO splits (id, transaction_id, account_id, amount) VALUES ('sp_1', 'tx_1', 'acct_chk', '1250.50');
+                 INSERT INTO splits (id, transaction_id, account_id, amount) VALUES ('sp_2', 'tx_1', 'acct_inc', '-1250.50');
+                 INSERT INTO holdings (id, account_id, ticker, shares, cost_basis, current_price) VALUES ('h_1', 'acct_chk', 'VTI', '12.5000', '2500.00', '250.00');
                  CREATE TABLE IF NOT EXISTS holding_tx_sync (holding_id TEXT NOT NULL, tx_id TEXT NOT NULL, PRIMARY KEY (holding_id, tx_id));
                  INSERT INTO holding_tx_sync (holding_id, tx_id) VALUES ('h_1', 'tx_1');",
             )

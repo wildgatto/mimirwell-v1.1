@@ -60,7 +60,8 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 linked_asset_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
                 hidden BIGINT NOT NULL DEFAULT 0,
                 closed BIGINT NOT NULL DEFAULT 0,
-                beneficiary TEXT NOT NULL DEFAULT ''
+                beneficiary TEXT NOT NULL DEFAULT '',
+                entity_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS fx_rates (
@@ -79,7 +80,8 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 date TEXT NOT NULL,
                 description TEXT NOT NULL,
                 fitid TEXT UNIQUE,
-                needs_review BIGINT NOT NULL DEFAULT 0
+                needs_review BIGINT NOT NULL DEFAULT 0,
+                entity_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS splits (
@@ -105,7 +107,8 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 cost_basis TEXT NOT NULL,
                 current_price TEXT NOT NULL,
                 expense_ratio_pct DOUBLE PRECISION NOT NULL DEFAULT 0.05,
-                dividend_yield_pct DOUBLE PRECISION NOT NULL DEFAULT 1.50
+                dividend_yield_pct DOUBLE PRECISION NOT NULL DEFAULT 1.50,
+                entity_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS tax_lots (
@@ -299,7 +302,8 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 deductible TEXT NOT NULL DEFAULT '0',
                 annual_premium TEXT NOT NULL DEFAULT '0',
                 renewal_date TEXT NOT NULL DEFAULT '',
-                notes TEXT NOT NULL DEFAULT ''
+                notes TEXT NOT NULL DEFAULT '',
+                property_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS alert_rules (
@@ -397,7 +401,14 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 auto_price_enabled BIGINT NOT NULL DEFAULT 1,
                 pricing_provider TEXT NOT NULL DEFAULT 'model',
                 last_valued_at TEXT NOT NULL DEFAULT '',
-                notes TEXT NOT NULL DEFAULT ''
+                notes TEXT NOT NULL DEFAULT '',
+                sub_type TEXT NOT NULL DEFAULT '',
+                land_value TEXT NOT NULL DEFAULT '0',
+                placed_in_service_date TEXT NOT NULL DEFAULT '',
+                recovery_period_yrs TEXT NOT NULL DEFAULT '27.5',
+                mileage_or_hours_unit TEXT NOT NULL DEFAULT '',
+                condition_grade TEXT NOT NULL DEFAULT '',
+                location_room TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS property_valuations (
                 id TEXT PRIMARY KEY,
@@ -415,7 +426,10 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 description TEXT NOT NULL,
                 cost TEXT NOT NULL DEFAULT '0',
                 vendor TEXT NOT NULL DEFAULT '',
-                is_capital_improvement BIGINT NOT NULL DEFAULT 0
+                is_capital_improvement BIGINT NOT NULL DEFAULT 0,
+                transaction_id TEXT,
+                receipt_id TEXT,
+                odometer_or_hours BIGINT
             );
 
             CREATE TABLE IF NOT EXISTS biz_customers (
@@ -518,7 +532,10 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 schedule_e_line TEXT NOT NULL,
                 amount TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                transaction_id TEXT,
+                unit_id TEXT,
+                receipt_id TEXT
             );
             CREATE TABLE IF NOT EXISTS biz_invoice_payments (
                 id TEXT PRIMARY KEY,
@@ -1052,5 +1069,124 @@ mod tests {
         assert!(!PG_CORE_SCHEMA_DDL.contains("AUTOINCREMENT"));
         assert!(!PG_CORE_SCHEMA_DDL.contains("PRAGMA"));
         assert!(ALL_TABLES_FK_ORDER.len() >= 70);
+    }
+
+    #[test]
+    fn sqlite_schema_matches_pg_schema_tables_and_columns() {
+        let db = crate::Database::open_in_memory().expect("open in-memory sqlite");
+        let mut stmt = db
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .expect("query sqlite_master");
+        let sqlite_tables: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("map table names")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect table names");
+
+        // Parse CREATE TABLE blocks from PG_CORE_SCHEMA_DDL into table -> set of column names
+        let mut pg_tables: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        let mut current_table: Option<String> = None;
+        for raw_line in PG_CORE_SCHEMA_DDL.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_lowercase();
+                if !name.is_empty() {
+                    let entry = pg_tables.entry(name.clone()).or_default();
+                    if let (Some(open), Some(close)) = (rest.find('('), rest.rfind(");")) {
+                        for part in rest[open + 1..close].split(',') {
+                            let col = part
+                                .trim()
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .trim_matches('"')
+                                .to_lowercase();
+                            if !col.is_empty() {
+                                entry.insert(col);
+                            }
+                        }
+                        current_table = None;
+                    } else {
+                        current_table = Some(name);
+                    }
+                }
+                continue;
+            }
+            if let Some(ref tbl) = current_table {
+                if line.starts_with(");") {
+                    current_table = None;
+                    continue;
+                }
+                if line.is_empty() || line.starts_with("--") {
+                    continue;
+                }
+                let upper = line.to_uppercase();
+                if upper.starts_with("PRIMARY KEY")
+                    || upper.starts_with("UNIQUE")
+                    || upper.starts_with("FOREIGN KEY")
+                    || upper.starts_with("CHECK")
+                    || upper.starts_with("CONSTRAINT")
+                {
+                    continue;
+                }
+                let col = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .trim_end_matches(',')
+                    .to_lowercase();
+                if !col.is_empty() {
+                    pg_tables.entry(tbl.clone()).or_default().insert(col);
+                }
+            }
+        }
+
+        let fk_set: std::collections::BTreeSet<String> = ALL_TABLES_FK_ORDER
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+
+        let mut missing_tables = Vec::new();
+        let mut missing_from_fk_order = Vec::new();
+        let mut missing_columns = Vec::new();
+
+        for table in &sqlite_tables {
+            let t_low = table.to_lowercase();
+            let Some(pg_cols) = pg_tables.get(&t_low) else {
+                missing_tables.push(table.clone());
+                continue;
+            };
+            if !fk_set.contains(&t_low) {
+                missing_from_fk_order.push(table.clone());
+            }
+
+            let mut col_stmt = db
+                .conn
+                .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                .expect("pragma table_info");
+            let sqlite_cols: Vec<String> = col_stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .expect("map col names")
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .expect("collect col names");
+            for col in sqlite_cols {
+                if !pg_cols.contains(&col.to_lowercase()) {
+                    missing_columns.push(format!("{table}.{col}"));
+                }
+            }
+        }
+
+        assert!(
+            missing_tables.is_empty() && missing_from_fk_order.is_empty() && missing_columns.is_empty(),
+            "SQLite vs PG schema mismatch:\n  missing_tables: {missing_tables:?}\n  missing_from_fk_order: {missing_from_fk_order:?}\n  missing_columns: {missing_columns:?}"
+        );
     }
 }
