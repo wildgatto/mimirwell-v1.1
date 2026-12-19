@@ -83,6 +83,202 @@ impl DbParam {
     }
 }
 
+/// Trait converting common Rust parameter types into `DbParam` for `params![...]` macro ergonomics.
+pub trait IntoDbParam {
+    fn into_db_param(self) -> DbParam;
+}
+
+impl IntoDbParam for DbParam {
+    fn into_db_param(self) -> DbParam { self }
+}
+impl IntoDbParam for i32 {
+    fn into_db_param(self) -> DbParam { DbParam::Int(i64::from(self)) }
+}
+impl IntoDbParam for &i32 {
+    fn into_db_param(self) -> DbParam { DbParam::Int(i64::from(*self)) }
+}
+impl IntoDbParam for i64 {
+    fn into_db_param(self) -> DbParam { DbParam::Int(self) }
+}
+impl IntoDbParam for &i64 {
+    fn into_db_param(self) -> DbParam { DbParam::Int(*self) }
+}
+impl IntoDbParam for usize {
+    fn into_db_param(self) -> DbParam { DbParam::Int(self as i64) }
+}
+impl IntoDbParam for f64 {
+    fn into_db_param(self) -> DbParam { DbParam::Float(self) }
+}
+impl IntoDbParam for &f64 {
+    fn into_db_param(self) -> DbParam { DbParam::Float(*self) }
+}
+impl IntoDbParam for bool {
+    fn into_db_param(self) -> DbParam { DbParam::Int(if self { 1 } else { 0 }) }
+}
+impl IntoDbParam for &bool {
+    fn into_db_param(self) -> DbParam { DbParam::Int(if *self { 1 } else { 0 }) }
+}
+impl IntoDbParam for &DbParam {
+    fn into_db_param(self) -> DbParam { self.clone() }
+}
+impl IntoDbParam for &usize {
+    fn into_db_param(self) -> DbParam { DbParam::Int(*self as i64) }
+}
+impl IntoDbParam for &&[u8] {
+    fn into_db_param(self) -> DbParam { DbParam::Blob((*self).to_vec()) }
+}
+impl IntoDbParam for &&String {
+    fn into_db_param(self) -> DbParam { DbParam::Text((*self).clone()) }
+}
+impl IntoDbParam for &str {
+    fn into_db_param(self) -> DbParam { DbParam::Text(self.to_string()) }
+}
+impl IntoDbParam for &&&str {
+    fn into_db_param(self) -> DbParam { DbParam::Text((**self).to_string()) }
+}
+impl IntoDbParam for &&i64 {
+    fn into_db_param(self) -> DbParam { DbParam::Int(**self) }
+}
+impl IntoDbParam for &&str {
+    fn into_db_param(self) -> DbParam { DbParam::Text((*self).to_string()) }
+}
+impl IntoDbParam for String {
+    fn into_db_param(self) -> DbParam { DbParam::Text(self) }
+}
+impl IntoDbParam for &String {
+    fn into_db_param(self) -> DbParam { DbParam::Text(self.clone()) }
+}
+impl IntoDbParam for &[u8] {
+    fn into_db_param(self) -> DbParam { DbParam::Blob(self.to_vec()) }
+}
+impl IntoDbParam for Vec<u8> {
+    fn into_db_param(self) -> DbParam { DbParam::Blob(self) }
+}
+impl IntoDbParam for &Vec<u8> {
+    fn into_db_param(self) -> DbParam { DbParam::Blob(self.clone()) }
+}
+impl IntoDbParam for rust_decimal::Decimal {
+    fn into_db_param(self) -> DbParam { DbParam::Text(self.to_string()) }
+}
+impl IntoDbParam for &rust_decimal::Decimal {
+    fn into_db_param(self) -> DbParam { DbParam::Text(self.to_string()) }
+}
+impl<T: IntoDbParam> IntoDbParam for Option<T> {
+    fn into_db_param(self) -> DbParam {
+        match self {
+            Some(v) => v.into_db_param(),
+            None => DbParam::Null,
+        }
+    }
+}
+impl<T: IntoDbParam + Clone> IntoDbParam for &Option<T> {
+    fn into_db_param(self) -> DbParam {
+        match self {
+            Some(v) => v.clone().into_db_param(),
+            None => DbParam::Null,
+        }
+    }
+}
+
+/// Trait allowing `DbConn` methods to accept `[]`, `&[DbParam]`, `Vec<DbParam>`, or `params![...]`.
+pub trait IntoDbParams {
+    fn into_db_params(self) -> Vec<DbParam>;
+}
+
+impl IntoDbParams for &[DbParam] {
+    fn into_db_params(self) -> Vec<DbParam> { self.to_vec() }
+}
+impl IntoDbParams for Vec<DbParam> {
+    fn into_db_params(self) -> Vec<DbParam> { self }
+}
+impl IntoDbParams for &Vec<DbParam> {
+    fn into_db_params(self) -> Vec<DbParam> { self.clone() }
+}
+impl<const N: usize> IntoDbParams for [DbParam; N] {
+    fn into_db_params(self) -> Vec<DbParam> { self.into_iter().collect() }
+}
+impl<const N: usize> IntoDbParams for &[DbParam; N] {
+    fn into_db_params(self) -> Vec<DbParam> { self.to_vec() }
+}
+
+/// Drop-in replacement for `rusqlite::params!` producing a `Vec<DbParam>`.
+/// Borrows each argument (`&$x`) so values can be reused after the query, matching `rusqlite::params!`.
+#[macro_export]
+macro_rules! db_params {
+    () => {
+        Vec::<$crate::db_conn::DbParam>::new()
+    };
+    ($($x:expr),+ $(,)?) => {
+        vec![$($crate::db_conn::IntoDbParam::into_db_param(&$x)),+]
+    };
+}
+
+pub use crate::db_params as params;
+
+/// Trait matching `rusqlite::OptionalExtension` for turning `QueryReturnedNoRows` into `Ok(None)`.
+pub trait OptionalExt<T> {
+    fn optional(self) -> Result<Option<T>>;
+}
+
+impl<T> OptionalExt<T> for Result<T> {
+    fn optional(self) -> Result<Option<T>> {
+        match self {
+            Ok(v) => Ok(Some(v)),
+            Err(LedgerError::Database(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Trait converting a `DbValue` into a typed Rust value for `DbRow::get<_, T>(idx)`.
+pub trait FromDbValue: Sized {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self>;
+}
+
+impl FromDbValue for i64 {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> { row.get_i64(idx) }
+}
+impl FromDbValue for i32 {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> { row.get_i64(idx).map(|v| v as i32) }
+}
+impl FromDbValue for f64 {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> { row.get_f64(idx) }
+}
+impl FromDbValue for bool {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> {
+        match row.get_value(idx)? {
+            DbValue::Int(v) => Ok(*v != 0),
+            DbValue::Text(s) => Ok(s == "1" || s.eq_ignore_ascii_case("true")),
+            other => Err(LedgerError::InvalidInput(format!("Expected bool in column {idx}, got {other:?}"))),
+        }
+    }
+}
+impl FromDbValue for String {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> { row.get_string(idx) }
+}
+impl FromDbValue for Vec<u8> {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> { row.get_blob(idx) }
+}
+impl<T: FromDbValue> FromDbValue for Option<T> {
+    fn from_db_value(row: &DbRow, idx: usize) -> Result<Self> {
+        match row.get_value(idx)? {
+            DbValue::Null => Ok(None),
+            _ => Ok(Some(T::from_db_value(row, idx)?)),
+        }
+    }
+}
+
+/// Index trait for `DbRow::get` so both `0` (inferred `i32`) and `usize` compile like `rusqlite::Row::get`.
+pub trait DbRowIndex {
+    fn to_col_idx(self) -> usize;
+}
+impl DbRowIndex for usize {
+    fn to_col_idx(self) -> usize { self }
+}
+impl DbRowIndex for i32 {
+    fn to_col_idx(self) -> usize { self as usize }
+}
+
 /// Owned, backend-neutral row value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbValue {
@@ -210,6 +406,10 @@ impl DbRow {
         &self.values
     }
 
+    pub fn get<I: DbRowIndex, T: FromDbValue>(&self, idx: I) -> Result<T> {
+        T::from_db_value(self, idx.to_col_idx())
+    }
+
     pub fn get_value(&self, idx: usize) -> Result<&DbValue> {
         self.values
             .get(idx)
@@ -286,12 +486,16 @@ impl DbRow {
 
 /// Reconnectable PostgreSQL client holding its `BackendConfig` and in-memory secret
 /// so HA failovers (e.g., Patroni/VIP switchover) can reconnect transparently.
+struct PgInner {
+    client: Client,
+    in_transaction: bool,
+    last_reconnect_at: Option<Instant>,
+}
+
 pub struct PgConnection {
     config: BackendConfig,
     password: String,
-    client: Client,
-    in_transaction: bool,
-    pub last_reconnect_at: Option<Instant>,
+    inner: std::sync::Mutex<PgInner>,
 }
 
 impl PgConnection {
@@ -300,9 +504,11 @@ impl PgConnection {
         Ok(Self {
             config,
             password,
-            client,
-            in_transaction: false,
-            last_reconnect_at: None,
+            inner: std::sync::Mutex::new(PgInner {
+                client,
+                in_transaction: false,
+                last_reconnect_at: None,
+            }),
         })
     }
 
@@ -311,19 +517,31 @@ impl PgConnection {
     }
 
     pub fn is_in_transaction(&self) -> bool {
-        self.in_transaction
+        self.inner
+            .lock()
+            .map(|g| g.in_transaction)
+            .unwrap_or(false)
+    }
+
+    pub fn last_reconnect_at(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.last_reconnect_at)
     }
 
     /// Reconnects with bounded exponential backoff (3 attempts: 100ms, 300ms, 700ms).
-    pub fn reconnect_with_backoff(&mut self) -> Result<()> {
+    pub fn reconnect_with_backoff(&self) -> Result<()> {
         let delays_ms = [100_u64, 300, 700];
         let mut last_err = None;
         for delay in delays_ms {
             match open_pg_client(&self.config, &self.password) {
                 Ok(client) => {
-                    self.client = client;
-                    self.in_transaction = false;
-                    self.last_reconnect_at = Some(Instant::now());
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.client = client;
+                        g.in_transaction = false;
+                        g.last_reconnect_at = Some(Instant::now());
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -337,8 +555,8 @@ impl PgConnection {
         }))
     }
 
-    pub fn client_mut(&mut self) -> &mut Client {
-        &mut self.client
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, PgInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -459,7 +677,102 @@ pub enum DbConn {
     Postgres(Box<PgConnection>),
 }
 
+/// Backend-neutral prepared statement handle returned by `DbConn::prepare`.
+pub struct DbStatement<'a> {
+    conn: &'a DbConn,
+    sql: String,
+}
+
+impl<'a> DbStatement<'a> {
+    pub fn execute(&mut self, params: impl IntoDbParams) -> Result<usize> {
+        self.conn.execute(&self.sql, params)
+    }
+
+    pub fn query_row<T, F>(&mut self, params: impl IntoDbParams, f: F) -> Result<T>
+    where
+        F: FnMut(&DbRow) -> Result<T>,
+    {
+        self.conn.query_row(&self.sql, params, f)
+    }
+
+    pub fn query_map<T, F>(
+        &mut self,
+        params: impl IntoDbParams,
+        mut f: F,
+    ) -> Result<std::vec::IntoIter<Result<T>>>
+    where
+        F: FnMut(&DbRow) -> Result<T>,
+    {
+        let rows = self.conn.query_map_rows(&self.sql, params)?;
+        let out: Vec<Result<T>> = rows.iter().map(|r| f(r)).collect();
+        Ok(out.into_iter())
+    }
+}
+
+/// RAII transaction guard returned by `DbConn::unchecked_transaction`.
+/// Derefs to `DbConn`; rolls back automatically on drop unless `commit()` is called.
+pub struct DbTransaction<'a> {
+    conn: &'a DbConn,
+    committed: bool,
+}
+
+impl<'a> DbTransaction<'a> {
+    pub fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        if let DbConn::Postgres(pg) = self.conn {
+            pg.lock_inner().in_transaction = false;
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    pub fn rollback(mut self) -> Result<()> {
+        let _ = self.conn.execute_batch("ROLLBACK");
+        if let DbConn::Postgres(pg) = self.conn {
+            pg.lock_inner().in_transaction = false;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl<'a> std::ops::Deref for DbTransaction<'a> {
+    type Target = DbConn;
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
+impl<'a> Drop for DbTransaction<'a> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            if let DbConn::Postgres(pg) = self.conn {
+                pg.lock_inner().in_transaction = false;
+            }
+        }
+    }
+}
+
 impl DbConn {
+    pub fn unchecked_transaction(&self) -> Result<DbTransaction<'_>> {
+        self.execute_batch("BEGIN")?;
+        if let DbConn::Postgres(pg) = self {
+            pg.lock_inner().in_transaction = true;
+        }
+        Ok(DbTransaction {
+            conn: self,
+            committed: false,
+        })
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<DbStatement<'_>> {
+        Ok(DbStatement {
+            conn: self,
+            sql: sql.to_string(),
+        })
+    }
+
     pub fn is_sqlite(&self) -> bool {
         matches!(self, Self::Sqlite(_))
     }
@@ -486,7 +799,9 @@ impl DbConn {
         }
     }
 
-    pub fn execute(&mut self, sql: &str, params: &[DbParam]) -> Result<usize> {
+    pub fn execute(&self, sql: &str, params: impl IntoDbParams) -> Result<usize> {
+        let params_vec = params.into_db_params();
+        let params = params_vec.as_slice();
         match self {
             Self::Sqlite(conn) => {
                 let values: Vec<SqliteValue> = params.iter().map(DbParam::to_sqlite_value).collect();
@@ -495,20 +810,30 @@ impl DbConn {
                 Ok(conn.execute(sql, refs.as_slice())?)
             }
             Self::Postgres(pg) => {
-                let pg_sql = translate_placeholders_to_pg(sql);
-                let result = exec_pg_params(&mut pg.client, &pg_sql, params);
+                let trimmed = sql.trim_start();
+                if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("PRAGMA") {
+                    return Ok(0);
+                }
+                let pg_sql = translate_sql_to_pg(sql);
+                let (result, in_tx) = {
+                    let mut g = pg.lock_inner();
+                    let in_tx = g.in_transaction;
+                    let r = exec_pg_params(&mut g.client, &pg_sql, params);
+                    (r, in_tx)
+                };
                 match result {
                     Ok(n) => Ok(n),
                     Err(e) if is_retryable_pg_error(&e) => {
-                        if pg.in_transaction {
-                            pg.in_transaction = false;
+                        if in_tx {
+                            pg.lock_inner().in_transaction = false;
                             let _ = pg.reconnect_with_backoff();
                             return Err(LedgerError::Postgres(
                                 "Connection lost during active transaction (failover detected). Reconnected; please retry.".to_string(),
                             ));
                         }
                         pg.reconnect_with_backoff()?;
-                        exec_pg_params(&mut pg.client, &pg_sql, params)
+                        let mut g = pg.lock_inner();
+                        exec_pg_params(&mut g.client, &pg_sql, params)
                             .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {}", format_pg_error(&e2))))
                     }
                     Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL execute failed: {}", format_pg_error(&e)))),
@@ -517,36 +842,68 @@ impl DbConn {
         }
     }
 
-    pub fn execute_batch(&mut self, sql: &str) -> Result<()> {
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
         match self {
             Self::Sqlite(conn) => {
                 conn.execute_batch(sql)?;
                 Ok(())
             }
-            Self::Postgres(pg) => match pg.client.batch_execute(sql) {
-                Ok(()) => Ok(()),
-                Err(e) if is_retryable_pg_error(&e) && !pg.in_transaction => {
-                    pg.reconnect_with_backoff()?;
-                    pg.client
-                        .batch_execute(sql)
-                        .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {}", format_pg_error(&e2))))
+            Self::Postgres(pg) => {
+                let trimmed = sql.trim_start();
+                if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("PRAGMA") {
+                    return Ok(());
                 }
-                Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL batch failed: {}", format_pg_error(&e)))),
-            },
+                let (result, in_tx) = {
+                    let mut g = pg.lock_inner();
+                    let in_tx = g.in_transaction;
+                    let r = g.client.batch_execute(sql);
+                    (r, in_tx)
+                };
+                match result {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_retryable_pg_error(&e) && !in_tx => {
+                        pg.reconnect_with_backoff()?;
+                        let mut g = pg.lock_inner();
+                        g.client
+                            .batch_execute(sql)
+                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {}", format_pg_error(&e2))))
+                    }
+                    Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL batch failed: {}", format_pg_error(&e)))),
+                }
+            }
         }
     }
 
-    pub fn query_row(&mut self, sql: &str, params: &[DbParam]) -> Result<DbRow> {
-        let mut rows = self.query_map(sql, params, Ok)?;
+    pub fn query_row_raw(&self, sql: &str, params: impl IntoDbParams) -> Result<DbRow> {
+        let mut rows = self.query_map_rows(sql, params)?;
         rows.pop().ok_or_else(|| {
             LedgerError::Database(rusqlite::Error::QueryReturnedNoRows)
         })
     }
 
-    pub fn query_map<T, F>(&mut self, sql: &str, params: &[DbParam], mut f: F) -> Result<Vec<T>>
+    pub fn query_row<T, F>(&self, sql: &str, params: impl IntoDbParams, mut f: F) -> Result<T>
+    where
+        F: FnMut(&DbRow) -> Result<T>,
+    {
+        let row = self.query_row_raw(sql, params)?;
+        f(&row)
+    }
+
+    pub fn query_row_optional(&self, sql: &str, params: impl IntoDbParams) -> Result<Option<DbRow>> {
+        let mut rows = self.query_map_rows(sql, params)?;
+        Ok(rows.pop())
+    }
+
+    pub fn query_map_rows(&self, sql: &str, params: impl IntoDbParams) -> Result<Vec<DbRow>> {
+        self.query_map(sql, params, Ok)
+    }
+
+    pub fn query_map<T, F>(&self, sql: &str, params: impl IntoDbParams, mut f: F) -> Result<Vec<T>>
     where
         F: FnMut(DbRow) -> Result<T>,
     {
+        let params_vec = params.into_db_params();
+        let params = params_vec.as_slice();
         match self {
             Self::Sqlite(conn) => {
                 let values: Vec<SqliteValue> = params.iter().map(DbParam::to_sqlite_value).collect();
@@ -561,19 +918,26 @@ impl DbConn {
                 Ok(out)
             }
             Self::Postgres(pg) => {
-                let pg_sql = translate_placeholders_to_pg(sql);
-                let pg_rows = match query_pg_params(&mut pg.client, &pg_sql, params) {
+                let pg_sql = translate_sql_to_pg(sql);
+                let (result, in_tx) = {
+                    let mut g = pg.lock_inner();
+                    let in_tx = g.in_transaction;
+                    let r = query_pg_params(&mut g.client, &pg_sql, params);
+                    (r, in_tx)
+                };
+                let pg_rows = match result {
                     Ok(r) => r,
                     Err(e) if is_retryable_pg_error(&e) => {
-                        if pg.in_transaction {
-                            pg.in_transaction = false;
+                        if in_tx {
+                            pg.lock_inner().in_transaction = false;
                             let _ = pg.reconnect_with_backoff();
                             return Err(LedgerError::Postgres(
                                 "Connection lost during active transaction (failover detected). Reconnected; please retry.".to_string(),
                             ));
                         }
                         pg.reconnect_with_backoff()?;
-                        query_pg_params(&mut pg.client, &pg_sql, params)
+                        let mut g = pg.lock_inner();
+                        query_pg_params(&mut g.client, &pg_sql, params)
                             .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {}", format_pg_error(&e2))))?
                     }
                     Err(e) => return Err(LedgerError::Postgres(format!("PostgreSQL query failed: {}", format_pg_error(&e)))),
@@ -587,19 +951,20 @@ impl DbConn {
         }
     }
 
-    pub fn transaction<T, F>(&mut self, f: F) -> Result<T>
+    pub fn transaction<T, F>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&mut DbConn) -> Result<T>,
+        F: FnOnce(&DbConn) -> Result<T>,
     {
         match self {
             Self::Sqlite(_) => {
                 self.execute_batch("BEGIN")?;
             }
             Self::Postgres(pg) => {
-                pg.client
+                let mut g = pg.lock_inner();
+                g.client
                     .batch_execute("BEGIN")
                     .map_err(|e| LedgerError::Postgres(format!("BEGIN failed: {}", format_pg_error(&e))))?;
-                pg.in_transaction = true;
+                g.in_transaction = true;
             }
         }
         match f(self) {
@@ -607,10 +972,11 @@ impl DbConn {
                 match self {
                     Self::Sqlite(_) => self.execute_batch("COMMIT")?,
                     Self::Postgres(pg) => {
-                        pg.client
+                        let mut g = pg.lock_inner();
+                        g.client
                             .batch_execute("COMMIT")
                             .map_err(|e| LedgerError::Postgres(format!("COMMIT failed: {}", format_pg_error(&e))))?;
-                        pg.in_transaction = false;
+                        g.in_transaction = false;
                     }
                 }
                 Ok(val)
@@ -621,8 +987,9 @@ impl DbConn {
                         let _ = self.execute_batch("ROLLBACK");
                     }
                     Self::Postgres(pg) => {
-                        let _ = pg.client.batch_execute("ROLLBACK");
-                        pg.in_transaction = false;
+                        let mut g = pg.lock_inner();
+                        let _ = g.client.batch_execute("ROLLBACK");
+                        g.in_transaction = false;
                     }
                 }
                 Err(e)
@@ -631,7 +998,7 @@ impl DbConn {
     }
 
     /// Dialect helper: returns column names for a given table.
-    pub fn table_columns(&mut self, table: &str) -> Result<Vec<String>> {
+    pub fn table_columns(&self, table: &str) -> Result<Vec<String>> {
         if self.is_sqlite() {
             let sql = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
             self.query_map(&sql, &[], |row| row.get_string(1))
@@ -641,6 +1008,15 @@ impl DbConn {
                 &[DbParam::Text(table.to_string())],
                 |row| row.get_string(0),
             )
+        }
+    }
+
+    pub fn last_insert_rowid(&self) -> Result<i64> {
+        match self {
+            Self::Sqlite(conn) => Ok(conn.last_insert_rowid()),
+            Self::Postgres(_) => Err(LedgerError::InvalidInput(
+                "last_insert_rowid() is SQLite-only; use INSERT ... RETURNING id on PostgreSQL".to_string(),
+            )),
         }
     }
 
@@ -731,6 +1107,47 @@ fn query_pg_params(
     let boxed = build_pg_boxed_params(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|b| b.as_ref()).collect();
     client.query(sql, refs.as_slice())
+}
+
+/// Full SQLite-to-PostgreSQL SQL dialect translator used by `DbConn::Postgres`.
+/// Handles:
+/// - `datetime('now')` -> `CURRENT_TIMESTAMP`
+/// - `date('now')` -> `CURRENT_DATE`
+/// - `INSERT OR IGNORE INTO` -> `INSERT INTO ... ON CONFLICT DO NOTHING`
+/// - `?` / `?N` -> `$N` placeholders (skipping string literals and comments)
+pub fn translate_sql_to_pg(sql: &str) -> String {
+    let mut s = translate_placeholders_to_pg(sql);
+    // Replace datetime('now') and date('now') outside basic usage
+    if s.contains("datetime('now')") {
+        s = s.replace("datetime('now')", "CURRENT_TIMESTAMP");
+    }
+    if s.contains("DATETIME('now')") {
+        s = s.replace("DATETIME('now')", "CURRENT_TIMESTAMP");
+    }
+    if s.contains("date('now')") {
+        s = s.replace("date('now')", "CURRENT_DATE");
+    }
+    if s.contains("DATE('now')") {
+        s = s.replace("DATE('now')", "CURRENT_DATE");
+    }
+    let trimmed = s.trim_start();
+    if trimmed.len() >= 19 && trimmed[..19].eq_ignore_ascii_case("INSERT OR IGNORE IN") {
+        let idx = s.len() - trimmed.len();
+        let replaced = format!("{}{}", &s[..idx], &trimmed[..6]);
+        let rest = &trimmed[16..]; // starts with "INTO ..."
+        let mut out = format!("{replaced}{rest}");
+        let upper = out.to_ascii_uppercase();
+        if !upper.contains("ON CONFLICT") {
+            let trimmed_end = out.trim_end();
+            if let Some(without_semi) = trimmed_end.strip_suffix(';') {
+                out = format!("{without_semi} ON CONFLICT DO NOTHING;");
+            } else {
+                out = format!("{trimmed_end} ON CONFLICT DO NOTHING");
+            }
+        }
+        s = out;
+    }
+    s
 }
 
 /// Safely translates SQLite `?` and `?N` placeholders into PostgreSQL `$N` placeholders.

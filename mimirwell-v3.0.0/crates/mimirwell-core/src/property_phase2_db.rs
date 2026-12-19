@@ -15,7 +15,7 @@ use mimirwell_property::phase2_engines::{
     PropertySystem, PropertyUnit, RentRollSummary, VehicleEfficiencyStats, VehicleFuelLog,
 };
 use mimirwell_property::PropertyMaintenanceLog;
-use rusqlite::params;
+use crate::db_conn::params;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -163,7 +163,7 @@ impl Database {
              FROM property_maint_tasks ORDER BY next_due_date ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<PropertyMaintTask> {
+        let map_row = |r: &crate::db_conn::DbRow| -> crate::error::Result<PropertyMaintTask> {
             let cost_s: String = r.get(10)?;
             let act: i64 = r.get(12)?;
             Ok(PropertyMaintTask {
@@ -425,7 +425,7 @@ impl Database {
              FROM property_leases ORDER BY end_date ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<PropertyLease> {
+        let map_row = |r: &crate::db_conn::DbRow| -> crate::error::Result<PropertyLease> {
             let rent_s: String = r.get(7)?;
             let dep_s: String = r.get(8)?;
             let fee_s: String = r.get(11)?;

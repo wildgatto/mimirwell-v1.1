@@ -338,6 +338,7 @@ fn apply_ai_categories(
 struct AppState {
     db: Arc<Mutex<Database>>,
     vault_unlocked: AtomicBool,
+    backend_needs_reconnect: AtomicBool,
 }
 
 fn require_unlocked(state: &AppState) -> AppResult<()> {
@@ -4224,8 +4225,11 @@ fn get_backend_config() -> AppResult<mimirwell_core::backend::BackendConfig> {
 fn get_backend_status(state: State<'_, AppState>) -> AppResult<mimirwell_core::backend::BackendStatus> {
     let path = mimirwell_core::backend::default_backend_config_path();
     let cfg = mimirwell_core::backend::load_backend_config(&path)?;
-    let connected = state.db.lock().is_ok();
-    Ok(mimirwell_core::backend::build_backend_status(&cfg, connected))
+    let needs_reconnect = state.backend_needs_reconnect.load(Ordering::SeqCst);
+    let connected = !needs_reconnect && state.db.lock().is_ok();
+    let mut status = mimirwell_core::backend::build_backend_status(&cfg, connected);
+    status.needs_reconnect = needs_reconnect;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -4270,6 +4274,7 @@ fn configure_backend(
     mimirwell_core::backend::save_backend_config(&cfg_path, &config)?;
     let mut guard = state.db.lock().map_err(|_| AppError::Lock("Database lock poisoned".to_string()))?;
     *guard = new_db;
+    state.backend_needs_reconnect.store(false, Ordering::SeqCst);
     Ok(mimirwell_core::backend::build_backend_status(&config, true))
 }
 
@@ -4304,18 +4309,47 @@ fn migrate_database_backend(
 }
 
 pub fn run() {
-    let db = Database::open(default_db_path()).expect("Failed to open MimirWell SQLite database");
-    let _ = db.process_due_recurring_bills();
-    let _ = db.record_daily_net_worth_snapshot();
-    // Demo seeding is strictly opt-in via Vault -> Load Demo Book.
-    let _ = run_quantitative_screener(&db, ScreenerWeights::default());
-    let unlocked_on_start = !db.is_vault_locked();
+    let cfg_path = mimirwell_core::backend::default_backend_config_path();
+    let backend_cfg = mimirwell_core::backend::load_backend_config(&cfg_path)
+        .unwrap_or(mimirwell_core::backend::BackendConfig::Sqlite { path: None });
+
+    let (db, needs_reconnect) = match &backend_cfg {
+        mimirwell_core::backend::BackendConfig::Sqlite { path } => {
+            let target = path.clone().unwrap_or_else(default_db_path);
+            let db = Database::open(target).expect("Failed to open MimirWell SQLite database");
+            (db, false)
+        }
+        mimirwell_core::backend::BackendConfig::Postgres { .. } => {
+            let pw = mimirwell_core::backend::resolve_db_password(&backend_cfg, None);
+            if let Some(password) = pw {
+                match Database::open_from_config(&backend_cfg, Some(&password)) {
+                    Ok(db) => (db, false),
+                    Err(e) => {
+                        eprintln!("[mimirwell] PostgreSQL startup connection failed: {e}");
+                        (Database::open_in_memory().expect("Failed to init placeholder db"), true)
+                    }
+                }
+            } else {
+                eprintln!("[mimirwell] PostgreSQL password not found in env; waiting for reconnect.");
+                (Database::open_in_memory().expect("Failed to init placeholder db"), true)
+            }
+        }
+    };
+
+    if !needs_reconnect {
+        let _ = db.process_due_recurring_bills();
+        let _ = db.record_daily_net_worth_snapshot();
+        // Demo seeding is strictly opt-in via Vault -> Load Demo Book.
+        let _ = run_quantitative_screener(&db, ScreenerWeights::default());
+    }
+    let unlocked_on_start = !needs_reconnect && !db.is_vault_locked();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             db: Arc::new(Mutex::new(db)),
             vault_unlocked: AtomicBool::new(unlocked_on_start),
+            backend_needs_reconnect: AtomicBool::new(needs_reconnect),
         })
         .invoke_handler(tauri::generate_handler![
             get_backend_config, get_backend_status, test_hosted_db_connection, configure_backend, migrate_database_backend,

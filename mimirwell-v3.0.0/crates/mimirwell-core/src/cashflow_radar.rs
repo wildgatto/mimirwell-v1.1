@@ -31,20 +31,24 @@ pub fn compute_cashflow_radar(db: &Database) -> Result<CashFlowRadarResult> {
     let conn = &db.conn;
 
     // 1. Liquid cash from checking/savings/cash Asset accounts
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
-         FROM splits s
-         JOIN accounts a ON s.account_id = a.id
-         WHERE a.account_type = 'Asset'
-           AND (LOWER(a.name) LIKE '%checking%' OR LOWER(a.name) LIKE '%savings%' OR LOWER(a.name) LIKE '%cash%')",
-    )?;
-    let liquid_cash: f64 = stmt.query_row([], |r| r.get::<_, f64>(0)).unwrap_or(0.0).max(0.0);
+    let liquid_cash: f64 = conn
+        .query_row_raw(
+            "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
+             FROM splits s
+             JOIN accounts a ON s.account_id = a.id
+             WHERE a.account_type = 'Asset'
+               AND (LOWER(a.name) LIKE '%checking%' OR LOWER(a.name) LIKE '%savings%' OR LOWER(a.name) LIKE '%cash%')",
+            [],
+        )
+        .and_then(|r| r.get_f64(0))
+        .unwrap_or(0.0)
+        .max(0.0);
 
     // 2. Trailing 180-day expense splits
     let cutoff = (Utc::now().date_naive() - chrono::Duration::days(180))
         .format("%Y-%m-%d")
         .to_string();
-    let mut exp_stmt = conn.prepare(
+    let exp_rows = conn.query_map(
         "SELECT t.tx_date, t.description, CAST(s.amount AS REAL) as amt
          FROM splits s
          JOIN transactions t ON s.tx_id = t.id
@@ -52,22 +56,15 @@ pub fn compute_cashflow_radar(db: &Database) -> Result<CashFlowRadarResult> {
          WHERE a.account_type = 'Expense'
            AND t.tx_date >= ?1
          ORDER BY t.tx_date ASC",
+        &[crate::db_conn::DbParam::Text(cutoff)],
+        |r| Ok((r.get_string(0)?, r.get_string(1)?, r.get_f64(2)?)),
     )?;
 
     let mut total_expense = 0.0;
     let mut spend_dates: Vec<NaiveDate> = Vec::new();
     let mut by_merchant: HashMap<String, Vec<(String, f64)>> = HashMap::new();
 
-    let rows = exp_stmt.query_map([&cutoff], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, f64>(2)?,
-        ))
-    })?;
-
-    for row in rows {
-        let Ok((date_str, desc, amt)) = row else { continue; };
+    for (date_str, desc, amt) in exp_rows {
         if amt <= 0.0 {
             continue;
         }

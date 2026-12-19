@@ -10,7 +10,7 @@ use mimirwell_property::{
     PropertyMarketBenchmark, PropertyRentalEntry, PropertySummary, PropertyType,
     PropertyValuation, ScheduleEReport,
 };
-use rusqlite::params;
+use crate::db_conn::params;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -268,7 +268,7 @@ impl Database {
         Ok(out)
     }
 
-    fn map_maintenance_row(r: &rusqlite::Row) -> rusqlite::Result<PropertyMaintenanceLog> {
+    fn map_maintenance_row(r: &crate::db_conn::DbRow) -> crate::error::Result<PropertyMaintenanceLog> {
         let c_str: String = r.get(5)?;
         let cap: i64 = r.get(7)?;
         Ok(PropertyMaintenanceLog {
@@ -927,7 +927,7 @@ impl Database {
              ORDER BY entry_date DESC, created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<PropertyRentalEntry> {
+        let map_row = |r: &crate::db_conn::DbRow| -> crate::error::Result<PropertyRentalEntry> {
             let pid: String = r.get(1)?;
             let amt_str: String = r.get(5)?;
             Ok(PropertyRentalEntry {

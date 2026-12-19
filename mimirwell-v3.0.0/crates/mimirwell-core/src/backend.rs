@@ -53,6 +53,7 @@ pub struct BackendStatus {
     pub path: Option<String>,
     pub tls_active: bool,
     pub connected: bool,
+    pub needs_reconnect: bool,
     pub is_first_run: bool,
     pub warning: Option<String>,
 }
@@ -132,6 +133,7 @@ pub fn build_backend_status(cfg: &BackendConfig, connected: bool) -> BackendStat
                 path: Some(effective.display().to_string()),
                 tls_active: false,
                 connected,
+                needs_reconnect: !connected,
                 is_first_run,
                 warning,
             }
@@ -154,6 +156,7 @@ pub fn build_backend_status(cfg: &BackendConfig, connected: bool) -> BackendStat
                 TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull
             ),
             connected,
+            needs_reconnect: !connected,
             is_first_run,
             warning: None,
         },

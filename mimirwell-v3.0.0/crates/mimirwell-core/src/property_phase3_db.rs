@@ -13,7 +13,7 @@ use mimirwell_property::phase3_engines::{
     CollectiblesTaxSummary, DepreciationScheduleRow, EquipmentSec179Summary, EquipmentUsageLog,
     Form4797SaleAnalysis, MacrsYearProjection, PropertyTaxAssessment, TaxAppealOpportunity,
 };
-use rusqlite::params;
+use crate::db_conn::params;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -293,7 +293,7 @@ impl Database {
              FROM collectible_items ORDER BY estimated_value DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<CollectibleItem> {
+        let map_row = |r: &crate::db_conn::DbRow| -> crate::error::Result<CollectibleItem> {
             Ok(CollectibleItem {
                 id: r.get(0)?,
                 property_id: r.get(1)?,

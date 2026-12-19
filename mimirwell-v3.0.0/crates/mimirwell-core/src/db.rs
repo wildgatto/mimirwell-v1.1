@@ -2,7 +2,8 @@ use chrono::Datelike;
 use crate::error::{LedgerError, Result};
 use crate::models::*;
 use chrono::{Duration, NaiveDate, Utc};
-use rusqlite::{params, Connection};
+use crate::db_conn::params;
+use rusqlite::Connection;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
@@ -11,8 +12,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 pub struct Database {
-    pub conn: Connection,
-    pub pg_conn: Option<std::sync::Mutex<crate::db_conn::PgConnection>>,
+    pub conn: crate::db_conn::DbConn,
     pub backend_config: crate::backend::BackendConfig,
 }
 
@@ -28,8 +28,7 @@ impl Database {
         crate::restrict_file_perms(path.as_ref());
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
         let db = Self {
-            conn,
-            pg_conn: None,
+            conn: crate::db_conn::DbConn::Sqlite(conn),
             backend_config: crate::backend::BackendConfig::Sqlite {
                 path: Some(path.as_ref().to_path_buf()),
             },
@@ -42,8 +41,7 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let db = Self {
-            conn,
-            pg_conn: None,
+            conn: crate::db_conn::DbConn::Sqlite(conn),
             backend_config: crate::backend::BackendConfig::Sqlite { path: None },
         };
         db.init_schema()?;
@@ -54,19 +52,10 @@ impl Database {
         let pg = crate::db_conn::PgConnection::connect(cfg.clone(), password.to_string())?;
         let mut pg_db = crate::db_conn::DbConn::Postgres(Box::new(pg));
         crate::pg_schema::bootstrap_postgres_schema(&mut pg_db)?;
-        let pg = match pg_db {
-            crate::db_conn::DbConn::Postgres(p) => Some(std::sync::Mutex::new(*p)),
-            _ => None,
-        };
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let db = Self {
-            conn,
-            pg_conn: pg,
+        Ok(Self {
+            conn: pg_db,
             backend_config: cfg.clone(),
-        };
-        db.init_schema()?;
-        Ok(db)
+        })
     }
 
     pub fn open_from_config(
@@ -86,28 +75,19 @@ impl Database {
     }
 
     pub fn is_postgres(&self) -> bool {
-        self.pg_conn.is_some()
+        self.conn.is_postgres()
     }
 
     /// Consumes this `Database` into a unified `DbConn` (`Postgres` or `Sqlite`).
     pub fn into_db_conn(self) -> crate::db_conn::DbConn {
-        match self.pg_conn {
-            Some(pg_mutex) => match pg_mutex.into_inner() {
-                Ok(pg) => crate::db_conn::DbConn::Postgres(Box::new(pg)),
-                Err(poisoned) => crate::db_conn::DbConn::Postgres(Box::new(poisoned.into_inner())),
-            },
-            None => crate::db_conn::DbConn::Sqlite(self.conn),
-        }
+        self.conn
     }
 
     fn ensure_column(&self, table: &str, col: &str, col_def: &str) -> Result<()> {
-        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let existing: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let existing = self.conn.table_columns(table)?;
         if !existing.iter().any(|c| c.eq_ignore_ascii_case(col)) {
             self.conn
-                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), [])?;
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), &[])?;
         }
         Ok(())
     }
@@ -556,8 +536,7 @@ impl Database {
             "SELECT enabled, provider, base_url, model, api_key, timeout_secs, allow_auto_create_accounts
              FROM ai_settings WHERE id = 1",
         )?;
-        let mut rows = stmt.query([])?;
-        if let Some(row) = rows.next()? {
+        if let Some(row) = stmt.query_map([], |r| Ok(r.clone()))?.next().transpose()? {
             let stored_key: String = row.get(4)?;
             Ok(AiConfig {
                 enabled: row.get::<_, i64>(0)? != 0,
@@ -2825,8 +2804,9 @@ impl Database {
                      ORDER BY t.date ASC, t.id ASC"
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
+                let db_p: Vec<crate::db_conn::DbParam> = ids.iter().cloned().map(crate::db_conn::DbParam::Text).collect();
                 let rows = stmt
-                    .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                    .query_map(db_p, |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4).unwrap_or(0) != 0))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3703,8 +3683,8 @@ impl Database {
         );
         match row {
             Ok(cfg) => Ok(cfg),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(QuoteSettings::default()),
-            Err(e) => Err(e.into()),
+            Err(LedgerError::Database(rusqlite::Error::QueryReturnedNoRows)) => Ok(QuoteSettings::default()),
+            Err(e) => Err(e),
         }
     }
 
@@ -5817,7 +5797,12 @@ impl Database {
             return Err(LedgerError::InvalidInput("Selected file is not a valid MimirWell SQLite backup.".into()));
         }
         {
-            let backup = rusqlite::backup::Backup::new(&src, &mut self.conn)?;
+            let dst = self.conn.as_sqlite_mut().map_err(|_| {
+                LedgerError::InvalidInput(
+                    "SQLite backup restore is not supported on PostgreSQL. Use pg_restore or migrate_db.".into(),
+                )
+            })?;
+            let backup = rusqlite::backup::Backup::new(&src, dst)?;
             backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
         }
         let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
@@ -10518,7 +10503,8 @@ impl Database {
             let placeholders = vec!["?"; ids.len()].join(", ");
             let sql = format!("SELECT amount FROM splits WHERE account_id IN ({placeholders})");
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| r.get::<_, String>(0))?;
+            let db_p: Vec<crate::db_conn::DbParam> = ids.iter().cloned().map(crate::db_conn::DbParam::Text).collect();
+            let rows = stmt.query_map(db_p, |r| r.get::<_, String>(0))?;
             for r in rows {
                 ledger_bal += Decimal::from_str(&r?).unwrap_or(Decimal::ZERO);
             }

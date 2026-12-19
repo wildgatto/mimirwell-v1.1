@@ -143,7 +143,7 @@ fn main() {
                     eprintln!("[mimirwell-cli] Failed to open SQLite {}: {e}", sql_path.display());
                     std::process::exit(1);
                 });
-                mimirwell_core::db_conn::DbConn::Sqlite(db.conn)
+                db.conn
             } else {
                 let password = std::env::var("MIMIRWELL_DB_PASSWORD").unwrap_or_default();
                 if password.is_empty() {

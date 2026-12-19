@@ -8,7 +8,7 @@ use mimirwell_business::{
     BusinessPnlLine, BusinessPnlReport, BusinessSummary, Customer, DocumentLineItem, Invoice,
     InvoicePayment, Lead, Quote, RecurringInvoice,
 };
-use rusqlite::params;
+use crate::db_conn::params;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::str::FromStr;

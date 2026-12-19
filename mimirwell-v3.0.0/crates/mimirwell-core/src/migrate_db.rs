@@ -44,7 +44,7 @@ fn table_exists(conn: &mut DbConn, table: &str) -> Result<bool> {
 
 fn count_rows(conn: &mut DbConn, table: &str) -> Result<i64> {
     let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-    let row = conn.query_row(&sql, &[])?;
+    let row = conn.query_row_raw(&sql, &[])?;
     row.get_i64(0)
 }
 
@@ -53,7 +53,7 @@ fn count_unbalanced_transactions(conn: &mut DbConn) -> Result<i64> {
         return Ok(0);
     }
     let sql = "SELECT COUNT(*) FROM (SELECT transaction_id FROM splits GROUP BY transaction_id HAVING ABS(SUM(CAST(amount AS REAL))) > 0.005) AS bad";
-    match conn.query_row(sql, &[]) {
+    match conn.query_row_raw(sql, &[]) {
         Ok(row) => row.get_i64(0),
         Err(_) => Ok(0),
     }
@@ -201,8 +201,8 @@ mod tests {
             )
             .expect("insert holding_tx_sync");
 
-        let mut src_conn = DbConn::Sqlite(src_db.conn);
-        let mut dst_conn = DbConn::Sqlite(dst_db.conn);
+        let mut src_conn = src_db.conn;
+        let mut dst_conn = dst_db.conn;
 
         let report = migrate_database(&mut src_conn, &mut dst_conn, &MigrationOptions::default())
             .expect("migrate sqlite to sqlite");
@@ -212,7 +212,7 @@ mod tests {
         assert!(report.total_rows_copied >= 2);
 
         let meta_val = dst_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT value FROM meta WHERE key = ?",
                 &[DbParam::Text("crypto_v2_test".to_string())],
             )
@@ -337,11 +337,11 @@ mod tests {
             .conn
             .execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('crypto_v2_rt_test', ?1)",
-                [&sealed],
+                crate::db_conn::params![sealed],
             )
             .expect("insert sealed secret");
 
-        let mut src_conn = DbConn::Sqlite(src_db.conn);
+        let mut src_conn = src_db.conn;
         let pg_raw = crate::db_conn::PgConnection::connect(pg_cfg, pg_password)
             .expect("connect live postgres");
         let mut pg_conn = DbConn::Postgres(Box::new(pg_raw));
@@ -362,7 +362,7 @@ mod tests {
 
         // Verify PostgreSQL row counts and balance sum match SQLite
         let pg_chk_bal: f64 = pg_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT COALESCE(SUM(CAST(amount AS DOUBLE PRECISION)), 0) FROM splits WHERE account_id = ?",
                 &[DbParam::Text("acct_chk".to_string())],
             )
@@ -372,7 +372,7 @@ mod tests {
         assert!((pg_chk_bal - 1250.50).abs() < 1e-6);
 
         let pg_shares: f64 = pg_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT CAST(shares AS DOUBLE PRECISION) FROM holdings WHERE id = ?",
                 &[DbParam::Text("h_1".to_string())],
             )
@@ -389,7 +389,7 @@ mod tests {
                 "CREATE TABLE IF NOT EXISTS holding_tx_sync (holding_id TEXT NOT NULL, tx_id TEXT NOT NULL, PRIMARY KEY (holding_id, tx_id));",
             )
             .expect("create dst holding_tx_sync");
-        let mut dst_conn = DbConn::Sqlite(dst_db.conn);
+        let mut dst_conn = dst_db.conn;
 
         let to_sqlite = migrate_database(
             &mut pg_conn,
@@ -413,7 +413,7 @@ mod tests {
 
         // Verify checking balance, holding shares, and crypto_v2 decryption after round-trip
         let dst_chk_bal = dst_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT COALESCE(SUM(CAST(amount AS REAL)), 0) FROM splits WHERE account_id = ?",
                 &[DbParam::Text("acct_chk".to_string())],
             )
@@ -423,7 +423,7 @@ mod tests {
         assert!((dst_chk_bal - 1250.50).abs() < 1e-6);
 
         let dst_shares = dst_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT CAST(shares AS REAL) FROM holdings WHERE id = ?",
                 &[DbParam::Text("h_1".to_string())],
             )
@@ -433,7 +433,7 @@ mod tests {
         assert!((dst_shares - 12.5).abs() < 1e-6);
 
         let dst_sealed = dst_conn
-            .query_row(
+            .query_row_raw(
                 "SELECT value FROM meta WHERE key = ?",
                 &[DbParam::Text("crypto_v2_rt_test".to_string())],
             )

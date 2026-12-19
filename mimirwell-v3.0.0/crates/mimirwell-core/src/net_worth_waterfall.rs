@@ -31,23 +31,23 @@ pub fn compute_net_worth_waterfall(db: &Database) -> Result<NetWorthWaterfallRes
 
     // Current net worth = Assets - Liabilities
     let assets: f64 = conn
-        .query_row(
+        .query_row_raw(
             "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
              FROM splits s JOIN accounts a ON s.account_id = a.id
              WHERE a.account_type = 'Asset'",
             [],
-            |r| r.get(0),
         )
+        .and_then(|r| r.get_f64(0))
         .unwrap_or(0.0);
 
     let liabilities: f64 = conn
-        .query_row(
+        .query_row_raw(
             "SELECT COALESCE(SUM(CAST(s.amount AS REAL)), 0.0)
              FROM splits s JOIN accounts a ON s.account_id = a.id
              WHERE a.account_type = 'Liability'",
             [],
-            |r| r.get(0),
         )
+        .and_then(|r| r.get_f64(0))
         .unwrap_or(0.0);
 
     let ending_net_worth = round2(assets + liabilities); // liabilities are negative in double-entry
