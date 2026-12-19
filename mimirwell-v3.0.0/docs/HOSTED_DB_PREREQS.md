@@ -23,6 +23,8 @@ Before configuring a hosted database in the Setup Wizard or migrating from Local
   CREATE DATABASE mimirwell OWNER mimirwell_app ENCODING 'UTF8';
   REVOKE ALL ON DATABASE mimirwell FROM PUBLIC;
   GRANT ALL PRIVILEGES ON DATABASE mimirwell TO mimirwell_app;
+  \c mimirwell
+  ALTER SCHEMA public OWNER TO mimirwell_app;
   ```
 - **Pooler Note:** If using PgBouncer or Supavisor, prefer **Direct** or **Session Mode** endpoints over Transaction Mode unless prepared statements are explicitly enabled/tested.
 

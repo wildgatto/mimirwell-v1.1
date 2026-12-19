@@ -746,13 +746,9 @@ pub const PG_CORE_SCHEMA_DDL: &str = r#"
                 taxable BIGINT NOT NULL DEFAULT 1,
                 stock_qty DOUBLE PRECISION NOT NULL DEFAULT 0.0
             );
-            ",
-        )?;
-        let _ = self.conn.execute("ALTER TABLE accounts ADD COLUMN entity_id TEXT DEFAULT NULL", []);
-        let _ = self.conn.execute("ALTER TABLE transactions ADD COLUMN entity_id TEXT DEFAULT NULL", []);
-        let _ = self.conn.execute("ALTER TABLE holdings ADD COLUMN entity_id TEXT DEFAULT NULL", []);
-        // Default FX rates
-        let _ = self.conn.execute("INSERT OR IGNORE INTO fx_rates (currency, usd_rate) VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066)
+INSERT INTO fx_rates (currency, usd_rate)
+VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066)
+ON CONFLICT (currency) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS holding_tx_sync (
     holding_id TEXT NOT NULL,
@@ -1188,5 +1184,41 @@ mod tests {
             missing_tables.is_empty() && missing_from_fk_order.is_empty() && missing_columns.is_empty(),
             "SQLite vs PG schema mismatch:\n  missing_tables: {missing_tables:?}\n  missing_from_fk_order: {missing_from_fk_order:?}\n  missing_columns: {missing_columns:?}"
         );
+    }
+
+    #[test]
+    fn pg_schema_contains_no_rust_tokens_and_starts_with_valid_sql_keywords() {
+        let forbidden = ["self.conn", ")?;", "let _ =", ".execute("];
+        for (name, sql) in [
+            ("PG_SCHEMA_META_DDL", PG_SCHEMA_META_DDL),
+            ("PG_CORE_SCHEMA_DDL", PG_CORE_SCHEMA_DDL),
+        ] {
+            for token in forbidden {
+                assert!(
+                    !sql.contains(token),
+                    "{name} contains forbidden Rust token: {token}"
+                );
+            }
+
+            let allowed = ["CREATE", "ALTER", "INSERT", "DROP", "DO", "SET", "COMMENT"];
+            for (idx, raw_stmt) in sql.split(';').enumerate() {
+                let stmt = raw_stmt
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("--"));
+                let Some(first_line) = stmt else {
+                    continue;
+                };
+                let first_word = first_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_uppercase();
+                assert!(
+                    allowed.contains(&first_word.as_str()),
+                    "{name} statement #{idx} starts with unexpected token '{first_word}': {first_line}"
+                );
+            }
+        }
     }
 }

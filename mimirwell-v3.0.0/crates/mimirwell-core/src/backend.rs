@@ -245,7 +245,7 @@ pub fn test_postgres_connection(
     let start = Instant::now();
     let mut client = pg_config
         .connect(tls)
-        .map_err(|e| LedgerError::Postgres(format!("Connection failed: {e}")))?;
+        .map_err(|e| LedgerError::Postgres(format!("Connection failed: {}", crate::db_conn::format_pg_error(&e))))?;
     let latency_ms = start.elapsed().as_millis();
 
     let row = client
@@ -253,7 +253,7 @@ pub fn test_postgres_connection(
             "SELECT version(), pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()",
             &[],
         )
-        .map_err(|e| LedgerError::Postgres(format!("Version query failed: {e}")))?;
+        .map_err(|e| LedgerError::Postgres(format!("Version query failed: {}", crate::db_conn::format_pg_error(&e))))?;
     let server_version: String = row.get(0);
     let encoding: String = row.get(1);
 
@@ -262,12 +262,12 @@ pub fn test_postgres_connection(
             "SELECT COALESCE((SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), false)",
             &[],
         )
-        .map_err(|e| LedgerError::Postgres(format!("TLS status query failed: {e}")))?;
+        .map_err(|e| LedgerError::Postgres(format!("TLS status query failed: {}", crate::db_conn::format_pg_error(&e))))?;
     let tls_active: bool = tls_row.get(0);
 
     client
         .batch_execute("CREATE TEMP TABLE _mimirwell_preflight (id INTEGER); DROP TABLE _mimirwell_preflight;")
-        .map_err(|e| LedgerError::Postgres(format!("Temp table check failed: {e}")))?;
+        .map_err(|e| LedgerError::Postgres(format!("Temp table check failed: {}", crate::db_conn::format_pg_error(&e))))?;
 
     Ok(DbCheckReport {
         engine: "postgres".to_string(),

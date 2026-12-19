@@ -399,7 +399,40 @@ fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
 
     pg_config
         .connect(tls)
-        .map_err(|e| LedgerError::Postgres(format!("PostgreSQL connection failed: {e}")))
+        .map_err(|e| LedgerError::Postgres(format!("PostgreSQL connection failed: {}", format_pg_error(&e))))
+}
+
+/// Formats a `postgres::Error` with its server SQLSTATE, message, and optional diagnostic fields.
+/// Falls back to `{e:?}` when the error did not originate from a PostgreSQL server response.
+pub fn format_pg_error(e: &postgres::Error) -> String {
+    if let Some(db_err) = e.as_db_error() {
+        let mut parts = vec![format!(
+            "SQLSTATE {}: {}",
+            db_err.code().code(),
+            db_err.message()
+        )];
+        if let Some(detail) = db_err.detail() {
+            parts.push(format!("detail={detail}"));
+        }
+        if let Some(hint) = db_err.hint() {
+            parts.push(format!("hint={hint}"));
+        }
+        if let Some(position) = db_err.position() {
+            parts.push(format!("position={position:?}"));
+        }
+        if let Some(table) = db_err.table() {
+            parts.push(format!("table={table}"));
+        }
+        if let Some(column) = db_err.column() {
+            parts.push(format!("column={column}"));
+        }
+        if let Some(constraint) = db_err.constraint() {
+            parts.push(format!("constraint={constraint}"));
+        }
+        parts.join(" | ")
+    } else {
+        format!("{e:?}")
+    }
 }
 
 /// Returns true if the `postgres::Error` indicates a closed/broken socket or read-only failover state.
@@ -476,9 +509,9 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         exec_pg_params(&mut pg.client, &pg_sql, params)
-                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {e2}")))
+                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {}", format_pg_error(&e2))))
                     }
-                    Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL execute failed: {e}"))),
+                    Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL execute failed: {}", format_pg_error(&e)))),
                 }
             }
         }
@@ -496,9 +529,9 @@ impl DbConn {
                     pg.reconnect_with_backoff()?;
                     pg.client
                         .batch_execute(sql)
-                        .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {e2}")))
+                        .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {}", format_pg_error(&e2))))
                 }
-                Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL batch failed: {e}"))),
+                Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL batch failed: {}", format_pg_error(&e)))),
             },
         }
     }
@@ -541,9 +574,9 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         query_pg_params(&mut pg.client, &pg_sql, params)
-                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {e2}")))?
+                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {}", format_pg_error(&e2))))?
                     }
-                    Err(e) => return Err(LedgerError::Postgres(format!("PostgreSQL query failed: {e}"))),
+                    Err(e) => return Err(LedgerError::Postgres(format!("PostgreSQL query failed: {}", format_pg_error(&e)))),
                 };
                 let mut out = Vec::with_capacity(pg_rows.len());
                 for row in &pg_rows {
@@ -565,7 +598,7 @@ impl DbConn {
             Self::Postgres(pg) => {
                 pg.client
                     .batch_execute("BEGIN")
-                    .map_err(|e| LedgerError::Postgres(format!("BEGIN failed: {e}")))?;
+                    .map_err(|e| LedgerError::Postgres(format!("BEGIN failed: {}", format_pg_error(&e))))?;
                 pg.in_transaction = true;
             }
         }
@@ -576,7 +609,7 @@ impl DbConn {
                     Self::Postgres(pg) => {
                         pg.client
                             .batch_execute("COMMIT")
-                            .map_err(|e| LedgerError::Postgres(format!("COMMIT failed: {e}")))?;
+                            .map_err(|e| LedgerError::Postgres(format!("COMMIT failed: {}", format_pg_error(&e))))?;
                         pg.in_transaction = false;
                     }
                 }
