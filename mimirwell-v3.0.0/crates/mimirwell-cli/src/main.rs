@@ -1,11 +1,52 @@
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
+use mimirwell_core::backend::{test_postgres_connection, TlsMode};
 use mimirwell_core::{io_ofx_csv, simplefin, Database};
 use mimirwell_market::{compute_portfolio_analytics, refresh_portfolio_quotes, run_quantitative_screener, QuoteProvider, ScreenerWeights};
 use std::path::PathBuf;
 
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum CliTlsMode {
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl From<CliTlsMode> for TlsMode {
+    fn from(mode: CliTlsMode) -> Self {
+        match mode {
+            CliTlsMode::Require => TlsMode::Require,
+            CliTlsMode::VerifyCa => TlsMode::VerifyCa,
+            CliTlsMode::VerifyFull => TlsMode::VerifyFull,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run a synchronous PostgreSQL TLS pre-flight connectivity and privilege check
+    DbCheck {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+        #[arg(long)]
+        database: String,
+        #[arg(long)]
+        username: String,
+        #[arg(long, value_enum, default_value_t = CliTlsMode::VerifyFull)]
+        tls_mode: CliTlsMode,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "mimirwell-cli", about = "Headless CLI for MimirWell quotes, SimpleFIN sync, stock screening, digests & backups")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Commands>,
     #[arg(long, default_value = "")]
     db: String,
     #[arg(long)]
@@ -50,6 +91,46 @@ fn default_db_path() -> PathBuf {
 
 fn main() {
     let args = Args::parse();
+    if let Some(Commands::DbCheck {
+        host,
+        port,
+        database,
+        username,
+        tls_mode,
+        ca_cert,
+        timeout,
+    }) = args.command
+    {
+        let password = match std::env::var("MIMIRWELL_DB_PASSWORD") {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                eprintln!("[mimirwell-cli] Error: MIMIRWELL_DB_PASSWORD environment variable must be set and non-empty.");
+                std::process::exit(1);
+            }
+        };
+        match test_postgres_connection(
+            &host,
+            port,
+            &database,
+            &username,
+            &password,
+            tls_mode.into(),
+            ca_cert.as_deref(),
+            timeout,
+        ) {
+            Ok(report) => {
+                let json = serde_json::to_string_pretty(&report)
+                    .expect("Failed to serialize DbCheckReport");
+                println!("{json}");
+            }
+            Err(e) => {
+                eprintln!("[mimirwell-cli] PostgreSQL pre-flight check failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let db_path = if args.db.trim().is_empty() { default_db_path() } else { PathBuf::from(args.db) };
     let db = Database::open(&db_path).expect("Failed to open MimirWell database");
     // let _ = db.seed_demo_data();

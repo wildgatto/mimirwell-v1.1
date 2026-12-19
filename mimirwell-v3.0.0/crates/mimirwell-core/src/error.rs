@@ -28,6 +28,9 @@ pub enum LedgerError {
 
     #[error("XML parse error: {0}")]
     Xml(String),
+
+    #[error("PostgreSQL error: {0}")]
+    Postgres(String),
 }
 
 pub type Result<T> = std::result::Result<T, LedgerError>;
