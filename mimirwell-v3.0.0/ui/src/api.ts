@@ -2733,3 +2733,75 @@ export interface PartnerSettlementResult {
   settlement_amount: string;
   tagged_shared_count: number;
 }
+
+export type BackendTlsMode = 'verify-full' | 'verify-ca' | 'require';
+
+export type BackendConfig =
+  | { engine: 'sqlite'; path: string | null }
+  | {
+      engine: 'postgres';
+      host: string;
+      port: number;
+      database: string;
+      username: string;
+      tls_mode: BackendTlsMode;
+      ca_cert_path: string | null;
+      connect_timeout_secs: number;
+    };
+
+export interface BackendStatus {
+  engine: string;
+  display_label: string;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  path?: string | null;
+  tls_active: boolean;
+  connected: boolean;
+  is_first_run?: boolean;
+  warning?: string | null;
+}
+
+export interface DbCheckReport {
+  engine: string;
+  server_version: string;
+  encoding: string;
+  tls_active: boolean;
+  can_create_temp_table: boolean;
+  latency_ms: number;
+}
+
+export interface TableMigrationCount {
+  table: string;
+  source_rows: number;
+  target_rows: number;
+}
+
+export interface MigrationReport {
+  tables_copied: TableMigrationCount[];
+  total_rows_copied: number;
+  source_backup_path: string | null;
+  imbalance_count_source: number;
+  imbalance_count_target: number;
+  verified: boolean;
+}
+
+export const getBackendConfig = () => invoke<BackendConfig>('get_backend_config');
+export const getBackendStatus = () => invoke<BackendStatus>('get_backend_status');
+export const testHostedDbConnection = (args: {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+  tlsMode: BackendTlsMode;
+  caCertPath: string | null;
+  connectTimeoutSecs: number;
+}) => invoke<DbCheckReport>('test_hosted_db_connection', args);
+export const configureBackend = (config: BackendConfig, password: string | null) =>
+  invoke<BackendStatus>('configure_backend', { config, password });
+export const migrateDatabaseBackend = (
+  target: BackendConfig,
+  password: string | null,
+  forceOverwrite: boolean,
+) => invoke<MigrationReport>('migrate_database_backend', { target, password, forceOverwrite });

@@ -5,6 +5,7 @@ import {
   AlertRule,
   AnnualTaxSummary,
   api,
+  BackendStatus,
   BudgetStatus,
   CashflowForecastPoint,
   CashFlowSankey,
@@ -16,6 +17,7 @@ import {
   EnvelopeBudgetSummary,
   EstateDocument,
   FxRateRow,
+  getBackendStatus,
   Holding,
   InsurancePolicy,
   LotDisposalRecord,
@@ -36,6 +38,8 @@ import {
   WatchlistItem,
 } from './api';
 import { AccountOrganizerModal } from './components/AccountOrganizerModal';
+import { BackendStatusBadge } from './components/BackendStatusBadge';
+import { DatabaseSetupWizard } from './components/DatabaseSetupWizard';
 import { DensityId, THEME_PRESETS, ThemeId, ThemeStudioModal } from './components/ThemeStudioModal';
 import { CommandCenterHub, Hub } from './components/hubs/CommandCenterHub';
 import type { CashTab } from './components/hubs/CashFlowHub';
@@ -78,6 +82,21 @@ export default function App() {
   const [privacyMode, setPrivacyMode] = useState(() => localStorage.getItem('mimirwell_privacy') === '1');
   const [privacyVersion, setPrivacyVersion] = useState(0);
   const [themeStudioOpen, setThemeStudioOpen] = useState(false);
+  const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
+  const [dbWizardOpen, setDbWizardOpen] = useState(false);
+
+  useEffect(() => {
+    getBackendStatus()
+      .then((status) => {
+        setBackendStatus(status);
+        if (status.is_first_run) {
+          setDbWizardOpen(true);
+        }
+      })
+      .catch(() => {
+        // Offline/mock mode without backend IPC command registered.
+      });
+  }, []);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -326,6 +345,7 @@ export default function App() {
     { label: 'Go to Business & CRM', hint: 'Hub', run: () => setHub('business') },
     { label: 'Go to Vault & Estate', hint: 'Hub', run: () => setHub('vault') },
     { label: 'Open Theme Studio', hint: 'UI', run: () => setThemeStudioOpen(true) },
+    { label: 'Database Setup / Migrate Backend', hint: 'DB', run: () => setDbWizardOpen(true) },
     { label: privacyMode ? 'Disable Privacy Mode' : 'Enable Privacy Mode', hint: 'UI', run: () => setPrivacyMode((v) => !v) },
     { label: 'Open Smart Account Organizer', hint: 'Tools', run: () => setShowAccountOrganizer(true) },
     { label: 'Print Current View', hint: 'Print', run: () => window.print() },
@@ -516,6 +536,10 @@ export default function App() {
             >
               {privacyMode ? 'Unmask $' : 'Mask $'}
             </button>
+            <BackendStatusBadge
+              status={backendStatus}
+              onClick={() => setDbWizardOpen(true)}
+            />
             <button className="btn" onClick={() => setThemeStudioOpen(true)}>
               Theme Studio
             </button>
@@ -744,6 +768,26 @@ export default function App() {
         onTogglePrivacyMode={() => setPrivacyMode((v) => !v)}
         onClose={() => setThemeStudioOpen(false)}
       />
+
+      {dbWizardOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Database Setup Wizard"
+          style={{ position: 'fixed', inset: 0, zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, background: 'rgba(0,0,0,0.65)' }}
+        >
+          <DatabaseSetupWizard
+            onComplete={(status) => {
+              setBackendStatus(status);
+              setDbWizardOpen(false);
+              notify(`Database backend active: ${status.display_label}`);
+              refreshAll();
+            }}
+            onCancel={() => setDbWizardOpen(false)}
+          />
+        </div>
+      )}
 
       {showAccountOrganizer && (
         <AccountOrganizerModal

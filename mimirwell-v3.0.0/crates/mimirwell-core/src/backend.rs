@@ -43,6 +43,123 @@ pub struct DbCheckReport {
     pub latency_ms: u128,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackendStatus {
+    pub engine: String,
+    pub display_label: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub path: Option<String>,
+    pub tls_active: bool,
+    pub connected: bool,
+    pub is_first_run: bool,
+    pub warning: Option<String>,
+}
+
+/// Returns a deterministic credential key for OS keychain lookup without exposing passwords.
+pub fn db_credential_key(cfg: &BackendConfig) -> Option<String> {
+    match cfg {
+        BackendConfig::Sqlite { .. } => None,
+        BackendConfig::Postgres {
+            host,
+            port,
+            database,
+            username,
+            ..
+        } => Some(format!(
+            "mimirwell:postgres:{username}@{host}:{port}/{database}"
+        )),
+    }
+}
+
+/// Resolves the hosted DB password from an explicit override or `MIMIRWELL_DB_PASSWORD`.
+/// Never reads or logs credentials from `backend.json`.
+pub fn resolve_db_password(cfg: &BackendConfig, explicit: Option<&str>) -> Option<String> {
+    if let Some(pw) = explicit {
+        if !pw.is_empty() {
+            return Some(pw.to_string());
+        }
+    }
+    if matches!(cfg, BackendConfig::Postgres { .. }) {
+        if let Ok(env_pw) = std::env::var("MIMIRWELL_DB_PASSWORD") {
+            if !env_pw.is_empty() {
+                return Some(env_pw);
+            }
+        }
+    }
+    None
+}
+
+/// Returns a warning if a custom SQLite path appears to be on a network share or cloud-sync folder.
+pub fn sqlite_path_warning(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy().to_lowercase();
+    for marker in [
+        "/mnt/",
+        "/volumes/",
+        "/net/",
+        "smb://",
+        "nfs://",
+        "dropbox",
+        "onedrive",
+        "icloud",
+        "google drive",
+        "googledrive",
+    ] {
+        if s.contains(marker) {
+            return Some(format!(
+                "Path '{}' looks like a network share or cloud-sync folder. SQLite WAL files can corrupt on shared filesystems.",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Builds a UI-safe `BackendStatus` summary for the given configuration.
+pub fn build_backend_status(cfg: &BackendConfig, connected: bool) -> BackendStatus {
+    let is_first_run = !default_backend_config_path().exists() && !crate::default_db_path().exists();
+    match cfg {
+        BackendConfig::Sqlite { path } => {
+            let effective = path.clone().unwrap_or_else(crate::default_db_path);
+            let warning = sqlite_path_warning(&effective);
+            BackendStatus {
+                engine: "sqlite".to_string(),
+                display_label: "Local SQLite".to_string(),
+                host: None,
+                port: None,
+                database: None,
+                path: Some(effective.display().to_string()),
+                tls_active: false,
+                connected,
+                is_first_run,
+                warning,
+            }
+        }
+        BackendConfig::Postgres {
+            host,
+            port,
+            database,
+            tls_mode,
+            ..
+        } => BackendStatus {
+            engine: "postgres".to_string(),
+            display_label: format!("PostgreSQL @ {host}"),
+            host: Some(host.clone()),
+            port: Some(*port),
+            database: Some(database.clone()),
+            path: None,
+            tls_active: matches!(
+                tls_mode,
+                TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull
+            ),
+            connected,
+            is_first_run,
+            warning: None,
+        },
+    }
+}
+
 /// Returns the default path for the backend configuration file (`backend.json`).
 pub fn default_backend_config_path() -> PathBuf {
     crate::default_data_dir().join("backend.json")

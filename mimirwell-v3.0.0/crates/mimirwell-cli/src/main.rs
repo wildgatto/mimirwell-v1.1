@@ -40,6 +40,31 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         timeout: u64,
     },
+    /// Migrate a MimirWell vault bidirectionally between SQLite and PostgreSQL
+    MigrateDb {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        sqlite_path: Option<PathBuf>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 5432)]
+        port: u16,
+        #[arg(long)]
+        database: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliTlsMode::VerifyFull)]
+        tls_mode: CliTlsMode,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+        #[arg(long, default_value_t = false)]
+        force_overwrite: bool,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -91,6 +116,77 @@ fn default_db_path() -> PathBuf {
 
 fn main() {
     let args = Args::parse();
+    if let Some(Commands::MigrateDb {
+        from,
+        to,
+        sqlite_path,
+        host,
+        port,
+        database,
+        username,
+        tls_mode,
+        ca_cert,
+        timeout,
+        force_overwrite,
+    }) = args.command
+    {
+        let from_l = from.to_lowercase();
+        let to_l = to.to_lowercase();
+        if (from_l != "sqlite" && from_l != "postgres") || (to_l != "sqlite" && to_l != "postgres") {
+            eprintln!("[mimirwell-cli] Error: --from and --to must be 'sqlite' or 'postgres'.");
+            std::process::exit(1);
+        }
+        let sql_path = sqlite_path.unwrap_or_else(default_db_path);
+        let open_side = |kind: &str| -> mimirwell_core::db_conn::DbConn {
+            if kind == "sqlite" {
+                let db = Database::open(&sql_path).unwrap_or_else(|e| {
+                    eprintln!("[mimirwell-cli] Failed to open SQLite {}: {e}", sql_path.display());
+                    std::process::exit(1);
+                });
+                mimirwell_core::db_conn::DbConn::Sqlite(db.conn)
+            } else {
+                let password = std::env::var("MIMIRWELL_DB_PASSWORD").unwrap_or_default();
+                if password.is_empty() {
+                    eprintln!("[mimirwell-cli] Error: MIMIRWELL_DB_PASSWORD must be set for PostgreSQL migration.");
+                    std::process::exit(1);
+                }
+                let cfg = mimirwell_core::backend::BackendConfig::Postgres {
+                    host: host.clone().unwrap_or_default(),
+                    port,
+                    database: database.clone().unwrap_or_default(),
+                    username: username.clone().unwrap_or_default(),
+                    tls_mode: tls_mode.into(),
+                    ca_cert_path: ca_cert.clone(),
+                    connect_timeout_secs: timeout,
+                };
+                let pg = mimirwell_core::db_conn::PgConnection::connect(cfg, password)
+                    .unwrap_or_else(|e| {
+                        eprintln!("[mimirwell-cli] PostgreSQL connect failed: {e}");
+                        std::process::exit(1);
+                    });
+                mimirwell_core::db_conn::DbConn::Postgres(Box::new(pg))
+            }
+        };
+        let mut src = open_side(&from_l);
+        let mut dst = open_side(&to_l);
+        let opts = mimirwell_core::migrate_db::MigrationOptions {
+            force_overwrite,
+            backup_dir: None,
+        };
+        match mimirwell_core::migrate_db::migrate_database(&mut src, &mut dst, &opts) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| format!("{report:?}"))
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[mimirwell-cli] Migration failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(Commands::DbCheck {
         host,
         port,

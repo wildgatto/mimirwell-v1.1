@@ -4214,6 +4214,95 @@ fn build_cpa_closing_binder_cmd(input: mimirwell_core::ClosingBinderInput) -> mi
     mimirwell_core::build_cpa_closing_binder(&input)
 }
 
+#[tauri::command]
+fn get_backend_config() -> AppResult<mimirwell_core::backend::BackendConfig> {
+    let path = mimirwell_core::backend::default_backend_config_path();
+    Ok(mimirwell_core::backend::load_backend_config(&path)?)
+}
+
+#[tauri::command]
+fn get_backend_status(state: State<'_, AppState>) -> AppResult<mimirwell_core::backend::BackendStatus> {
+    let path = mimirwell_core::backend::default_backend_config_path();
+    let cfg = mimirwell_core::backend::load_backend_config(&path)?;
+    let connected = state.db.lock().is_ok();
+    Ok(mimirwell_core::backend::build_backend_status(&cfg, connected))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn test_hosted_db_connection(
+    host: String,
+    port: u16,
+    database: String,
+    username: String,
+    password: String,
+    tls_mode: mimirwell_core::backend::TlsMode,
+    ca_cert_path: Option<String>,
+    connect_timeout_secs: u64,
+) -> AppResult<mimirwell_core::backend::DbCheckReport> {
+    let ca_path = ca_cert_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let report = mimirwell_core::backend::test_postgres_connection(
+        host.trim(),
+        port,
+        database.trim(),
+        username.trim(),
+        &password,
+        tls_mode,
+        ca_path.as_deref(),
+        connect_timeout_secs.max(1),
+    )?;
+    Ok(report)
+}
+
+#[tauri::command]
+fn configure_backend(
+    state: State<'_, AppState>,
+    config: mimirwell_core::backend::BackendConfig,
+    password: Option<String>,
+) -> AppResult<mimirwell_core::backend::BackendStatus> {
+    let resolved_pw = mimirwell_core::backend::resolve_db_password(&config, password.as_deref());
+    let new_db = mimirwell_core::Database::open_from_config(&config, resolved_pw.as_deref())?;
+    let cfg_path = mimirwell_core::backend::default_backend_config_path();
+    mimirwell_core::backend::save_backend_config(&cfg_path, &config)?;
+    let mut guard = state.db.lock().map_err(|_| AppError::Lock("Database lock poisoned".to_string()))?;
+    *guard = new_db;
+    Ok(mimirwell_core::backend::build_backend_status(&config, true))
+}
+
+#[tauri::command]
+fn migrate_database_backend(
+    state: State<'_, AppState>,
+    target: mimirwell_core::backend::BackendConfig,
+    password: Option<String>,
+    force_overwrite: bool,
+) -> AppResult<mimirwell_core::migrate_db::MigrationReport> {
+    require_unlocked(&state)?;
+    let cfg_path = mimirwell_core::backend::default_backend_config_path();
+    let source_cfg = mimirwell_core::backend::load_backend_config(&cfg_path)?;
+    let src_pw = mimirwell_core::backend::resolve_db_password(&source_cfg, None);
+    let dst_pw = mimirwell_core::backend::resolve_db_password(&target, password.as_deref());
+
+    let src_db = mimirwell_core::Database::open_from_config(&source_cfg, src_pw.as_deref())?;
+    let dst_db = mimirwell_core::Database::open_from_config(&target, dst_pw.as_deref())?;
+
+    let mut src_conn = src_db.into_db_conn();
+    let mut dst_conn = dst_db.into_db_conn();
+
+    let opts = mimirwell_core::migrate_db::MigrationOptions {
+        force_overwrite,
+        backup_dir: None,
+    };
+    let report = mimirwell_core::migrate_db::migrate_database(&mut src_conn, &mut dst_conn, &opts)?;
+
+    // Atomic cutover: only update backend.json after verification passes.
+    mimirwell_core::backend::save_backend_config(&cfg_path, &target)?;
+    Ok(report)
+}
+
 pub fn run() {
     let db = Database::open(default_db_path()).expect("Failed to open MimirWell SQLite database");
     let _ = db.process_due_recurring_bills();
@@ -4229,6 +4318,7 @@ pub fn run() {
             vault_unlocked: AtomicBool::new(unlocked_on_start),
         })
         .invoke_handler(tauri::generate_handler![
+            get_backend_config, get_backend_status, test_hosted_db_connection, configure_backend, migrate_database_backend,
             get_ai_config, save_ai_config, test_ai_connection, list_ai_models, list_standard_categories,
             list_dashboards, upsert_dashboard, delete_dashboard, upsert_dashboard_widget, delete_dashboard_widget, reset_dashboard_widgets, suggest_ai_categories, apply_ai_categories,
             get_command_center, get_account_tree, delete_account, list_transactions, get_account_register, create_transaction, update_transaction, delete_transaction, upsert_account, reparent_accounts, reconcile_splits, unreconcile_splits, unreconcile_transaction, list_reconciliation_sessions, list_smart_rules, upsert_smart_rule, delete_smart_rule, preview_smart_rule, apply_smart_rules, propose_smart_rules, bulk_set_needs_review, bulk_recategorize_transactions, bulk_normalize_payees, preview_csv, import_csv_mapped,

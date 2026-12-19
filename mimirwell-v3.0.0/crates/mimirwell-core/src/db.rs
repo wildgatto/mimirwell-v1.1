@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 pub struct Database {
     pub conn: Connection,
+    pub pg_conn: Option<std::sync::Mutex<crate::db_conn::PgConnection>>,
+    pub backend_config: crate::backend::BackendConfig,
 }
 
 impl Database {
@@ -25,7 +27,13 @@ impl Database {
         let conn = Connection::open(path.as_ref())?;
         crate::restrict_file_perms(path.as_ref());
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            pg_conn: None,
+            backend_config: crate::backend::BackendConfig::Sqlite {
+                path: Some(path.as_ref().to_path_buf()),
+            },
+        };
         db.init_schema()?;
         Ok(db)
     }
@@ -33,9 +41,63 @@ impl Database {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            pg_conn: None,
+            backend_config: crate::backend::BackendConfig::Sqlite { path: None },
+        };
         db.init_schema()?;
         Ok(db)
+    }
+
+    pub fn open_postgres(cfg: &crate::backend::BackendConfig, password: &str) -> Result<Self> {
+        let pg = crate::db_conn::PgConnection::connect(cfg.clone(), password.to_string())?;
+        let mut pg_db = crate::db_conn::DbConn::Postgres(Box::new(pg));
+        crate::pg_schema::bootstrap_postgres_schema(&mut pg_db)?;
+        let pg = match pg_db {
+            crate::db_conn::DbConn::Postgres(p) => Some(std::sync::Mutex::new(*p)),
+            _ => None,
+        };
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn,
+            pg_conn: pg,
+            backend_config: cfg.clone(),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_from_config(
+        cfg: &crate::backend::BackendConfig,
+        password: Option<&str>,
+    ) -> Result<Self> {
+        match cfg {
+            crate::backend::BackendConfig::Sqlite { path } => {
+                let target = path.clone().unwrap_or_else(crate::default_db_path);
+                Self::open(target)
+            }
+            crate::backend::BackendConfig::Postgres { .. } => {
+                let pw = password.unwrap_or("");
+                Self::open_postgres(cfg, pw)
+            }
+        }
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        self.pg_conn.is_some()
+    }
+
+    /// Consumes this `Database` into a unified `DbConn` (`Postgres` or `Sqlite`).
+    pub fn into_db_conn(self) -> crate::db_conn::DbConn {
+        match self.pg_conn {
+            Some(pg_mutex) => match pg_mutex.into_inner() {
+                Ok(pg) => crate::db_conn::DbConn::Postgres(Box::new(pg)),
+                Err(poisoned) => crate::db_conn::DbConn::Postgres(Box::new(poisoned.into_inner())),
+            },
+            None => crate::db_conn::DbConn::Sqlite(self.conn),
+        }
     }
 
     fn ensure_column(&self, table: &str, col: &str, col_def: &str) -> Result<()> {
