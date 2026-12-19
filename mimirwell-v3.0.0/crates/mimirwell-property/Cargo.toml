@@ -1,0 +1,9 @@
+[package]
+name = "mimirwell-property"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
