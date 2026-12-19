@@ -1,83 +1,91 @@
-# MimirWell v3.0.0 Roadmap — Dual-Backend Storage (Local SQLite & Hosted PostgreSQL)
+# MimirWell v3.x Roadmap — Multi-Backend Storage (Local SQLite & Hosted Databases)
 
 ## Vision & Goals
 
-MimirWell v3.0.0 introduces **optional hosted PostgreSQL support** alongside the existing zero-setup **local SQLite** backend so users can run MimirWell across multiple machines (Linux, macOS, Windows) with optional high availability, while preserving a 100% offline, single-file local experience as the default.
+MimirWell v3.x introduces **pluggable hosted database support** alongside the existing zero-setup **local SQLite** backend so users can run MimirWell across multiple machines (Linux, macOS, Windows) using whichever SQL database fits their homelab or cloud stack, while preserving a 100% offline, single-file local experience as the default.
 
-Core v3.0.0 deliverables:
-1. **Storage Backend Abstraction:** Cleanly separate SQLite and PostgreSQL execution inside `mimirwell-core` so all domain engines (ledger, holdings, tax lots, planner, business, property, AI) work identically on either backend.
-2. **First-Run Setup Wizard:** Let users choose **Local SQLite** or **Hosted PostgreSQL** (LAN/Proxmox or Cloud) on initial launch, test connectivity/TLS/permissions, and bootstrap the schema automatically.
-3. **Bidirectional Migration Wizard (Local SQLite <-> Hosted PostgreSQL):** Safely migrate an entire vault in either direction with pre-flight checks, automatic backups, double-entry balance verification, and rollback on error.
-4. **Hosted DB Prerequisites & Operations Guide:** Document security, TLS, HA/quorum, backup/PITR, and cloud/LAN setup requirements in `docs/HOSTED_DB_PREREQS.md`.
+Core v3.x deliverables:
+1. **Multi-Backend Storage Abstraction:** Cleanly decouple `mimirwell-core` from raw `rusqlite` calls using a backend-neutral storage layer so all domain engines (ledger, holdings, tax lots, planner, business, property, AI) work identically across supported SQL engines.
+2. **First-Run Setup Wizard:** Let users choose **Local SQLite** or a **Hosted Database** (LAN/Proxmox or Cloud) on initial launch, test connectivity/TLS/permissions, and bootstrap the schema automatically.
+3. **Any-to-Any Migration Wizard:** Safely migrate an entire vault between any two supported backends (`SQLite <-> PostgreSQL <-> MariaDB/MySQL <-> libSQL`) via a canonical typed-row pipeline with pre-flight checks, automatic backups, double-entry balance verification, and rollback on error.
+4. **Hosted DB Prerequisites & Operations Guide:** Document security, TLS, HA/quorum, backup/PITR, and LAN/Cloud setup requirements for each database family in `docs/HOSTED_DB_PREREQS.md`.
 
-## Architectural Decisions
+## Supported Database Matrix & Rollout Tiers
 
-| Area | Local SQLite (Default) | Hosted PostgreSQL (New in v3.0.0) |
-| :--- | :--- | :--- |
-| **Target use case** | Single-machine, offline-first, zero infrastructure | Multi-machine desktop access, LAN/Proxmox HA, or Cloud DB |
-| **Rust driver** | `rusqlite` (`bundled`) | `postgres` + `r2d2_postgres` (sync) or `sqlx` (async — finalized in Phase 1) |
-| **Vault encryption** | Existing `crypto_v2` (`argon2id` + `xchacha20poly1305`) | Same `crypto_v2` app-level encryption + mandatory TLS (`sslmode=require` / `verify-full`) |
-| **Config storage** | Local app data dir (`mimirwell.db`) | Connection profile in local config (`backend.json`); DB password stored in OS keychain (or prompted on unlock) |
-| **Concurrency** | Single host, local SSD only (no SMB/NFS) | Native multi-client ACID concurrency + reconnect on HA failover |
+| Database Engine | Target Release | Primary Use Case | Rust Driver / Layer | HA / Redundancy Model |
+| :--- | :--- | :--- | :--- | :--- |
+| **SQLite** (Local) | `v3.0.0` (Default) | Single-machine, offline-first, zero infrastructure | `rusqlite` / `sqlx` (`sqlite`) | Local SSD + encrypted backup / `rsync` when closed |
+| **PostgreSQL 15+ / 16+** | `v3.0.0` (Tier 1) | Primary hosted DB for LAN/Proxmox HA & Cloud | `sqlx` (`postgres`) or `postgres` + `r2d2` | Patroni + `etcd` + HAProxy/VIP, `pg_auto_failover`, or Cloud Multi-AZ |
+| **MariaDB 10.11+ / MySQL 8.0+** | `v3.1.0` (Tier 2) | Existing homelab/NAS (Synology/TrueNAS) or managed cloud stacks | `sqlx` (`mysql`) | Galera Cluster + ProxySQL/VIP, InnoDB Cluster, or Cloud Multi-AZ |
+| **libSQL / Turso** | `v3.1.0` (Tier 2) | SQLite-compatible remote DB over HTTPS + fast local read replicas | `libsql` | Self-hosted `sqld` or Turso Cloud multi-region replication |
+| **CockroachDB** | `v3.2.0+` (Tier 3) | Zero-Patroni distributed SQL with built-in Raft HA | PostgreSQL wire protocol (`sqlx`) | Native multi-node Raft consensus across 3+ Proxmox nodes |
+| **SQL Server 2022+ / Azure SQL** | `v3.2.0+` (Tier 3) | Windows/Enterprise homelab or Azure-hosted deployments | `tiberius` (pure-Rust TDS) | Always On Availability Groups or Azure SQL Geo-Replication |
+
+**Explicit Non-Goals:** Document/NoSQL databases (MongoDB, DynamoDB, Firestore) are out of scope. MimirWell's double-entry accounting ledger, multi-split transactions, tax-lot matching, and relational rollups require strict ACID relational semantics.
+
+## Architectural Decisions for Multi-DB Maintainability
+
+- **Avoid N copies of raw SQL:** Because v3.x targets multiple SQL dialects (SQLite, PostgreSQL, MariaDB/MySQL, libSQL, and later CockroachDB/SQL Server), Phase 1 should evaluate **`sqlx` + `sea-query`** (or a thin query-builder + dialect helper) rather than maintaining hand-duplicated raw SQL strings for every engine.
+- **Canonical Migration Format (`N` readers + `N` writers, not `N²` converters):** The Migration Wizard extracts tables in topological foreign-key order into a backend-agnostic typed row stream and loads them into the target engine. Supporting a new database automatically unlocks migration to and from every other supported backend.
+- **Consistent Vault Security:** Existing `crypto_v2` (`argon2id` + `xchacha20poly1305`) sealed values are stored identically as opaque text/blob fields across all backends. Hosted DB credentials live in the OS keychain (or are prompted on unlock) and are never written in plaintext to git-tracked files.
 
 ## Phased Implementation Plan
 
-### Phase 0 — v3.0.0 Scaffolding & Documentation (Current)
+### Phase 0 — v3.0.0 Scaffolding & Documentation (Done)
 - Duplicate `mimirwell-v2.6.4/` to `mimirwell-v3.0.0/` and bump version pointers (`Cargo.toml`, `src-tauri/tauri.conf.json`, `README.md`, `AGENTS.md`, `.github/workflows/build.yml`).
-- Add `docs/ROADMAP_V3.md` (this document) and `docs/HOSTED_DB_PREREQS.md`.
-- Define the `BackendConfig` schema (`sqlite` vs. `postgres` with host, port, database, user, `sslmode`, optional CA cert path, and pool/timeout settings).
+- Add `docs/ROADMAP_V3.md` and `docs/HOSTED_DB_PREREQS.md` covering multi-engine LAN and Cloud prerequisites.
+- Define the extensible `BackendConfig` enum (`Sqlite`, `Postgres`, plus reserved variants for `MySql`, `LibSql`, `CockroachDb`, `SqlServer`).
 
-### Phase 1 — Database Abstraction & PostgreSQL Core (`mimirwell-core`)
-- Introduce a backend-neutral storage layer / `DbHandle` in `mimirwell-core` (keeping `rusqlite` as the default feature and enabling `postgres` support).
-- Translate SQLite-specific DDL/DML for PostgreSQL:
-  - Placeholders (`?` / `?1` -> `$1`, `$2`, ...).
-  - Identity columns (`INTEGER PRIMARY KEY AUTOINCREMENT` -> `BIGSERIAL` / `GENERATED ALWAYS AS IDENTITY`).
-  - Upserts (`INSERT OR REPLACE` / `INSERT OR IGNORE` -> `INSERT ... ON CONFLICT (...) DO UPDATE / DO NOTHING`).
-  - Date/time and strict type compatibility (`strftime`/`datetime` -> Postgres native functions; explicit `BOOLEAN`/`BIGINT`/`DOUBLE PRECISION`/`NUMERIC` casting).
-  - Replace SQLite `PRAGMA` calls with backend-appropriate session setup (`SET search_path`, `statement_timeout`, `application_name = 'mimirwell'`).
-- Add versioned PostgreSQL schema migrations (matching the existing SQLite schema version table) so fresh hosted DBs bootstrap cleanly and upgrades are idempotent.
-- Add CI test coverage against both in-memory SQLite and a containerized PostgreSQL 16+ service.
+### Phase 1 — Database Abstraction & PostgreSQL Core (`v3.0.0`)
+- Introduce a backend-neutral storage layer / `DbBackend` trait in `mimirwell-core` (keeping local SQLite as default).
+- Translate SQLite-specific DDL/DML for multi-dialect compatibility:
+  - Parameter binding (`?` vs. `$1` vs. `@P1` handled via `sqlx`/`sea-query`).
+  - Identity keys (`AUTOINCREMENT` vs. `BIGSERIAL`/`GENERATED ALWAYS AS IDENTITY` vs. `AUTO_INCREMENT`).
+  - Upserts (`ON CONFLICT DO UPDATE` vs. `ON DUPLICATE KEY UPDATE`).
+  - Strict types & date/time functions (avoid SQLite dynamic-typing assumptions; normalize UTC ISO-8601 / native timestamps).
+  - Replace SQLite `PRAGMA` calls with per-backend session initialization.
+- Ship versioned schema migrations for SQLite and PostgreSQL 16+ with dual-backend CI integration tests.
 
-### Phase 2 — First-Run Setup Wizard & Connection Profiles (`src-tauri` + `ui`)
+### Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`)
 - Build a **Setup Wizard** shown on first launch (or when switching vaults/profiles):
-  1. **Choose Storage Mode:**
-     - **Local Database (SQLite):** Pick default app-data path or custom local directory (warn if path appears to be on a network mount or cloud-sync folder).
-     - **Hosted Database (PostgreSQL):** Enter host/VIP, port (`5432`), database name, username, password (stored via OS keychain, never written in plaintext to the repo), TLS mode (`require` / `verify-ca` / `verify-full`), and optional custom CA certificate path.
-  2. **Pre-Flight Connection Test:** Verify TCP reachability, TLS handshake, PostgreSQL version (>= 15, 16+ recommended), `UTF8` encoding, and schema create/write privileges.
-  3. **Bootstrap / Attach:** Initialize schema + vault passphrase on an empty DB, or attach to an existing MimirWell PostgreSQL vault (validating schema version compatibility).
-- Add a **Connection Status Bar** in the UI showing active backend (`Local SQLite` vs. `PostgreSQL @ host`), TLS state, and automatic reconnect feedback during HA failovers.
+  1. **Choose Storage Engine:**
+     - **Local Database (SQLite):** Default app-data path or custom local directory (warn if path is on SMB/NFS or cloud-sync folder).
+     - **Hosted Database:** Engine selector (PostgreSQL active in `v3.0.0`; MariaDB/MySQL, libSQL/Turso, CockroachDB, SQL Server added in `v3.1.0+`), host/VIP or URL, port, database name, username, password/token (stored in OS keychain), TLS mode (`require` / `verify-ca` / `verify-full`), and optional custom CA certificate path.
+  2. **Pre-Flight Connection Test:** Verify network reachability, TLS handshake, engine version, `UTF8`/`utf8mb4` encoding, strict SQL mode (where applicable), and schema create/write privileges.
+  3. **Bootstrap / Attach:** Initialize schema + vault passphrase on an empty DB, or attach to an existing MimirWell vault after validating schema version compatibility.
+- Add a **Connection Status Bar** in the UI showing active engine, host, TLS state, and reconnect status during HA failovers.
 
-### Phase 3 — Bidirectional Migration Wizard (`mimirwell-core`, `mimirwell-cli`, `ui`)
-Provide both a guided UI wizard (Settings -> Database -> Migrate Backend) and a `mimirwell-cli migrate-db` subcommand supporting **SQLite -> PostgreSQL** and **PostgreSQL -> SQLite**:
+### Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`)
+Provide both a guided UI wizard (Settings -> Database -> Migrate Backend) and `mimirwell-cli migrate-db`:
 
 1. **Pre-Flight & Safety Checks:**
    - Require the vault to be unlocked and pause background sync/quote jobs.
-   - Verify source DB integrity (`PRAGMA integrity_check` on SQLite; schema version match on Postgres).
-   - Create an automatic timestamped backup of the source DB (and target DB if non-empty) before touching data.
-   - Refuse to overwrite a non-empty target database unless the user explicitly confirms a clean wipe/overwrite.
+   - Verify source DB integrity and schema version compatibility.
+   - Create an automatic timestamped backup of the source DB (and target DB if non-empty).
+   - Refuse to overwrite a non-empty target database unless explicitly confirmed.
 2. **Ordered Transactional Copy:**
    - Apply target schema migrations first.
-   - Copy all tables in topological foreign-key dependency order inside batched transactions with progress events streamed to the UI.
+   - Stream all tables in topological foreign-key order via the canonical row format inside batched transactions with UI progress reporting.
    - Preserve exact IDs, timestamps, `crypto_v2` sealed blobs, `holding_tx_sync` records, and audit metadata.
-   - On PostgreSQL targets, reset all `SERIAL` / `IDENTITY` sequences (`setval`) to `MAX(id)` after bulk load.
+   - Reset target sequences / `AUTO_INCREMENT` counters (`setval` on Postgres, `ALTER TABLE ... AUTO_INCREMENT` on MariaDB/MySQL) after bulk load.
 3. **Post-Migration Verification & Atomic Cutover:**
    - Compare per-table row counts between source and target.
-   - Verify double-entry accounting invariants (all transaction splits sum to zero, account balances match, holding share totals match).
-   - Switch active `BackendConfig` to the new target only after all checks pass; on any failure, leave the original backend active and intact.
-   - Keep the old database untouched as a rollback fallback until the user verifies the migrated vault.
+   - Verify double-entry accounting invariants (zero-sum transaction splits, matching account balances, matching holding share totals).
+   - Switch active `BackendConfig` only after all checks pass; on failure, keep the original backend active and untouched.
 
-### Phase 4 — Multi-Machine Resilience & Polish
-- Handle PostgreSQL HA failovers cleanly (detect broken/read-only connections after Patroni/VIP switchover, reconnect pool with backoff, and surface a non-destructive retry toast).
-- Add lightweight optimistic concurrency checks (or refresh-on-focus) so two open desktop instances stay consistent without silently clobbering edits.
-- Extend `mimirwell-cli` with `db-check`, `db-backup`, and `migrate-db` commands for headless scripting and Proxmox/cron automation.
+### Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`)
+- Handle HA failovers cleanly (detect broken/read-only connections after Patroni/VIP or ProxySQL switchover, reconnect pool with backoff, and show a non-destructive retry toast).
+- Add lightweight optimistic concurrency checks (or refresh-on-focus) so multiple open desktop clients stay consistent.
+- Verify clean builds on Linux (`.deb`, `.rpm`, `.AppImage`, `pacman`) and macOS (`.app`, `.dmg` via MacPorts or `rustup`), and extend `.github/workflows/build.yml` with multi-DB service containers.
 
-### Phase 5 — Cross-Platform Release Packaging
-- Verify clean builds on Linux (`.deb`, `.rpm`, `.AppImage`, `pacman`) and macOS (`.app`, `.dmg` via MacPorts or `rustup`).
-- Update `.github/workflows/build.yml` to run SQLite + PostgreSQL integration tests and multi-OS build checks.
+### Phase 5 — Tier 2 & Tier 3 Hosted Backends (`v3.1.0` & `v3.2.0+`)
+- **`v3.1.0` — MariaDB / MySQL:** Add `sqlx` `mysql` backend, `InnoDB` + `utf8mb4` migrations, Galera/ProxySQL failover testing, and Setup/Migration Wizard support.
+- **`v3.1.0` — libSQL / Turso:** Add `libsql` backend supporting remote HTTPS/TLS endpoints (`sqld` on Proxmox or Turso Cloud) plus optional local embedded replicas for low-latency offline-tolerant reads.
+- **`v3.2.0+` — CockroachDB & SQL Server:** Add CockroachDB compatibility layer over the PostgreSQL backend (handling Raft retries and serial IDs) and optional `tiberius` SQL Server / Azure SQL backend.
 
 ## Verification Checklist for v3.0.0 GA
 - [ ] All existing `cargo test --workspace` tests pass on both SQLite and PostgreSQL backends.
-- [ ] Setup wizard successfully initializes a fresh Local SQLite vault and a fresh Hosted PostgreSQL vault.
+- [ ] Setup wizard initializes fresh Local SQLite and Hosted PostgreSQL vaults with TLS verification.
 - [ ] Round-trip migration (`SQLite -> PostgreSQL -> SQLite`) produces identical row counts, account balances, holdings, and unlocked `crypto_v2` secrets.
 - [ ] Simulated Patroni primary failover reconnects an open MimirWell desktop session without data corruption.
-- [ ] Zero plaintext DB passwords stored in git-tracked files or unencrypted config files.
+- [ ] Zero plaintext DB credentials stored in git-tracked files or unencrypted config files.

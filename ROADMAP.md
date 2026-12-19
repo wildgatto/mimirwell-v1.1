@@ -3,29 +3,39 @@
 Active development line: **`mimirwell-v3.0.0/`** (updated 2026-12-19).
 Security and hygiene remediation items below originate from the `mimirwell-v2.6.3/` audit (completed through the `mimirwell-v2.6.4/` baseline, including QFX holdings sync, per-row/bulk ledger review controls, and ticker lock + QFX price ingestion).
 
-## v3.0.0 — Dual-Backend Storage (Local SQLite & Hosted PostgreSQL)
+## v3.x — Multi-Backend Storage (Local SQLite & Hosted Databases)
 
-Detailed design and deployment prerequisites live in `mimirwell-v3.0.0/docs/ROADMAP_V3.md` and `mimirwell-v3.0.0/docs/HOSTED_DB_PREREQS.md`.
+Detailed design, database tier matrix, and deployment prerequisites live in `mimirwell-v3.0.0/docs/ROADMAP_V3.md` and `mimirwell-v3.0.0/docs/HOSTED_DB_PREREQS.md`.
+
+**Planned Database Support Tiers:**
+- **Tier 1 (`v3.0.0` GA):** Local **SQLite** (default, offline-first) and hosted **PostgreSQL 15+ / 16+** (LAN/Proxmox HA & Cloud).
+- **Tier 2 (`v3.1.0`):** **MariaDB 10.11+ / MySQL 8.0+** (InnoDB, Galera/InnoDB Cluster, managed cloud) and **libSQL / Turso** (self-hosted `sqld` or managed cloud with optional local embedded replicas).
+- **Tier 3 (`v3.2.0+` Stretch):** **CockroachDB** (PostgreSQL wire-compatible distributed HA) and **Microsoft SQL Server / Azure SQL** (`tiberius`).
+- **Non-Goals:** Document/NoSQL stores (MongoDB, DynamoDB, Firestore) are out of scope due to strict ACID double-entry ledger and relational tax-lot requirements.
 
 - [x] **Phase 0 — v3.0.0 Scaffold & Architecture Docs**
   - **Where:** `mimirwell-v3.0.0/`, `mimirwell-v3.0.0/docs/ROADMAP_V3.md`, `mimirwell-v3.0.0/docs/HOSTED_DB_PREREQS.md`
-  - **Done:** Duplicated `mimirwell-v2.6.4/` into `mimirwell-v3.0.0/`, bumped workspace/Tauri/root pointers to `3.0.0`, and documented LAN (Proxmox HA) and Cloud PostgreSQL prerequisites.
+  - **Done:** Duplicated `mimirwell-v2.6.4/` into `mimirwell-v3.0.0/`, bumped workspace/Tauri/root pointers to `3.0.0`, and documented LAN (Proxmox HA) and Cloud prerequisites across supported SQL engines.
 
-- [ ] **Phase 1 — Storage Backend Abstraction & PostgreSQL Core**
+- [ ] **Phase 1 — Storage Backend Abstraction & PostgreSQL Core (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/src/db.rs` (and new backend modules)
-  - **Action:** Introduce a backend-neutral storage layer supporting both local SQLite (`rusqlite` `bundled`, default) and hosted PostgreSQL (`postgres` + `r2d2_postgres` or `sqlx`). Translate SQLite-specific DDL/DML (`?` -> `$1`, `AUTOINCREMENT` -> `BIGSERIAL`/`IDENTITY`, `INSERT OR REPLACE` -> `ON CONFLICT`, date functions, strict types), add versioned PostgreSQL migrations, and run CI against both SQLite and PostgreSQL 16+.
+  - **Action:** Introduce a backend-neutral `DbBackend` abstraction (evaluating `sqlx` + `sea-query` so SQLite, PostgreSQL, and future MariaDB/MySQL share a single query/migration architecture rather than duplicating raw SQL per engine). Ship SQLite (default) + PostgreSQL 16+ first with versioned migrations and dual-backend CI tests.
 
-- [ ] **Phase 2 — First-Run Setup Wizard & Connection Profiles**
+- [ ] **Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/src-tauri/src/lib.rs`, `mimirwell-v3.0.0/ui/src/`
-  - **Action:** Add a guided Setup Wizard letting users choose **Local SQLite** or **Hosted PostgreSQL** (LAN/Proxmox or Cloud) on initial launch. Include TCP/TLS (`sslmode=require` / `verify-full` + custom CA) and privilege pre-flight checks, store DB passwords in the OS keychain (never plaintext in repo/config), and add an active backend/TLS status indicator in the UI.
+  - **Action:** Add a guided Setup Wizard letting users choose **Local SQLite** or a **Hosted Database** (PostgreSQL in `v3.0.0`, extensible to MariaDB/MySQL, libSQL/Turso, CockroachDB, and SQL Server). Include TCP/TLS (`sslmode=require` / `verify-full` + custom CA) and privilege pre-flight checks, store DB credentials in the OS keychain (never plaintext in repo/config), and add an active backend/TLS status indicator in the UI.
 
-- [ ] **Phase 3 — Bidirectional Migration Wizard (Local SQLite <-> Hosted PostgreSQL)**
+- [ ] **Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `crates/mimirwell-cli/`, `ui/src/`
-  - **Action:** Implement safe bidirectional migration (UI wizard + `mimirwell-cli migrate-db`) with automatic pre-migration backups, FK-ordered transactional copy preserving `crypto_v2` blobs and `holding_tx_sync`, Postgres sequence reset (`setval`), per-table row-count and double-entry zero-sum verification, and atomic cutover with rollback on any error.
+  - **Action:** Implement a canonical export/import migration engine (UI wizard + `mimirwell-cli migrate-db`) so adding a new DB engine automatically enables migrating to/from every other backend (starting with `SQLite <-> PostgreSQL`, then extending to MariaDB/MySQL and libSQL). Include automatic pre-migration backups, FK-ordered transactional copy preserving `crypto_v2` blobs and `holding_tx_sync`, sequence/auto-increment reset, per-table row-count and double-entry zero-sum verification, and atomic cutover with rollback on any error.
 
-- [ ] **Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging**
+- [ ] **Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `src-tauri/`, `.github/workflows/build.yml`
-  - **Action:** Handle PostgreSQL HA failovers cleanly (pool reconnect + retry toast on Patroni/VIP switchover), add refresh-on-focus / optimistic concurrency checks for multiple open desktops, and verify macOS (`.app`/`.dmg` via MacPorts/`rustup`) alongside Linux bundles.
+  - **Action:** Handle HA failovers cleanly (pool reconnect + retry toast on Patroni/VIP or Galera/ProxySQL switchover), add refresh-on-focus / optimistic concurrency checks for multiple open desktops, and verify macOS (`.app`/`.dmg` via MacPorts/`rustup`) alongside Linux bundles.
+
+- [ ] **Phase 5 — Additional Hosted Backends (`v3.1.0` & `v3.2.0+`)**
+  - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `ui/src/`, `.github/workflows/build.yml`
+  - **Action:** Add `v3.1.0` backends for **MariaDB / MySQL** (`InnoDB`, `utf8mb4`, `STRICT_TRANS_TABLES`) and **libSQL / Turso** (remote HTTP/TLS + optional embedded local replica), followed by `v3.2.0+` stretch support for **CockroachDB** and **SQL Server / Azure SQL**.
 
 ## P0 — High Severity Security
 
@@ -42,7 +52,7 @@ Detailed design and deployment prerequisites live in `mimirwell-v3.0.0/docs/ROAD
 - [ ] **Evaluate full-database encryption at rest (local SQLCipher & hosted TLS/host boundary)**
   - **Where:** `mimirwell-v3.0.0/Cargo.toml` (`rusqlite` `bundled` feature)
   - **Issue:** Local `mimirwell.db` is plaintext SQLite at rest; vault lock gates UI/IPC and `crypto_v2` seals secret values.
-  - **Action:** For local SQLite, evaluate app-level SQLCipher (`bundled-sqlcipher`) with safe `sqlcipher_export()` copy-and-swap migration (without requiring OS full-disk encryption). For hosted PostgreSQL, enforce TLS (`verify-full`) and document the server-side storage boundary in `docs/HOSTED_DB_PREREQS.md`.
+  - **Action:** For local SQLite, evaluate app-level SQLCipher (`bundled-sqlcipher`) with safe `sqlcipher_export()` copy-and-swap migration (without requiring OS full-disk encryption). For hosted databases, enforce TLS (`verify-full`) and document the server-side storage boundary in `docs/HOSTED_DB_PREREQS.md`.
 
 ## P1 — Medium Severity Security
 
