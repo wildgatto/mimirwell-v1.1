@@ -58,8 +58,10 @@ pub struct BackendStatus {
     pub warning: Option<String>,
 }
 
-/// Returns a deterministic credential key for OS keychain lookup without exposing passwords.
-pub fn db_credential_key(cfg: &BackendConfig) -> Option<String> {
+const KEYRING_SERVICE: &str = "mimirwell-db";
+
+/// Returns the deterministic OS keychain user key (`<user>@<host>:<port>/<database>`) for PostgreSQL.
+pub fn db_credential_user(cfg: &BackendConfig) -> Option<String> {
     match cfg {
         BackendConfig::Sqlite { .. } => None,
         BackendConfig::Postgres {
@@ -68,14 +70,41 @@ pub fn db_credential_key(cfg: &BackendConfig) -> Option<String> {
             database,
             username,
             ..
-        } => Some(format!(
-            "mimirwell:postgres:{username}@{host}:{port}/{database}"
-        )),
+        } => Some(format!("{username}@{host}:{port}/{database}")),
     }
 }
 
-/// Resolves the hosted DB password from an explicit override or `MIMIRWELL_DB_PASSWORD`.
-/// Never reads or logs credentials from `backend.json`.
+/// Returns a deterministic credential key for OS keychain lookup without exposing passwords.
+pub fn db_credential_key(cfg: &BackendConfig) -> Option<String> {
+    db_credential_user(cfg).map(|user| format!("mimirwell:postgres:{user}"))
+}
+
+/// Stores the PostgreSQL password in the OS keychain (`service = "mimirwell-db"`,
+/// `user = "<user>@<host>:<port>/<database>"`). No-op for SQLite.
+pub fn store_db_password(cfg: &BackendConfig, password: &str) -> Result<()> {
+    let Some(user) = db_credential_user(cfg) else {
+        return Ok(());
+    };
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &user)
+        .map_err(|e| LedgerError::InvalidInput(format!("OS keychain entry error for {user}: {e}")))?;
+    entry
+        .set_password(password)
+        .map_err(|e| LedgerError::InvalidInput(format!("OS keychain store error for {user}: {e}")))?;
+    Ok(())
+}
+
+/// Loads the PostgreSQL password from the OS keychain if available.
+pub fn load_db_password(cfg: &BackendConfig) -> Option<String> {
+    let user = db_credential_user(cfg)?;
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &user).ok()?;
+    match entry.get_password() {
+        Ok(pw) if !pw.is_empty() => Some(pw),
+        _ => None,
+    }
+}
+
+/// Resolves the hosted DB password from an explicit override, `MIMIRWELL_DB_PASSWORD`,
+/// or the OS keychain. Never reads or logs credentials from `backend.json`.
 pub fn resolve_db_password(cfg: &BackendConfig, explicit: Option<&str>) -> Option<String> {
     if let Some(pw) = explicit {
         if !pw.is_empty() {
@@ -88,6 +117,7 @@ pub fn resolve_db_password(cfg: &BackendConfig, explicit: Option<&str>) -> Optio
                 return Some(env_pw);
             }
         }
+        return load_db_password(cfg);
     }
     None
 }

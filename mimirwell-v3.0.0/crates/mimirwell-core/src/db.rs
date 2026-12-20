@@ -3150,15 +3150,13 @@ impl Database {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut split_stmt = self.conn.prepare(
-            "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id = ?1",
-        )?;
-
-        let q = search.map(|s| s.to_lowercase());
-        let mut out = Vec::new();
-        for (id, date, description, fitid) in tx_rows {
-            let splits: Vec<Split> = split_stmt
-                .query_map(params![&id], |r| {
+        let mut splits_by_tx: HashMap<String, Vec<Split>> = HashMap::with_capacity(tx_rows.len());
+        if !tx_rows.is_empty() {
+            if limit.is_none() {
+                let mut split_stmt = self.conn.prepare(
+                    "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits",
+                )?;
+                let all_splits = split_stmt.query_map([], |r| {
                     let acct_id: String = r.get(2)?;
                     let amt_s: String = r.get(3)?;
                     Ok(Split {
@@ -3170,8 +3168,50 @@ impl Database {
                         memo: r.get(4)?,
                         reconcile_state: r.get(5)?,
                     })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                })?;
+                for split in all_splits {
+                    let s = split?;
+                    splits_by_tx.entry(s.transaction_id.clone()).or_default().push(s);
+                }
+            } else {
+                for chunk in tx_rows.chunks(500) {
+                    let placeholders = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| format!("?{}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let batch_sql = format!(
+                        "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id IN ({placeholders})"
+                    );
+                    let batch_params: Vec<crate::db_conn::DbParam> = chunk
+                        .iter()
+                        .map(|(id, _, _, _)| crate::db_conn::DbParam::Text(id.clone()))
+                        .collect();
+                    let batch_splits = self.conn.query_map(&batch_sql, batch_params.as_slice(), |r| {
+                        let acct_id: String = r.get(2)?;
+                        let amt_s: String = r.get(3)?;
+                        Ok(Split {
+                            id: r.get(0)?,
+                            transaction_id: r.get(1)?,
+                            account_name: acct_names.get(&acct_id).cloned().unwrap_or_else(|| acct_id.clone()),
+                            account_id: acct_id,
+                            amount: Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO),
+                            memo: r.get(4)?,
+                            reconcile_state: r.get(5)?,
+                        })
+                    })?;
+                    for s in batch_splits {
+                        splits_by_tx.entry(s.transaction_id.clone()).or_default().push(s);
+                    }
+                }
+            }
+        }
+
+        let q = search.map(|s| s.to_lowercase());
+        let mut out = Vec::new();
+        for (id, date, description, fitid) in tx_rows {
+            let splits: Vec<Split> = splits_by_tx.remove(&id).unwrap_or_default();
 
             if let Some(ref fset) = filter_set {
                 if !splits.iter().any(|s| fset.contains(&s.account_id)) {

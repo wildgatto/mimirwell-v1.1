@@ -1,7 +1,7 @@
 use crate::db_conn::{DbConn, DbParam};
 use crate::error::Result;
 
-pub const PG_SCHEMA_VERSION: i64 = 1;
+pub const PG_SCHEMA_VERSION: i64 = 2;
 
 /// Meta table equivalent to SQLite `PRAGMA user_version` for PostgreSQL.
 pub const PG_SCHEMA_META_DDL: &str = r#"
@@ -925,16 +925,55 @@ CREATE TABLE IF NOT EXISTS property_depreciation_schedules (
             );
             CREATE INDEX IF NOT EXISTS idx_equip_usage_prop ON equipment_usage_logs(property_id, log_date DESC);
 
+            -- Core query-path indexes mirrored from SQLite db.rs
+            CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC);
+            CREATE INDEX IF NOT EXISTS idx_transactions_needs_review ON transactions(needs_review);
+            CREATE INDEX IF NOT EXISTS idx_accounts_parent ON accounts(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_holdings_account ON holdings(account_id);
+            CREATE INDEX IF NOT EXISTS idx_tax_lots_acct_ticker ON tax_lots(account_id, ticker);
+            CREATE INDEX IF NOT EXISTS idx_lot_disposals_acct_date ON lot_disposals(account_id, disposed_date);
+            CREATE INDEX IF NOT EXISTS idx_receipts_tx ON receipt_attachments(transaction_id);
+            CREATE INDEX IF NOT EXISTS idx_fx_hist ON fx_rate_history(currency, as_of_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_prop_val_prop ON property_valuations(property_id, valuation_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_prop_maint_prop ON property_maintenance(property_id, service_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_biz_quote_items ON biz_quote_items(quote_id);
+            CREATE INDEX IF NOT EXISTS idx_biz_invoice_items ON biz_invoice_items(invoice_id);
+            CREATE INDEX IF NOT EXISTS idx_biz_rec_inv_next ON biz_recurring_invoices(next_issue_date);
+            CREATE INDEX IF NOT EXISTS idx_prop_rental_prop ON property_rental_entries(property_id, entry_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_biz_inv_pay_inv ON biz_invoice_payments(invoice_id, payment_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_created ON ledger_audit_log(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_action ON ledger_audit_log(action);
+            CREATE INDEX IF NOT EXISTS idx_equity_grants_ticker ON equity_grants(ticker);
+            CREATE INDEX IF NOT EXISTS idx_hsa_receipts_date ON hsa_receipts(service_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_charitable_gifts_year ON charitable_gifts(tax_year DESC, gift_date DESC);
+
 "#;
 
 /// Bootstraps all PostgreSQL tables, indexes, and the `mimirwell_schema_meta` version record idempotently.
+/// Fast-paths immediately with a single query when the schema is already at `PG_SCHEMA_VERSION`.
 pub fn bootstrap_postgres_schema(conn: &mut DbConn) -> Result<()> {
+    // Fast path: check schema_version with a single round-trip before running DDL.
+    let current = conn
+        .query_map(
+            "SELECT value FROM mimirwell_schema_meta WHERE key = ?",
+            &[DbParam::Text("schema_version".to_string())],
+            |row| row.get_string(0),
+        )
+        .ok()
+        .and_then(|mut rows| rows.pop())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    if current == PG_SCHEMA_VERSION {
+        return Ok(());
+    }
+
     conn.execute_batch(PG_SCHEMA_META_DDL)?;
     conn.execute_batch(PG_CORE_SCHEMA_DDL)?;
     conn.execute_batch(
         "ALTER TABLE holding_tx_sync ADD COLUMN IF NOT EXISTS transaction_id TEXT;
          ALTER TABLE holding_tx_sync ADD COLUMN IF NOT EXISTS synced_at TEXT;",
     )?;
+    let _ = conn.execute_batch("ANALYZE;");
     set_pg_schema_version(conn, PG_SCHEMA_VERSION)?;
     Ok(())
 }

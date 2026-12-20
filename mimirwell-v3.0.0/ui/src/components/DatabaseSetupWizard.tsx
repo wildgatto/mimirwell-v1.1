@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { BackendStatusInfo } from './BackendStatusBadge';
@@ -39,13 +39,18 @@ export interface MigrationReport {
 type SaveMode = 'migrate' | 'switch';
 
 interface DatabaseSetupWizardProps {
+  initialReconnect?: boolean;
   onComplete?: (status: BackendStatusInfo) => void;
   onCancel?: () => void;
 }
 
 const RISKY_PATH_MARKERS = ['/mnt/', '/volumes/', '/net/', 'smb://', 'nfs://', 'dropbox', 'onedrive', 'icloud', 'google drive'];
 
-export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComplete, onCancel }) => {
+export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({
+  initialReconnect = false,
+  onComplete,
+  onCancel,
+}) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [engine, setEngine] = useState<'sqlite' | 'postgres'>('sqlite');
   const [sqlitePath, setSqlitePath] = useState('');
@@ -67,6 +72,40 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
   const [pendingStatus, setPendingStatus] = useState<BackendStatusInfo | null>(null);
   const [report, setReport] = useState<DbCheckReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!initialReconnect) return;
+    let cancelled = false;
+    invoke<{
+      engine: 'sqlite' | 'postgres';
+      host?: string;
+      port?: number;
+      database?: string;
+      username?: string;
+      tls_mode?: TlsMode;
+      ca_cert_path?: string | null;
+      connect_timeout_secs?: number;
+    }>('get_backend_config')
+      .then((cfg) => {
+        if (cancelled || cfg.engine !== 'postgres') return;
+        setEngine('postgres');
+        setHost(cfg.host ?? '');
+        setPort(String(cfg.port ?? 5432));
+        setDatabase(cfg.database ?? 'mimirwell');
+        setUsername(cfg.username ?? 'mimirwell_app');
+        setTlsMode(cfg.tls_mode ?? 'verify-full');
+        setCaCertPath(cfg.ca_cert_path ?? '');
+        setTimeoutSecs(String(cfg.connect_timeout_secs ?? 10));
+        setSaveMode('switch');
+        setStep(2);
+        window.setTimeout(() => passwordInputRef.current?.focus(), 0);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initialReconnect]);
 
   useEffect(() => {
     if (!migrating) return;
@@ -472,6 +511,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
                 <label style={fieldLabelStyle}>
                   Password (not saved to config)
                   <input
+                    ref={passwordInputRef}
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

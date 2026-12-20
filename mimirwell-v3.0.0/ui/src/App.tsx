@@ -89,7 +89,10 @@ export default function App() {
     getBackendStatus()
       .then((status) => {
         setBackendStatus(status);
-        if (status.is_first_run) {
+        if (
+          status.is_first_run ||
+          (status.engine === 'postgres' && (!status.connected || status.needs_reconnect))
+        ) {
           setDbWizardOpen(true);
         }
       })
@@ -320,6 +323,10 @@ export default function App() {
     } catch (e) {
       if (String(e).includes('Vault is locked')) {
         setVaultLocked(true);
+        return;
+      }
+      if (String(e).includes('PostgreSQL password required')) {
+        setDbWizardOpen(true);
         return;
       }
       notify(`Load error: ${e}`);
@@ -787,6 +794,11 @@ export default function App() {
           style={{ position: 'fixed', inset: 0, zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, background: 'rgba(0,0,0,0.65)' }}
         >
           <DatabaseSetupWizard
+            initialReconnect={Boolean(
+              backendStatus &&
+                backendStatus.engine === 'postgres' &&
+                (!backendStatus.connected || backendStatus.needs_reconnect),
+            )}
             onComplete={async (status) => {
               setBackendStatus(status);
               setDbWizardOpen(false);

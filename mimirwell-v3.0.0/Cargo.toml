@@ -33,3 +33,4 @@ regex = "1"
 postgres = "0.19"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

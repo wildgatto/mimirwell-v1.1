@@ -20,6 +20,7 @@ regex.workspace = true
 postgres.workspace = true
 postgres-native-tls.workspace = true
 native-tls.workspace = true
+keyring.workspace = true
 mimirwell-property = { path = "../mimirwell-property" }
 mimirwell-business = { path = "../mimirwell-business" }
 argon2 = "0.6.0"

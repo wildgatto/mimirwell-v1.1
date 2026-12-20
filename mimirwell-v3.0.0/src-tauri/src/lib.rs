@@ -4279,6 +4279,11 @@ fn configure_backend(
     let has_lock = new_db.is_vault_locked();
     let cfg_path = mimirwell_core::backend::default_backend_config_path();
     mimirwell_core::backend::save_backend_config(&cfg_path, &config)?;
+    if let Some(pw) = resolved_pw.as_deref() {
+        if let Err(e) = mimirwell_core::backend::store_db_password(&config, pw) {
+            eprintln!("[mimirwell] Warning: failed to persist PostgreSQL password in OS keychain: {e}");
+        }
+    }
     let mut guard = state.db.lock().map_err(|_| AppError::Lock("Database lock poisoned".to_string()))?;
     *guard = new_db;
     state.backend_needs_reconnect.store(false, Ordering::SeqCst);
@@ -4323,6 +4328,11 @@ async fn migrate_database_backend(
 
         // Atomic cutover: only update backend.json after verification passes.
         mimirwell_core::backend::save_backend_config(&cfg_path, &target)?;
+        if let Some(pw) = dst_pw.as_deref() {
+            if let Err(e) = mimirwell_core::backend::store_db_password(&target, pw) {
+                eprintln!("[mimirwell] Warning: failed to persist PostgreSQL password in OS keychain: {e}");
+            }
+        }
         Ok(report)
     })
     .await

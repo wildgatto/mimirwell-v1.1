@@ -328,6 +328,8 @@ where
                 let _ = dst.execute_batch(&seq_sql);
             }
         }
+        // Update planner statistics immediately after bulk load.
+        let _ = dst.execute_batch("ANALYZE;");
     }
 
     let mut tables_copied = Vec::with_capacity(total_tables);
