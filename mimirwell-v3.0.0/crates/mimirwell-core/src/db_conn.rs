@@ -490,7 +490,10 @@ struct PgInner {
     client: Client,
     tx_depth: usize,
     last_reconnect_at: Option<Instant>,
+    stmt_cache: std::collections::HashMap<String, postgres::Statement>,
 }
+
+const PG_STMT_CACHE_MAX: usize = 512;
 
 pub struct PgConnection {
     config: BackendConfig,
@@ -508,6 +511,7 @@ impl PgConnection {
                 client,
                 tx_depth: 0,
                 last_reconnect_at: None,
+                stmt_cache: std::collections::HashMap::new(),
             }),
         })
     }
@@ -548,6 +552,7 @@ impl PgConnection {
                         g.client = client;
                         g.tx_depth = 0;
                         g.last_reconnect_at = Some(Instant::now());
+                        g.stmt_cache.clear();
                     }
                     return Ok(());
                 }
@@ -886,7 +891,7 @@ impl DbConn {
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
                     let in_tx = g.tx_depth > 0;
-                    let r = exec_pg_params(&mut g.client, &pg_sql, params);
+                    let r = exec_pg_params(&mut g, &pg_sql, params);
                     (r, in_tx)
                 };
                 match result {
@@ -901,7 +906,7 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         let mut g = pg.lock_inner();
-                        exec_pg_params(&mut g.client, &pg_sql, params)
+                        exec_pg_params(&mut g, &pg_sql, params)
                             .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {}", format_pg_error(&e2))))
                     }
                     Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL execute failed: {}", format_pg_error(&e)))),
@@ -943,8 +948,8 @@ impl DbConn {
     }
 
     pub fn query_row_raw(&self, sql: &str, params: impl IntoDbParams) -> Result<DbRow> {
-        let mut rows = self.query_map_rows(sql, params)?;
-        rows.pop().ok_or_else(|| {
+        let rows = self.query_map_rows(sql, params)?;
+        rows.into_iter().next().ok_or_else(|| {
             LedgerError::Database(rusqlite::Error::QueryReturnedNoRows)
         })
     }
@@ -958,8 +963,8 @@ impl DbConn {
     }
 
     pub fn query_row_optional(&self, sql: &str, params: impl IntoDbParams) -> Result<Option<DbRow>> {
-        let mut rows = self.query_map_rows(sql, params)?;
-        Ok(rows.pop())
+        let rows = self.query_map_rows(sql, params)?;
+        Ok(rows.into_iter().next())
     }
 
     pub fn query_map_rows(&self, sql: &str, params: impl IntoDbParams) -> Result<Vec<DbRow>> {
@@ -990,7 +995,7 @@ impl DbConn {
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
                     let in_tx = g.tx_depth > 0;
-                    let r = query_pg_params(&mut g.client, &pg_sql, params);
+                    let r = query_pg_params(&mut g, &pg_sql, params);
                     (r, in_tx)
                 };
                 let pg_rows = match result {
@@ -1005,7 +1010,7 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         let mut g = pg.lock_inner();
-                        query_pg_params(&mut g.client, &pg_sql, params)
+                        query_pg_params(&mut g, &pg_sql, params)
                             .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {}", format_pg_error(&e2))))?
                     }
                     Err(e) => return Err(LedgerError::Postgres(format!("PostgreSQL query failed: {}", format_pg_error(&e)))),
@@ -1217,24 +1222,41 @@ fn build_pg_boxed_params(params: &[DbParam]) -> Vec<Box<dyn ToSql + Sync>> {
         .collect()
 }
 
+fn get_or_prepare_pg(
+    inner: &mut PgInner,
+    sql: &str,
+) -> std::result::Result<postgres::Statement, postgres::Error> {
+    if let Some(stmt) = inner.stmt_cache.get(sql) {
+        return Ok(stmt.clone());
+    }
+    let stmt = inner.client.prepare(sql)?;
+    if inner.stmt_cache.len() >= PG_STMT_CACHE_MAX {
+        inner.stmt_cache.clear();
+    }
+    inner.stmt_cache.insert(sql.to_string(), stmt.clone());
+    Ok(stmt)
+}
+
 fn exec_pg_params(
-    client: &mut Client,
+    inner: &mut PgInner,
     sql: &str,
     params: &[DbParam],
 ) -> std::result::Result<usize, postgres::Error> {
+    let stmt = get_or_prepare_pg(inner, sql)?;
     let boxed = build_pg_boxed_params(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|b| b.as_ref()).collect();
-    client.execute(sql, refs.as_slice()).map(|n| n as usize)
+    inner.client.execute(&stmt, refs.as_slice()).map(|n| n as usize)
 }
 
 fn query_pg_params(
-    client: &mut Client,
+    inner: &mut PgInner,
     sql: &str,
     params: &[DbParam],
 ) -> std::result::Result<Vec<PgRow>, postgres::Error> {
+    let stmt = get_or_prepare_pg(inner, sql)?;
     let boxed = build_pg_boxed_params(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|b| b.as_ref()).collect();
-    client.query(sql, refs.as_slice())
+    inner.client.query(&stmt, refs.as_slice())
 }
 
 /// Full SQLite-to-PostgreSQL SQL dialect translator used by `DbConn::Postgres`.

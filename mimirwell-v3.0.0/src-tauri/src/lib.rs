@@ -351,22 +351,46 @@ fn require_unlocked(state: &AppState) -> AppResult<()> {
     }
 }
 
+async fn run_blocking_db<T, F>(state: &AppState, label: &'static str, f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> AppResult<T> + Send + 'static,
+{
+    let db_arc = Arc::clone(&state.db);
+    let debug_timing = std::env::var_os("MIMIRWELL_DEBUG_TIMING").is_some();
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = debug_timing.then(std::time::Instant::now);
+        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        let res = f(&db);
+        if let Some(t0) = start {
+            eprintln!("[timing] {label}: {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        res
+    })
+    .await
+    .map_err(|e| crate::AppError::from(format!("Task join error in {label}: {e}")))?
+}
+
 fn default_db_path() -> PathBuf {
     mimirwell_core::default_db_path()
 }
 
 #[tauri::command]
-fn get_command_center(state: State<AppState>, owner_filter: Option<String>) -> AppResult<CommandCenterSummary> {
+async fn get_command_center(state: State<'_, AppState>, owner_filter: Option<String>) -> AppResult<CommandCenterSummary> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_command_center_summary(owner_filter.as_deref()).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_command_center", move |db| {
+        db.get_command_center_summary(owner_filter.as_deref()).map_err(crate::AppError::from)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_account_tree(state: State<AppState>, include_hidden: bool, owner_filter: Option<String>) -> AppResult<Vec<AccountTreeNode>> {
+async fn get_account_tree(state: State<'_, AppState>, include_hidden: bool, owner_filter: Option<String>) -> AppResult<Vec<AccountTreeNode>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_account_tree(include_hidden, owner_filter.as_deref()).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_account_tree", move |db| {
+        db.get_account_tree(include_hidden, owner_filter.as_deref()).map_err(crate::AppError::from)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -389,15 +413,17 @@ fn delete_account(
 }
 
 #[tauri::command]
-fn list_transactions(state: State<AppState>, account_id: Option<String>, include_subaccounts: bool, search: Option<String>) -> AppResult<Vec<mimirwell_core::Transaction>> {
+async fn list_transactions(state: State<'_, AppState>, account_id: Option<String>, include_subaccounts: bool, search: Option<String>) -> AppResult<Vec<mimirwell_core::Transaction>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.list_transactions(account_id.as_deref(), include_subaccounts, search.as_deref()).map_err(crate::AppError::from)
+    run_blocking_db(&state, "list_transactions", move |db| {
+        db.list_transactions(account_id.as_deref(), include_subaccounts, search.as_deref()).map_err(crate::AppError::from)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_account_register(
-    state: State<AppState>,
+async fn get_account_register(
+    state: State<'_, AppState>,
     account_id: Option<String>,
     include_subaccounts: bool,
     search: Option<String>,
@@ -405,15 +431,17 @@ fn get_account_register(
     date_to: Option<String>,
 ) -> AppResult<Vec<mimirwell_core::RegisterRow>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_account_register_filtered(
-        account_id.as_deref(),
-        include_subaccounts,
-        search.as_deref(),
-        date_from.as_deref(),
-        date_to.as_deref(),
-    )
-    .map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_account_register", move |db| {
+        db.get_account_register_filtered(
+            account_id.as_deref(),
+            include_subaccounts,
+            search.as_deref(),
+            date_from.as_deref(),
+            date_to.as_deref(),
+        )
+        .map_err(crate::AppError::from)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -688,31 +716,27 @@ fn import_csv_mapped(
 
 
 #[tauri::command]
-fn list_budgets(state: State<AppState>) -> AppResult<Vec<BudgetStatus>> {
+async fn list_budgets(state: State<'_, AppState>) -> AppResult<Vec<BudgetStatus>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.list_budgets().map_err(crate::AppError::from)
+    run_blocking_db(&state, "list_budgets", |db| db.list_budgets().map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn list_recurring_bills(state: State<AppState>) -> AppResult<Vec<RecurringBill>> {
+async fn list_recurring_bills(state: State<'_, AppState>) -> AppResult<Vec<RecurringBill>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.list_recurring_bills().map_err(crate::AppError::from)
+    run_blocking_db(&state, "list_recurring_bills", |db| db.list_recurring_bills().map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn forecast_cashflow(state: State<AppState>, days_ahead: i64) -> AppResult<Vec<CashflowForecastPoint>> {
+async fn forecast_cashflow(state: State<'_, AppState>, days_ahead: i64) -> AppResult<Vec<CashflowForecastPoint>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.forecast_cashflow(days_ahead).map_err(crate::AppError::from)
+    run_blocking_db(&state, "forecast_cashflow", move |db| db.forecast_cashflow(days_ahead).map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn list_holdings(state: State<AppState>) -> AppResult<Vec<Holding>> {
+async fn list_holdings(state: State<'_, AppState>) -> AppResult<Vec<Holding>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.list_holdings().map_err(crate::AppError::from)
+    run_blocking_db(&state, "list_holdings", |db| db.list_holdings().map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
@@ -2269,17 +2293,15 @@ fn export_financial_report(
 }
 
 #[tauri::command]
-fn get_cash_flow_sankey(state: State<AppState>, months: i64) -> AppResult<mimirwell_core::CashFlowSankey> {
+async fn get_cash_flow_sankey(state: State<'_, AppState>, months: i64) -> AppResult<mimirwell_core::CashFlowSankey> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_cash_flow_sankey(months).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_cash_flow_sankey", move |db| db.get_cash_flow_sankey(months).map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn get_period_comparison(state: State<AppState>, mode: String) -> AppResult<mimirwell_core::PeriodComparisonReport> {
+async fn get_period_comparison(state: State<'_, AppState>, mode: String) -> AppResult<mimirwell_core::PeriodComparisonReport> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_period_comparison(&mode).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_period_comparison", move |db| db.get_period_comparison(&mode).map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
@@ -2902,17 +2924,15 @@ fn delete_sinking_fund(state: State<AppState>, id: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-fn get_safe_to_spend(state: State<AppState>) -> AppResult<mimirwell_core::models::SafeToSpendSummary> {
+async fn get_safe_to_spend(state: State<'_, AppState>) -> AppResult<mimirwell_core::models::SafeToSpendSummary> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_safe_to_spend().map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_safe_to_spend", |db| db.get_safe_to_spend().map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn get_cash_flow_calendar(state: State<AppState>, year: i32, month: u32) -> AppResult<Vec<mimirwell_core::models::CalendarDay>> {
+async fn get_cash_flow_calendar(state: State<'_, AppState>, year: i32, month: u32) -> AppResult<Vec<mimirwell_core::models::CalendarDay>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_cash_flow_calendar(year, month).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_cash_flow_calendar", move |db| db.get_cash_flow_calendar(year, month).map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
@@ -3000,17 +3020,15 @@ async fn run_budget_health_audit(state: State<'_, AppState>) -> AppResult<mimirw
 }
 
 #[tauri::command]
-fn get_monthly_cashflow_bars(state: State<AppState>, months: i64) -> AppResult<Vec<mimirwell_core::MonthlyCashflowBar>> {
+async fn get_monthly_cashflow_bars(state: State<'_, AppState>, months: i64) -> AppResult<Vec<mimirwell_core::MonthlyCashflowBar>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_monthly_cashflow_bars(months).map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_monthly_cashflow_bars", move |db| db.get_monthly_cashflow_bars(months).map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]
-fn get_net_worth_attribution(state: State<AppState>) -> AppResult<mimirwell_core::NetWorthAttribution> {
+async fn get_net_worth_attribution(state: State<'_, AppState>) -> AppResult<mimirwell_core::NetWorthAttribution> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.get_net_worth_attribution().map_err(crate::AppError::from)
+    run_blocking_db(&state, "get_net_worth_attribution", |db| db.get_net_worth_attribution().map_err(crate::AppError::from)).await
 }
 
 #[tauri::command]

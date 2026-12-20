@@ -2815,19 +2815,14 @@ impl Database {
             rows
         };
 
-        let mut split_stmt = self.conn.prepare(
-            "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id = ?1",
-        )?;
-        let mut tag_stmt = self.conn.prepare(
-            "SELECT tag FROM transaction_tags WHERE transaction_id = ?1 ORDER BY tag ASC",
-        )?;
-
-        let mut running = Decimal::ZERO;
-        let mut out = Vec::new();
-
-        for (id, date, description, fitid, needs_review) in tx_rows {
-            let splits: Vec<Split> = split_stmt
-                .query_map(params![&id], |r| {
+        let mut splits_by_tx: HashMap<String, Vec<Split>> = HashMap::with_capacity(tx_rows.len());
+        let mut tags_by_tx: HashMap<String, Vec<String>> = HashMap::with_capacity(tx_rows.len());
+        if !tx_rows.is_empty() {
+            if tx_rows.len() > 500 {
+                let mut split_stmt = self.conn.prepare(
+                    "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits",
+                )?;
+                let all_splits = split_stmt.query_map([], |r| {
                     let acct_id: String = r.get(2)?;
                     let amt_s: String = r.get(3)?;
                     Ok(Split {
@@ -2839,8 +2834,70 @@ impl Database {
                         memo: r.get(4)?,
                         reconcile_state: r.get(5)?,
                     })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                })?;
+                for split in all_splits {
+                    let s = split?;
+                    splits_by_tx.entry(s.transaction_id.clone()).or_default().push(s);
+                }
+
+                let mut tag_stmt = self.conn.prepare(
+                    "SELECT transaction_id, tag FROM transaction_tags ORDER BY tag ASC",
+                )?;
+                let all_tags = tag_stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for t in all_tags.flatten() {
+                    tags_by_tx.entry(t.0).or_default().push(t.1);
+                }
+            } else {
+                let placeholders = tx_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format!("?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let batch_params: Vec<crate::db_conn::DbParam> = tx_rows
+                    .iter()
+                    .map(|(id, _, _, _, _)| crate::db_conn::DbParam::Text(id.clone()))
+                    .collect();
+
+                let batch_split_sql = format!(
+                    "SELECT id, transaction_id, account_id, amount, memo, reconcile_state FROM splits WHERE transaction_id IN ({placeholders})"
+                );
+                let batch_splits = self.conn.query_map(&batch_split_sql, batch_params.as_slice(), |r| {
+                    let acct_id: String = r.get(2)?;
+                    let amt_s: String = r.get(3)?;
+                    Ok(Split {
+                        id: r.get(0)?,
+                        transaction_id: r.get(1)?,
+                        account_name: acct_names.get(&acct_id).cloned().unwrap_or_else(|| acct_id.clone()),
+                        account_id: acct_id,
+                        amount: Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO),
+                        memo: r.get(4)?,
+                        reconcile_state: r.get(5)?,
+                    })
+                })?;
+                for s in batch_splits {
+                    splits_by_tx.entry(s.transaction_id.clone()).or_default().push(s);
+                }
+
+                let batch_tag_sql = format!(
+                    "SELECT transaction_id, tag FROM transaction_tags WHERE transaction_id IN ({placeholders}) ORDER BY tag ASC"
+                );
+                let batch_tags = self.conn.query_map(&batch_tag_sql, batch_params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for t in batch_tags {
+                    tags_by_tx.entry(t.0).or_default().push(t.1);
+                }
+            }
+        }
+
+        let mut running = Decimal::ZERO;
+        let mut out = Vec::new();
+
+        for (id, date, description, fitid, needs_review) in tx_rows {
+            let splits: Vec<Split> = splits_by_tx.remove(&id).unwrap_or_default();
 
             let (account_amount, running_balance, reconcile_state, transfer_summary) =
                 if let Some(ref fset) = filter_set {
@@ -2877,10 +2934,7 @@ impl Database {
                     (amt, None, rec, transfer)
                 };
 
-            let tags: Vec<String> = tag_stmt
-                .query_map(params![&id], |r| r.get::<_, String>(0))?
-                .flatten()
-                .collect();
+            let tags: Vec<String> = tags_by_tx.remove(&id).unwrap_or_default();
 
             if let Some(ref q_str) = q {
                 let q_tag = q_str.trim_start_matches('#');
