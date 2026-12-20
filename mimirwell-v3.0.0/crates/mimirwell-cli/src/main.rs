@@ -228,7 +228,7 @@ fn main() {
     }
 
     let db_path = if args.db.trim().is_empty() { default_db_path() } else { PathBuf::from(args.db) };
-    let db = Database::open(&db_path).expect("Failed to open MimirWell database");
+    let mut db = Database::open(&db_path).expect("Failed to open MimirWell database");
     // let _ = db.seed_demo_data();
 
     if let Some(tok) = args.simplefin_claim {

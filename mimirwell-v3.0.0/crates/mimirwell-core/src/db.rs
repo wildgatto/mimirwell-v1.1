@@ -5831,13 +5831,51 @@ impl Database {
         Ok(count)
     }
 
-    pub fn backup_to_directory<P: AsRef<Path>>(&self, dir: P, keep_latest: usize) -> Result<PathBuf> {
+    /// Removes a temporary SQLite snapshot file (and any WAL/SHM sidecars) on drop.
+    fn export_postgres_snapshot_to_sqlite(&mut self, tmp_path: &Path) -> Result<()> {
+        if let Some(parent) = tmp_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            crate::restrict_dir_perms(parent);
+        }
+        let mut dst_db = Database::open(tmp_path)?;
+        crate::restrict_file_perms(tmp_path);
+        let opts = crate::migrate_db::MigrationOptions {
+            force_overwrite: true,
+            backup_dir: None,
+        };
+        crate::migrate_db::migrate_database(&mut self.conn, &mut dst_db.conn, &opts)?;
+        let _ = dst_db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        drop(dst_db);
+        crate::restrict_file_perms(tmp_path);
+        Ok(())
+    }
+
+    pub fn backup_to_directory<P: AsRef<Path>>(&mut self, dir: P, keep_latest: usize) -> Result<PathBuf> {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            }
+        }
+
         std::fs::create_dir_all(&dir)?;
         crate::restrict_dir_perms(dir.as_ref());
         let stamp = Utc::now().format("%Y%m%d_%H%M%S");
         let dest = dir.as_ref().join(format!("mimirwell_backup_{stamp}.db"));
-        let sql = format!("VACUUM INTO '{}'", dest.to_string_lossy().replace('\'', "''"));
-        self.conn.execute(&sql, [])?;
+        if self.is_postgres() {
+            let stage = Self::private_staging_dir()?;
+            let tmp_db = stage.join(format!("mw_pg_bak_{}.db", Uuid::new_v4()));
+            let _guard = TempFileGuard(tmp_db.clone());
+            self.export_postgres_snapshot_to_sqlite(&tmp_db)?;
+            if std::fs::rename(&tmp_db, &dest).is_err() {
+                std::fs::copy(&tmp_db, &dest)?;
+            }
+        } else {
+            let sql = format!("VACUUM INTO '{}'", dest.to_string_lossy().replace('\'', "''"));
+            self.conn.execute(&sql, [])?;
+        }
         crate::restrict_file_perms(&dest);
 
         // Bundle receipt attachments alongside DB snapshot
@@ -5880,17 +5918,28 @@ impl Database {
         if acct_check == 0 {
             return Err(LedgerError::InvalidInput("Selected file is not a valid MimirWell SQLite backup.".into()));
         }
-        {
-            let dst = self.conn.as_sqlite_mut().map_err(|_| {
-                LedgerError::InvalidInput(
-                    "SQLite backup restore is not supported on PostgreSQL. Use pg_restore or migrate_db.".into(),
-                )
-            })?;
-            let backup = rusqlite::backup::Backup::new(&src, dst)?;
-            backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
-        }
-        let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
-        self.init_schema()?;
+        let restore_summary = if self.is_postgres() {
+            let mut src_conn = crate::db_conn::DbConn::Sqlite(src);
+            let opts = crate::migrate_db::MigrationOptions {
+                force_overwrite: true,
+                backup_dir: None,
+            };
+            let report = crate::migrate_db::migrate_database(&mut src_conn, &mut self.conn, &opts)?;
+            format!(
+                " ({} rows verified across {} tables)",
+                report.total_rows_copied,
+                report.tables_copied.len()
+            )
+        } else {
+            {
+                let dst = self.conn.as_sqlite_mut()?;
+                let backup = rusqlite::backup::Backup::new(&src, dst)?;
+                backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+            }
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
+            self.init_schema()?;
+            String::new()
+        };
 
         let mut receipts_note = String::new();
         if let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
@@ -5905,7 +5954,12 @@ impl Database {
                 }
             }
         }
-        Ok(format!("Database restored cleanly from {}{}", p.display(), receipts_note))
+        Ok(format!(
+            "Database restored cleanly from {}{}{}",
+            p.display(),
+            receipts_note,
+            restore_summary
+        ))
     }
 
     fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
@@ -6124,7 +6178,16 @@ impl Database {
     }
 
     /// Exports an authenticated, gzip-compressed, passphrase-encrypted `.mwbak` archive (SQLite + receipts).
-    pub fn export_encrypted_backup<P: AsRef<Path>>(&self, dest_path: P, passphrase: &str) -> Result<String> {
+    pub fn export_encrypted_backup<P: AsRef<Path>>(&mut self, dest_path: P, passphrase: &str) -> Result<String> {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            }
+        }
+
         let trimmed = passphrase.trim();
         if trimmed.len() < 4 {
             return Err(LedgerError::InvalidInput("Passphrase must be at least 4 characters.".into()));
@@ -6132,19 +6195,17 @@ impl Database {
         let stage = Self::private_staging_dir()?;
         let tmp_db = stage.join(format!("mw_enc_{}.db", Uuid::new_v4()));
         let tmp_tgz = stage.join(format!("mw_rec_{}.tar.gz", Uuid::new_v4()));
-        let sql = format!("VACUUM INTO '{}'", tmp_db.to_string_lossy().replace('\'', "''"));
-        let vaccum_res = self.conn.execute(&sql, []);
-        let raw_db = match vaccum_res {
-            Ok(_) => {
-                crate::restrict_file_perms(&tmp_db);
-                let data = std::fs::read(&tmp_db);
-                let _ = std::fs::remove_file(&tmp_db);
-                data?
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_db);
-                return Err(e.into());
-            }
+        let _tmp_db_guard = TempFileGuard(tmp_db.clone());
+        let _tmp_tgz_guard = TempFileGuard(tmp_tgz.clone());
+
+        let raw_db = if self.is_postgres() {
+            self.export_postgres_snapshot_to_sqlite(&tmp_db)?;
+            std::fs::read(&tmp_db)?
+        } else {
+            let sql = format!("VACUUM INTO '{}'", tmp_db.to_string_lossy().replace('\'', "''"));
+            self.conn.execute(&sql, [])?;
+            crate::restrict_file_perms(&tmp_db);
+            std::fs::read(&tmp_db)?
         };
 
         let receipts_dir = crate::default_receipts_dir();
@@ -6224,12 +6285,21 @@ impl Database {
             (&payload[..], &[])
         };
 
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            }
+        }
+
         let stage = Self::private_staging_dir()?;
         let tmp_db = stage.join(format!("mw_dec_{}.db", Uuid::new_v4()));
+        let _tmp_db_guard = TempFileGuard(tmp_db.clone());
         std::fs::write(&tmp_db, raw_db)?;
         crate::restrict_file_perms(&tmp_db);
         let res = self.restore_from_backup(&tmp_db);
-        let _ = std::fs::remove_file(&tmp_db);
 
         if res.is_ok() && !receipts_tgz.is_empty() {
             let tmp_tgz = stage.join(format!("mw_dec_rec_{}.tar.gz", Uuid::new_v4()));
@@ -6246,7 +6316,7 @@ impl Database {
     /// Exports an encrypted household sync snapshot (`mimirwell_sync.mwbak`) and `sync_manifest.json`
     /// into a user-chosen sync folder (e.g. Google Drive / Syncthing).
     pub fn push_sync_snapshot<P: AsRef<Path>>(
-        &self,
+        &mut self,
         sync_dir: P,
         passphrase: &str,
         device_name: &str,
@@ -6295,7 +6365,7 @@ impl Database {
     }
 
     pub fn inspect_sync_snapshot<P: AsRef<Path>>(
-        &self,
+        &mut self,
         sync_dir: P,
     ) -> Result<Option<SyncSnapshotManifest>> {
         let manifest_path = sync_dir.as_ref().join("sync_manifest.json");

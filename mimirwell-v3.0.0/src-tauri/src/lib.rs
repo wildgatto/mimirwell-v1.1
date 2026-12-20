@@ -1756,7 +1756,7 @@ async fn run_backup(state: State<'_, AppState>, dir: String) -> AppResult<String
     require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        let mut db = db_arc.lock().map_err(crate::AppError::from)?;
         let dest = db.backup_to_directory(dir.trim(), 14).map_err(crate::AppError::from)?;
         Ok(format!("Atomic backup created at {}", dest.display()))
     })
@@ -1785,7 +1785,7 @@ async fn export_encrypted_backup(state: State<'_, AppState>, path: String, passp
     require_unlocked(&state)?;
     let db_arc = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        let mut db = db_arc.lock().map_err(crate::AppError::from)?;
         db.export_encrypted_backup(std::path::Path::new(path.trim()), &passphrase).map_err(crate::AppError::from)
     })
     .await
@@ -3795,7 +3795,7 @@ async fn push_sync_snapshot(
     require_unlocked(&state)?;
     let db_arc = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        let mut db = db_arc.lock().map_err(crate::AppError::from)?;
         db.push_sync_snapshot(std::path::Path::new(sync_dir.trim()), &passphrase, &device_name)
             .map_err(crate::AppError::from)
     })
@@ -3809,7 +3809,7 @@ fn inspect_sync_snapshot(
     sync_dir: String,
 ) -> AppResult<Option<mimirwell_core::SyncSnapshotManifest>> {
     require_unlocked(&state)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
+    let mut db = state.db.lock().map_err(crate::AppError::from)?;
     db.inspect_sync_snapshot(std::path::Path::new(sync_dir.trim()))
         .map_err(crate::AppError::from)
 }

@@ -132,6 +132,7 @@ export function VaultHub({
 
   const [encBackupPass, setEncBackupPass] = useState('');
   const [encRestorePass, setEncRestorePass] = useState('');
+  const [backupBusy, setBackupBusy] = useState<null | 'backup' | 'restore' | 'enc_export' | 'enc_restore'>(null);
   const [syncDir, setSyncDir] = useState('');
   const [syncDevice, setSyncDevice] = useState('Desktop');
   const [syncPass, setSyncPass] = useState('');
@@ -1016,26 +1017,56 @@ export function VaultHub({
                   <button className="btn" onClick={async () => { const p = await api.saveFile('Export CSV', 'mimirwell_export.csv'); if (p) notify(await api.exportCsv(p)); }}>Export CSV</button>
                   <button className="btn" onClick={async () => { const p = await api.saveFile('Export Beancount Archive', 'mimirwell_ledger.beancount'); if (p) notify(await api.exportBeancount(p)); }}>Export Beancount (.beancount)</button>
                   <button className="btn" onClick={async () => { const p = await api.saveFile('Export Audit Log CSV', 'mimirwell_audit_log.csv'); if (p) notify(await api.exportLedgerAuditCsv(p)); }}>Export Audit Log (.csv)</button>
-                  <button className="btn" onClick={async () => { const d = await api.pickFolder('Select Backup Folder'); if (d) notify(await api.runBackup(d)); }}>Backup Now</button>
                   <button
                     className="btn"
+                    disabled={backupBusy !== null}
                     onClick={async () => {
-                      const p = await api.pickFile('Restore SQLite Backup (.db)');
-                      if (!p) return;
-                      setConfirmDlg({
-                        title: 'Restore SQLite Backup',
-                        message: `Restore database from "${p}"? Current database will be replaced.`,
-                        confirmLabel: 'Restore Database',
-                        danger: true,
-                        onConfirm: async () => {
-                          notify(await api.restoreBackup(p));
-                          setConfirmDlg(null);
-                          await onRefresh();
-                        },
-                      });
+                      try {
+                        const d = await api.pickFolder('Select Backup Folder');
+                        if (!d) return;
+                        setBackupBusy('backup');
+                        const msg = await api.runBackup(d);
+                        notify(msg);
+                      } catch (err) {
+                        notify(`Backup failed: ${err instanceof Error ? err.message : String(err)}`);
+                      } finally {
+                        setBackupBusy(null);
+                      }
                     }}
                   >
-                    Restore Backup...
+                    {backupBusy === 'backup' ? 'Backing up...' : 'Backup Now'}
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={backupBusy !== null}
+                    onClick={async () => {
+                      try {
+                        const p = await api.pickFile('Restore SQLite Backup (.db)');
+                        if (!p) return;
+                        setConfirmDlg({
+                          title: 'Restore SQLite Backup',
+                          message: `Restore database from "${p}"? Current database will be replaced.`,
+                          confirmLabel: 'Restore Database',
+                          danger: true,
+                          onConfirm: async () => {
+                            setConfirmDlg(null);
+                            setBackupBusy('restore');
+                            try {
+                              notify(await api.restoreBackup(p));
+                              await onRefresh();
+                            } catch (err) {
+                              notify(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                            } finally {
+                              setBackupBusy(null);
+                            }
+                          },
+                        });
+                      } catch (err) {
+                        notify(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                      }
+                    }}
+                  >
+                    {backupBusy === 'restore' ? 'Restoring...' : 'Restore Backup...'}
                   </button>
                   <button className="btn" onClick={async () => { notify(await api.recordDailyNetWorthSnapshot()); await onRefresh(); }}>Record Daily Snapshot</button>
                 </div>
@@ -1047,46 +1078,66 @@ export function VaultHub({
                     <input type="password" placeholder="Enter encryption passphrase" value={encBackupPass} onChange={(e) => setEncBackupPass(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
                     <button
                       className="btn btn-primary"
+                      disabled={backupBusy !== null}
                       onClick={async () => {
                         if (encBackupPass.length < 4) {
                           notify('Enter an encryption passphrase (min 4 chars).');
                           return;
                         }
-                        const p = await api.saveFile('Export Encrypted Backup (.mwbak)', 'mimirwell_backup.mwbak');
-                        if (!p) return;
-                        notify(await api.exportEncryptedBackup(p, encBackupPass));
-                        setEncBackupPass('');
+                        try {
+                          const p = await api.saveFile('Export Encrypted Backup (.mwbak)', 'mimirwell_backup.mwbak');
+                          if (!p) return;
+                          setBackupBusy('enc_export');
+                          notify(await api.exportEncryptedBackup(p, encBackupPass));
+                          setEncBackupPass('');
+                        } catch (err) {
+                          notify(`Encrypted backup failed: ${err instanceof Error ? err.message : String(err)}`);
+                        } finally {
+                          setBackupBusy(null);
+                        }
                       }}
                     >
-                      Export Encrypted (.mwbak)
+                      {backupBusy === 'enc_export' ? 'Exporting...' : 'Export Encrypted (.mwbak)'}
                     </button>
                   </div>
                   <div className="row" style={{ marginTop: 8 }}>
                     <input type="password" placeholder="Restore decryption passphrase" value={encRestorePass} onChange={(e) => setEncRestorePass(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
                     <button
                       className="btn btn-danger"
+                      disabled={backupBusy !== null}
                       onClick={async () => {
                         if (encRestorePass.length < 4) {
                           notify('Enter the backup decryption passphrase.');
                           return;
                         }
-                        const p = await api.pickFile('Select Encrypted Backup (.mwbak)');
-                        if (!p) return;
-                        setConfirmDlg({
-                          title: 'Decrypt & Restore .mwbak Archive',
-                          message: `Decrypt and restore database and receipts from "${p}"? Current data will be replaced.`,
-                          confirmLabel: 'Restore Archive',
-                          danger: true,
-                          onConfirm: async () => {
-                            notify(await api.restoreEncryptedBackup(p, encRestorePass));
-                            setEncRestorePass('');
-                            setConfirmDlg(null);
-                            await onRefresh();
-                          },
-                        });
+                        try {
+                          const p = await api.pickFile('Select Encrypted Backup (.mwbak)');
+                          if (!p) return;
+                          setConfirmDlg({
+                            title: 'Decrypt & Restore .mwbak Archive',
+                            message: `Decrypt and restore database and receipts from "${p}"? Current data will be replaced.`,
+                            confirmLabel: 'Restore Archive',
+                            danger: true,
+                            onConfirm: async () => {
+                              setConfirmDlg(null);
+                              setBackupBusy('enc_restore');
+                              try {
+                                notify(await api.restoreEncryptedBackup(p, encRestorePass));
+                                setEncRestorePass('');
+                                await onRefresh();
+                              } catch (err) {
+                                notify(`Encrypted restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                              } finally {
+                                setBackupBusy(null);
+                              }
+                            },
+                          });
+                        } catch (err) {
+                          notify(`Encrypted restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                        }
                       }}
                     >
-                      Restore Encrypted Backup
+                      {backupBusy === 'enc_restore' ? 'Restoring...' : 'Restore Encrypted Backup'}
                     </button>
                   </div>
                 </div>
