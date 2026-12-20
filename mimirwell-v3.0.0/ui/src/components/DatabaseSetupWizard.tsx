@@ -13,6 +13,23 @@ export interface DbCheckReport {
   latency_ms: number;
 }
 
+export interface TableMigrationCount {
+  table: string;
+  source_rows: number;
+  target_rows: number;
+}
+
+export interface MigrationReport {
+  tables_copied: TableMigrationCount[];
+  total_rows_copied: number;
+  source_backup_path: string | null;
+  imbalance_count_source: number;
+  imbalance_count_target: number;
+  verified: boolean;
+}
+
+type SaveMode = 'migrate' | 'switch';
+
 interface DatabaseSetupWizardProps {
   onComplete?: (status: BackendStatusInfo) => void;
   onCancel?: () => void;
@@ -34,6 +51,11 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
   const [timeoutSecs, setTimeoutSecs] = useState('10');
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [saveMode, setSaveMode] = useState<SaveMode>('migrate');
+  const [forceOverwrite, setForceOverwrite] = useState(false);
+  const [migrationReport, setMigrationReport] = useState<MigrationReport | null>(null);
+  const [pendingStatus, setPendingStatus] = useState<BackendStatusInfo | null>(null);
   const [report, setReport] = useState<DbCheckReport | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -66,26 +88,55 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
     }
   };
 
+  const buildTargetConfig = () =>
+    engine === 'sqlite'
+      ? { engine: 'sqlite', path: sqlitePath.trim() || null }
+      : {
+          engine: 'postgres',
+          host: host.trim(),
+          port: parseInt(port, 10) || 5432,
+          database: database.trim(),
+          username: username.trim(),
+          tls_mode: tlsMode,
+          ca_cert_path: caCertPath.trim() || null,
+          connect_timeout_secs: parseInt(timeoutSecs, 10) || 10,
+        };
+
   const saveAndConnect = async () => {
     setError(null);
+    setMigrationReport(null);
+    setPendingStatus(null);
+    const config = buildTargetConfig();
+    const pw = engine === 'postgres' ? password : null;
+
+    if (saveMode === 'migrate') {
+      setMigrating(true);
+      try {
+        const res = await invoke<MigrationReport>('migrate_database_backend', {
+          target: config,
+          password: pw,
+          forceOverwrite,
+        });
+        const status = await invoke<BackendStatusInfo>('configure_backend', {
+          config,
+          password: pw,
+        });
+        setMigrationReport(res);
+        setPendingStatus(status);
+        setStep(3);
+      } catch (e) {
+        setError(typeof e === 'string' ? e : (e as Error)?.message || 'Failed to migrate database');
+      } finally {
+        setMigrating(false);
+      }
+      return;
+    }
+
     setSaving(true);
     try {
-      const config =
-        engine === 'sqlite'
-          ? { engine: 'sqlite', path: sqlitePath.trim() || null }
-          : {
-              engine: 'postgres',
-              host: host.trim(),
-              port: parseInt(port, 10) || 5432,
-              database: database.trim(),
-              username: username.trim(),
-              tls_mode: tlsMode,
-              ca_cert_path: caCertPath.trim() || null,
-              connect_timeout_secs: parseInt(timeoutSecs, 10) || 10,
-            };
       const status = await invoke<BackendStatusInfo>('configure_backend', {
         config,
-        password: engine === 'postgres' ? password : null,
+        password: pw,
       });
       setStep(3);
       onComplete?.(status);
@@ -95,6 +146,8 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
       setSaving(false);
     }
   };
+
+  const isBusy = saving || migrating;
 
   const stepPillStyle = (active: boolean): React.CSSProperties => ({
     padding: '5px 10px',
@@ -138,6 +191,109 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
     color: 'var(--text)',
     fontSize: 13,
   };
+
+  const renderSaveModePicker = () => (
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: 12,
+        borderRadius: 8,
+        border: '1px solid var(--border-strong)',
+        background: 'var(--surface-2)',
+      }}
+    >
+      <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-strong)' }}>
+        How should the new backend be initialized?
+      </div>
+      <label
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: 8,
+          fontSize: 12.5,
+          color: 'var(--text)',
+          cursor: 'pointer',
+        }}
+      >
+        <input
+          type="radio"
+          name="db-save-mode"
+          checked={saveMode === 'migrate'}
+          onChange={() => setSaveMode('migrate')}
+          style={{ marginTop: 2 }}
+        />
+        <span>
+          <strong style={{ color: 'var(--text-strong)' }}>Migrate existing data to new backend</strong>
+          <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+            Copy all tables from the current backend to the target, verify row counts &amp; ledger balance, then switch over.
+          </div>
+        </span>
+      </label>
+
+      {saveMode === 'migrate' && (
+        <div
+          style={{
+            marginLeft: 24,
+            padding: '8px 10px',
+            borderRadius: 6,
+            border: `1px solid ${forceOverwrite ? 'var(--amber)' : 'var(--border)'}`,
+            background: forceOverwrite ? 'var(--amber-soft)' : 'var(--surface)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+          }}
+        >
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: 12,
+              color: 'var(--text)',
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={forceOverwrite}
+              onChange={(e) => setForceOverwrite(e.target.checked)}
+            />
+            <span>Overwrite existing data in target database</span>
+          </label>
+          <div style={{ fontSize: 11, color: 'var(--badge-warn-text)' }}>
+            Warning: Only enable this if you intend to replace any existing rows in the target database.
+          </div>
+        </div>
+      )}
+
+      <label
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: 8,
+          fontSize: 12.5,
+          color: 'var(--text)',
+          cursor: 'pointer',
+        }}
+      >
+        <input
+          type="radio"
+          name="db-save-mode"
+          checked={saveMode === 'switch'}
+          onChange={() => setSaveMode('switch')}
+          style={{ marginTop: 2 }}
+        />
+        <span>
+          <strong style={{ color: 'var(--text-strong)' }}>Switch without migrating (attach to existing DB)</strong>
+          <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+            Save the connection config and attach directly without copying data.
+          </div>
+        </span>
+      </label>
+    </div>
+  );
 
   return (
     <div
@@ -325,6 +481,8 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
               </div>
             )}
 
+            {engine === 'sqlite' && renderSaveModePicker()}
+
             {error && (
               <div
                 style={{
@@ -342,17 +500,25 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
 
             <div className="row" style={{ justifyContent: 'flex-end', gap: 8, paddingTop: 6 }}>
               {onCancel && (
-                <button type="button" onClick={onCancel} className="btn">
+                <button type="button" onClick={onCancel} className="btn" disabled={isBusy}>
                   Cancel
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => (engine === 'sqlite' ? saveAndConnect() : setStep(2))}
-                disabled={saving || (engine === 'postgres' && !host.trim())}
+                disabled={isBusy || (engine === 'postgres' && !host.trim())}
                 className="btn btn-primary"
               >
-                {engine === 'sqlite' ? (saving ? 'Saving...' : 'Save & Continue') : 'Next: Test Connection'}
+                {engine === 'sqlite'
+                  ? migrating
+                    ? 'Migrating...'
+                    : saving
+                      ? 'Saving...'
+                      : saveMode === 'migrate'
+                        ? 'Migrate & Continue'
+                        : 'Save & Continue'
+                  : 'Next: Test Connection'}
               </button>
             </div>
           </div>
@@ -404,6 +570,8 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
               </div>
             )}
 
+            {renderSaveModePicker()}
+
             {error && (
               <div
                 style={{
@@ -420,24 +588,75 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
             )}
 
             <div className="row" style={{ justifyContent: 'space-between', paddingTop: 6 }}>
-              <button type="button" onClick={() => setStep(1)} className="btn">
+              <button type="button" onClick={() => setStep(1)} className="btn" disabled={isBusy}>
                 Back
               </button>
               <button
                 type="button"
                 onClick={saveAndConnect}
-                disabled={saving}
+                disabled={isBusy}
                 className="btn btn-primary"
               >
-                {saving ? 'Connecting...' : 'Save & Initialize Vault'}
+                {migrating
+                  ? 'Migrating data...'
+                  : saving
+                    ? 'Connecting...'
+                    : saveMode === 'migrate'
+                      ? 'Migrate & Switch Backend'
+                      : 'Save & Initialize Vault'}
               </button>
             </div>
           </div>
         )}
 
         {step === 3 && (
-          <div style={{ fontSize: 14, color: 'var(--badge-strong-text)', padding: '16px 0' }}>
-            ✓ Database backend configured and ready.
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '8px 0' }}>
+            <div style={{ fontSize: 14, color: 'var(--badge-strong-text)', fontWeight: 600 }}>
+              ✓ {migrationReport ? 'Database migration completed.' : 'Database backend configured and ready.'}
+            </div>
+            {migrationReport && (
+              <div
+                style={{
+                  borderRadius: 8,
+                  border: `1px solid ${migrationReport.verified ? 'var(--emerald)' : 'var(--amber)'}`,
+                  background: migrationReport.verified ? 'var(--emerald-soft)' : 'var(--amber-soft)',
+                  padding: 12,
+                  fontSize: 12.5,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div>
+                  <strong>Tables migrated:</strong> {migrationReport.tables_copied.length}
+                </div>
+                <div>
+                  <strong>Total rows copied:</strong> {migrationReport.total_rows_copied}
+                </div>
+                <div>
+                  <strong>Verification:</strong>{' '}
+                  {migrationReport.verified ? 'Passed' : 'Check imbalances'} (source imbalances:{' '}
+                  {migrationReport.imbalance_count_source}, target imbalances:{' '}
+                  {migrationReport.imbalance_count_target})
+                </div>
+                {migrationReport.source_backup_path && (
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                    Backup: {migrationReport.source_backup_path}
+                  </div>
+                )}
+              </div>
+            )}
+            {pendingStatus && (
+              <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onComplete?.(pendingStatus)}
+                >
+                  Reload onto New Backend
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -2,6 +2,7 @@ use crate::db_conn::{DbConn, DbParam, DbValue};
 use crate::error::{LedgerError, Result};
 use crate::pg_schema::ALL_TABLES_FK_ORDER;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +47,109 @@ fn count_rows(conn: &mut DbConn, table: &str) -> Result<i64> {
     let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
     let row = conn.query_row_raw(&sql, &[])?;
     row.get_i64(0)
+}
+
+fn param_to_key(p: &DbParam) -> Option<String> {
+    match p {
+        DbParam::Text(s) if !s.is_empty() => Some(s.clone()),
+        DbParam::Int(i) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+fn self_ref_fk_indices(table: &str, cols: &[String]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (idx, col) in cols.iter().enumerate() {
+        let is_self_ref = col == "parent_id" || (table == "accounts" && col == "linked_asset_id");
+        if is_self_ref {
+            indices.push(idx);
+        }
+    }
+    indices
+}
+
+/// Topologically sorts rows for self-referential tables (any table with `id` and `parent_id`,
+/// plus `accounts.linked_asset_id`) so parent/referenced rows are always inserted before children.
+/// Any dangling self-reference whose target ID does not exist in the table is set to NULL with a
+/// warning so migration does not abort with a foreign key violation.
+fn toposort_self_ref_rows(
+    table: &str,
+    cols: &[String],
+    rows: Vec<Vec<DbParam>>,
+) -> Vec<Vec<DbParam>> {
+    let Some(id_idx) = cols.iter().position(|c| c == "id") else {
+        return rows;
+    };
+    let fk_indices = self_ref_fk_indices(table, cols);
+    if fk_indices.is_empty() || rows.len() <= 1 {
+        return rows;
+    }
+
+    let all_ids: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| param_to_key(&row[id_idx]))
+        .collect();
+
+    let mut inserted_ids: HashSet<String> = HashSet::with_capacity(all_ids.len());
+    let mut ordered: Vec<Vec<DbParam>> = Vec::with_capacity(rows.len());
+    let mut remaining = rows;
+
+    while !remaining.is_empty() {
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+
+        for row in remaining {
+            let is_ready = fk_indices.iter().all(|&fk_idx| match param_to_key(&row[fk_idx]) {
+                None => true,
+                Some(ref_id) => inserted_ids.contains(&ref_id),
+            });
+            if is_ready {
+                ready.push(row);
+            } else {
+                pending.push(row);
+            }
+        }
+
+        if !ready.is_empty() {
+            for row in ready {
+                if let Some(id) = param_to_key(&row[id_idx]) {
+                    inserted_ids.insert(id);
+                }
+                ordered.push(row);
+            }
+            remaining = pending;
+            continue;
+        }
+
+        // No progress: nullify any dangling self-references pointing outside `all_ids`.
+        let mut cleared_dangling = false;
+        for row in &mut pending {
+            let row_id = param_to_key(&row[id_idx]).unwrap_or_else(|| "<unknown>".to_string());
+            for &fk_idx in &fk_indices {
+                if let Some(ref_id) = param_to_key(&row[fk_idx]) {
+                    if !all_ids.contains(&ref_id) {
+                        eprintln!(
+                            "warning: migrate_db: table '{table}' row '{row_id}' has dangling {}='{ref_id}'; setting to NULL",
+                            cols[fk_idx]
+                        );
+                        row[fk_idx] = DbParam::Null;
+                        cleared_dangling = true;
+                    }
+                }
+            }
+        }
+
+        if cleared_dangling {
+            remaining = pending;
+            continue;
+        }
+
+        // Genuine cycle remaining; emit in original order.
+        ordered.extend(pending);
+        break;
+    }
+
+    ordered
 }
 
 fn count_unbalanced_transactions(conn: &mut DbConn) -> Result<i64> {
@@ -116,6 +220,7 @@ pub fn migrate_database(
         let rows: Vec<Vec<DbParam>> = src.query_map(&select_sql, &[], |row| {
             Ok(row.values().iter().cloned().map(db_value_to_param).collect())
         })?;
+        let rows = toposort_self_ref_rows(table, &src_cols, rows);
 
         let source_rows = rows.len() as i64;
         if source_rows > 0 {
@@ -182,6 +287,15 @@ mod tests {
 
         src_db
             .conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO accounts (id, parent_id, name, account_type) VALUES ('acct_a_child', 'acct_z_parent', 'Child Checking', 'Asset');
+                 INSERT INTO accounts (id, parent_id, name, account_type) VALUES ('acct_z_parent', NULL, 'Parent Banking', 'Asset');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .expect("insert parent/child accounts");
+        src_db
+            .conn
             .execute(
                 "INSERT INTO meta (key, value) VALUES ('crypto_v2_test', 'sealed_blob_v2')",
                 [],
@@ -223,6 +337,16 @@ mod tests {
 
         let sync_count = count_rows(&mut dst_conn, "holding_tx_sync").expect("count sync");
         assert_eq!(sync_count, 1);
+
+        let child_parent = dst_conn
+            .query_row_raw(
+                "SELECT parent_id FROM accounts WHERE id = ?",
+                &[DbParam::Text("acct_a_child".to_string())],
+            )
+            .expect("read child account")
+            .get_string(0)
+            .expect("parent_id string");
+        assert_eq!(child_parent, "acct_z_parent");
     }
 
     fn parse_test_pg_url(url: &str) -> (crate::backend::BackendConfig, String) {
@@ -314,7 +438,11 @@ mod tests {
         src_db
             .conn
             .execute_batch(
-                "INSERT INTO accounts (id, name, account_type) VALUES ('acct_chk', 'Test Checking', 'Asset');
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO accounts (id, parent_id, name, account_type) VALUES ('acct_a_child', 'acct_z_parent', 'Child Checking', 'Asset');
+                 INSERT INTO accounts (id, parent_id, name, account_type) VALUES ('acct_z_parent', NULL, 'Parent Banking', 'Asset');
+                 PRAGMA foreign_keys = ON;
+                 INSERT INTO accounts (id, name, account_type) VALUES ('acct_chk', 'Test Checking', 'Asset');
                  INSERT INTO accounts (id, name, account_type) VALUES ('acct_inc', 'Test Income', 'Income');
                  INSERT INTO transactions (id, date, description) VALUES ('tx_1', '2026-01-15', 'Paycheck');
                  INSERT INTO splits (id, transaction_id, account_id, amount) VALUES ('sp_1', 'tx_1', 'acct_chk', '1250.50');
