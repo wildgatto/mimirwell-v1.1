@@ -36,7 +36,7 @@ Before performing any tasks or suggesting code changes, you must perform a "Cont
 *   **Accounting Integrity:** All ledger mutations must maintain `SUM(splits) == 0`. Use `rust_decimal::Decimal` exclusively for balances; never use `f64`.
 *   **Data Privacy:** Never include real personal names, addresses, or specific bank details in `seed_demo_data()` or tests.
 *   **Offline First:** Cloud/Network services (SimpleFIN, Yahoo/Finnhub, Ollama) must remain optional. The app and tests must function 100% offline.
-*   **Tauri Config:** Do not add `--prefix ui` to `beforeBuildCommand` in `tauri.conf.json`.
+*   **Tauri Config:** Keep `beforeBuildCommand` as `"npm --prefix ui run build"` in `src-tauri/tauri.conf.json`.
 
 **Verification Protocol:**
 Every change you propose must be verifiable by:

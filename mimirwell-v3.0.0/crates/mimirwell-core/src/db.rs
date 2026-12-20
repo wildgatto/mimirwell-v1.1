@@ -12693,4 +12693,222 @@ mod v128_tests {
         assert_eq!(settle.settlement_direction, "Spouse owes Primary");
         assert_eq!(db.conn_query_imbalance_count().unwrap(), 0);
     }
+
+    #[test]
+    #[ignore = "Requires live PostgreSQL 16+ via MIMIRWELL_TEST_PG_URL"]
+    fn test_live_postgres_crud_e2e() {
+        use crate::backend::{BackendConfig, TlsMode};
+        use crate::models::{Account, AccountType, Split, SplitInput, Transaction};
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+        use uuid::Uuid;
+
+        let raw_url = std::env::var("MIMIRWELL_TEST_PG_URL")
+            .expect("MIMIRWELL_TEST_PG_URL must be set to run test_live_postgres_crud_e2e");
+
+        let without_scheme = raw_url
+            .strip_prefix("postgres://")
+            .or_else(|| raw_url.strip_prefix("postgresql://"))
+            .expect("MIMIRWELL_TEST_PG_URL must start with postgres:// or postgresql://");
+
+        let (authority_and_path, query) = without_scheme
+            .split_once('?')
+            .map(|(a, q)| (a, Some(q)))
+            .unwrap_or((without_scheme, None));
+
+        let (userinfo, host_port_db) = authority_and_path
+            .rsplit_once('@')
+            .expect("MIMIRWELL_TEST_PG_URL must include userinfo@host");
+
+        let (username, password) = userinfo
+            .split_once(':')
+            .expect("MIMIRWELL_TEST_PG_URL must include user:password");
+
+        let (host_port, database) = host_port_db
+            .split_once('/')
+            .expect("MIMIRWELL_TEST_PG_URL must include /database");
+
+        let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+            (h.to_string(), p.parse::<u16>().expect("Invalid port in MIMIRWELL_TEST_PG_URL"))
+        } else {
+            (host_port.to_string(), 5432u16)
+        };
+
+        let mut tls_mode = TlsMode::Require;
+        if let Some(q) = query {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("sslmode") {
+                        tls_mode = match v.to_ascii_lowercase().as_str() {
+                            "verify-full" => TlsMode::VerifyFull,
+                            "verify-ca" => TlsMode::VerifyCa,
+                            _ => TlsMode::Require,
+                        };
+                    }
+                }
+            }
+        }
+
+        let cfg = BackendConfig::Postgres {
+            host,
+            port,
+            database: database.to_string(),
+            username: username.to_string(),
+            tls_mode,
+            ca_cert_path: None,
+            connect_timeout_secs: 10,
+        };
+
+        let db = Database::open_postgres(&cfg, password)
+            .expect("Failed to open live PostgreSQL connection");
+        assert!(db.is_postgres());
+
+        let checking_id = format!("pg-e2e-chk-{}", Uuid::new_v4());
+        let expense_id = format!("pg-e2e-exp-{}", Uuid::new_v4());
+        let tx_id = format!("pg-e2e-tx-{}", Uuid::new_v4());
+
+        // Start from a clean slate for our test IDs.
+        let _ = db.conn.execute("DELETE FROM splits WHERE transaction_id = ?1", params![tx_id]);
+        let _ = db.conn.execute("DELETE FROM transactions WHERE id = ?1", params![tx_id]);
+        let _ = db.conn.execute("DELETE FROM accounts WHERE id IN (?1, ?2)", params![checking_id, expense_id]);
+
+        // 1. Create two accounts and verify list_accounts returns them.
+        let checking = Account {
+            id: checking_id.clone(),
+            parent_id: None,
+            name: "E2E Checking".into(),
+            account_type: AccountType::Asset,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Primary".into(),
+            is_liquid: true,
+            asset_category: "Cash".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        };
+        let expense = Account {
+            id: expense_id.clone(),
+            parent_id: None,
+            name: "E2E Groceries".into(),
+            account_type: AccountType::Expense,
+            tax_bucket: TaxBucket::Taxable,
+            currency: "USD".into(),
+            owner: "Primary".into(),
+            is_liquid: false,
+            asset_category: "Other".into(),
+            linked_asset_id: None,
+            hidden: false,
+            closed: false,
+            beneficiary: String::new(),
+        };
+        db.upsert_account(&checking).expect("Failed to insert checking account");
+        db.upsert_account(&expense).expect("Failed to insert expense account");
+
+        let accounts = db.list_accounts().expect("list_accounts failed");
+        assert!(accounts.iter().any(|a| a.id == checking_id));
+        assert!(accounts.iter().any(|a| a.id == expense_id));
+
+        // 2. Post a balanced double-entry transaction and verify readback.
+        let amount = Decimal::from_str("123.45").unwrap();
+        let tx = Transaction {
+            id: tx_id.clone(),
+            date: "2026-12-20".into(),
+            description: "PG E2E Grocery Run".into(),
+            fitid: None,
+            splits: vec![
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: checking_id.clone(),
+                    account_name: String::new(),
+                    amount: -amount,
+                    memo: "debit checking".into(),
+                    reconcile_state: "N".into(),
+                },
+                Split {
+                    id: Uuid::new_v4().to_string(),
+                    transaction_id: tx_id.clone(),
+                    account_id: expense_id.clone(),
+                    account_name: String::new(),
+                    amount,
+                    memo: "credit expense".into(),
+                    reconcile_state: "N".into(),
+                },
+            ],
+        };
+        db.insert_transaction(&tx).expect("Failed to insert balanced transaction");
+
+        let txs = db
+            .list_transactions(Some(&checking_id), false, None)
+            .expect("list_transactions failed");
+        assert!(txs.iter().any(|t| t.id == tx_id && t.description == "PG E2E Grocery Run"));
+
+        let register = db
+            .get_account_register(Some(&checking_id), false, None)
+            .expect("get_account_register failed");
+        assert!(register.iter().any(|r| r.id == tx_id && r.running_balance == Some(-amount)));
+
+        // 3. Update the account and transaction, then reopen a fresh connection and verify persistence.
+        let mut updated_checking = checking.clone();
+        updated_checking.name = "E2E Checking Updated".into();
+        db.upsert_account(&updated_checking).expect("Failed to update account");
+
+        let updated_amount = Decimal::from_str("150.00").unwrap();
+        let updated_inputs = vec![
+            SplitInput {
+                id: None,
+                account_id: checking_id.clone(),
+                amount: (-updated_amount).to_string(),
+                memo: "updated checking".into(),
+                reconcile_state: "N".into(),
+            },
+            SplitInput {
+                id: None,
+                account_id: expense_id.clone(),
+                amount: updated_amount.to_string(),
+                memo: "updated expense".into(),
+                reconcile_state: "N".into(),
+            },
+        ];
+        db.update_transaction_from_inputs(
+            &tx_id,
+            "2026-12-20",
+            "PG E2E Grocery Run Updated",
+            None,
+            &updated_inputs,
+        )
+        .expect("Failed to update transaction");
+
+        drop(db);
+
+        let reopened = Database::open_postgres(&cfg, password)
+            .expect("Failed to reopen live PostgreSQL connection");
+        let reopened_accounts = reopened.list_accounts().expect("reopened list_accounts failed");
+        assert!(reopened_accounts
+            .iter()
+            .any(|a| a.id == checking_id && a.name == "E2E Checking Updated"));
+
+        let reopened_txs = reopened
+            .list_transactions(Some(&checking_id), false, None)
+            .expect("reopened list_transactions failed");
+        assert!(reopened_txs
+            .iter()
+            .any(|t| t.id == tx_id && t.description == "PG E2E Grocery Run Updated"));
+
+        let reopened_register = reopened
+            .get_account_register(Some(&checking_id), false, None)
+            .expect("reopened get_account_register failed");
+        assert!(reopened_register
+            .iter()
+            .any(|r| r.id == tx_id && r.running_balance == Some(-updated_amount)));
+
+        // 4. Clean up test rows.
+        reopened.delete_transaction(&tx_id).expect("Failed to delete test transaction");
+        reopened
+            .conn
+            .execute("DELETE FROM accounts WHERE id IN (?1, ?2)", params![checking_id, expense_id])
+            .expect("Failed to delete test accounts");
+    }
 }

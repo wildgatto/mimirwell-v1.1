@@ -8,7 +8,7 @@ Read `HANDOFF.md` and `README.md` in this version folder before editing any file
 2. **Keep Seed Data Generic & Opt-In:** Never introduce real personal names, street addresses, city names, specific personal banks, or vehicle models into `seed_demo_data()`, tests, or UI defaults. Never auto-seed on startup.
 3. **Preserve Double-Entry Invariants:** All ledger mutations must maintain `SUM(splits) == 0` using `rust_decimal::Decimal` (never `f64` for accounting balances).
 4. **Keep Cloud/Network Services Optional:** SimpleFIN Bridge, Yahoo/Finnhub quotes, and Ollama must remain strictly optional; the app and tests must work 100% offline.
-5. **Tauri Build Config:** Keep `beforeBuildCommand` as `npm run build` in `src-tauri/tauri.conf.json` (do not add `--prefix ui`, as `cargo-tauri` already runs inside `ui/`).
+5. **Tauri Build Config:** Keep `beforeBuildCommand` as `"npm --prefix ui run build"` in `src-tauri/tauri.conf.json` so `cargo tauri build` succeeds from the version folder root.
 6. **Never Commit Build Artifacts:** Ensure `target/`, `ui/node_modules/`, `ui/dist/`, and `*.db*` remain gitignored.
 
 ## Verification Checklist Before Finishing Any Change
