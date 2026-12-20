@@ -488,7 +488,7 @@ impl DbRow {
 /// so HA failovers (e.g., Patroni/VIP switchover) can reconnect transparently.
 struct PgInner {
     client: Client,
-    in_transaction: bool,
+    tx_depth: usize,
     last_reconnect_at: Option<Instant>,
 }
 
@@ -506,7 +506,7 @@ impl PgConnection {
             password,
             inner: std::sync::Mutex::new(PgInner {
                 client,
-                in_transaction: false,
+                tx_depth: 0,
                 last_reconnect_at: None,
             }),
         })
@@ -519,8 +519,15 @@ impl PgConnection {
     pub fn is_in_transaction(&self) -> bool {
         self.inner
             .lock()
-            .map(|g| g.in_transaction)
+            .map(|g| g.tx_depth > 0)
             .unwrap_or(false)
+    }
+
+    pub fn tx_depth(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.tx_depth)
+            .unwrap_or(0)
     }
 
     pub fn last_reconnect_at(&self) -> Option<Instant> {
@@ -539,7 +546,7 @@ impl PgConnection {
                 Ok(client) => {
                     if let Ok(mut g) = self.inner.lock() {
                         g.client = client;
-                        g.in_transaction = false;
+                        g.tx_depth = 0;
                         g.last_reconnect_at = Some(Instant::now());
                     }
                     return Ok(());
@@ -713,23 +720,52 @@ impl<'a> DbStatement<'a> {
 /// Derefs to `DbConn`; rolls back automatically on drop unless `commit()` is called.
 pub struct DbTransaction<'a> {
     conn: &'a DbConn,
+    savepoint: Option<String>,
     committed: bool,
 }
 
 impl<'a> DbTransaction<'a> {
     pub fn commit(mut self) -> Result<()> {
-        self.conn.execute_batch("COMMIT")?;
-        if let DbConn::Postgres(pg) = self.conn {
-            pg.lock_inner().in_transaction = false;
+        match self.conn {
+            DbConn::Sqlite(_) => {
+                self.conn.execute_batch("COMMIT")?;
+            }
+            DbConn::Postgres(pg) => {
+                let mut g = pg.lock_inner();
+                if g.tx_depth <= 1 {
+                    g.client
+                        .batch_execute("COMMIT")
+                        .map_err(|e| LedgerError::Postgres(format!("COMMIT failed: {}", format_pg_error(&e))))?;
+                    g.tx_depth = 0;
+                } else {
+                    let sp = self.savepoint.as_deref().unwrap_or("_mw_tx");
+                    g.client
+                        .batch_execute(&format!("RELEASE SAVEPOINT {sp};"))
+                        .map_err(|e| LedgerError::Postgres(format!("RELEASE SAVEPOINT failed: {}", format_pg_error(&e))))?;
+                    g.tx_depth -= 1;
+                }
+            }
         }
         self.committed = true;
         Ok(())
     }
 
     pub fn rollback(mut self) -> Result<()> {
-        let _ = self.conn.execute_batch("ROLLBACK");
-        if let DbConn::Postgres(pg) = self.conn {
-            pg.lock_inner().in_transaction = false;
+        match self.conn {
+            DbConn::Sqlite(_) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            DbConn::Postgres(pg) => {
+                let mut g = pg.lock_inner();
+                if g.tx_depth <= 1 {
+                    let _ = g.client.batch_execute("ROLLBACK");
+                    g.tx_depth = 0;
+                } else {
+                    let sp = self.savepoint.as_deref().unwrap_or("_mw_tx");
+                    let _ = g.client.batch_execute(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                    g.tx_depth -= 1;
+                }
+            }
         }
         self.committed = true;
         Ok(())
@@ -746,9 +782,21 @@ impl<'a> std::ops::Deref for DbTransaction<'a> {
 impl<'a> Drop for DbTransaction<'a> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            if let DbConn::Postgres(pg) = self.conn {
-                pg.lock_inner().in_transaction = false;
+            match self.conn {
+                DbConn::Sqlite(_) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                DbConn::Postgres(pg) => {
+                    let mut g = pg.lock_inner();
+                    if g.tx_depth <= 1 {
+                        let _ = g.client.batch_execute("ROLLBACK");
+                        g.tx_depth = 0;
+                    } else {
+                        let sp = self.savepoint.as_deref().unwrap_or("_mw_tx");
+                        let _ = g.client.batch_execute(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                        g.tx_depth -= 1;
+                    }
+                }
             }
         }
     }
@@ -756,12 +804,32 @@ impl<'a> Drop for DbTransaction<'a> {
 
 impl DbConn {
     pub fn unchecked_transaction(&self) -> Result<DbTransaction<'_>> {
-        self.execute_batch("BEGIN")?;
-        if let DbConn::Postgres(pg) = self {
-            pg.lock_inner().in_transaction = true;
-        }
+        let savepoint = match self {
+            Self::Sqlite(_) => {
+                self.execute_batch("BEGIN")?;
+                None
+            }
+            Self::Postgres(pg) => {
+                let mut g = pg.lock_inner();
+                if g.tx_depth == 0 {
+                    g.client
+                        .batch_execute("BEGIN")
+                        .map_err(|e| LedgerError::Postgres(format!("BEGIN failed: {}", format_pg_error(&e))))?;
+                    g.tx_depth = 1;
+                    None
+                } else {
+                    let sp = format!("_mw_tx_{}", g.tx_depth);
+                    g.client
+                        .batch_execute(&format!("SAVEPOINT {sp};"))
+                        .map_err(|e| LedgerError::Postgres(format!("SAVEPOINT failed: {}", format_pg_error(&e))))?;
+                    g.tx_depth += 1;
+                    Some(sp)
+                }
+            }
+        };
         Ok(DbTransaction {
             conn: self,
+            savepoint,
             committed: false,
         })
     }
@@ -817,7 +885,7 @@ impl DbConn {
                 let pg_sql = translate_sql_to_pg(sql);
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
-                    let in_tx = g.in_transaction;
+                    let in_tx = g.tx_depth > 0;
                     let r = exec_pg_params(&mut g.client, &pg_sql, params);
                     (r, in_tx)
                 };
@@ -825,7 +893,7 @@ impl DbConn {
                     Ok(n) => Ok(n),
                     Err(e) if is_retryable_pg_error(&e) => {
                         if in_tx {
-                            pg.lock_inner().in_transaction = false;
+                            pg.lock_inner().tx_depth = 0;
                             let _ = pg.reconnect_with_backoff();
                             return Err(LedgerError::Postgres(
                                 "Connection lost during active transaction (failover detected). Reconnected; please retry.".to_string(),
@@ -855,7 +923,7 @@ impl DbConn {
                 }
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
-                    let in_tx = g.in_transaction;
+                    let in_tx = g.tx_depth > 0;
                     let r = g.client.batch_execute(sql);
                     (r, in_tx)
                 };
@@ -921,7 +989,7 @@ impl DbConn {
                 let pg_sql = translate_sql_to_pg(sql);
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
-                    let in_tx = g.in_transaction;
+                    let in_tx = g.tx_depth > 0;
                     let r = query_pg_params(&mut g.client, &pg_sql, params);
                     (r, in_tx)
                 };
@@ -929,7 +997,7 @@ impl DbConn {
                     Ok(r) => r,
                     Err(e) if is_retryable_pg_error(&e) => {
                         if in_tx {
-                            pg.lock_inner().in_transaction = false;
+                            pg.lock_inner().tx_depth = 0;
                             let _ = pg.reconnect_with_backoff();
                             return Err(LedgerError::Postgres(
                                 "Connection lost during active transaction (failover detected). Reconnected; please retry.".to_string(),
@@ -951,6 +1019,90 @@ impl DbConn {
         }
     }
 
+    pub fn with_savepoint<T, F>(&self, name: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(&DbConn) -> Result<T>,
+    {
+        match self {
+            Self::Sqlite(_) => {
+                self.execute_batch(&format!("SAVEPOINT {name};"))?;
+                match f(self) {
+                    Ok(val) => {
+                        self.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+                        Ok(val)
+                    }
+                    Err(e) => {
+                        let _ = self.execute_batch(&format!(
+                            "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                        ));
+                        Err(e)
+                    }
+                }
+            }
+            Self::Postgres(pg) => {
+                let is_outer = {
+                    let mut g = pg.lock_inner();
+                    if g.tx_depth == 0 {
+                        g.client.batch_execute("BEGIN").map_err(|e| {
+                            LedgerError::Postgres(format!("BEGIN failed: {}", format_pg_error(&e)))
+                        })?;
+                        g.tx_depth = 1;
+                        true
+                    } else {
+                        g.client
+                            .batch_execute(&format!("SAVEPOINT {name};"))
+                            .map_err(|e| {
+                                LedgerError::Postgres(format!(
+                                    "SAVEPOINT {name} failed: {}",
+                                    format_pg_error(&e)
+                                ))
+                            })?;
+                        g.tx_depth += 1;
+                        false
+                    }
+                };
+                match f(self) {
+                    Ok(val) => {
+                        let mut g = pg.lock_inner();
+                        if is_outer || g.tx_depth <= 1 {
+                            g.client.batch_execute("COMMIT").map_err(|e| {
+                                LedgerError::Postgres(format!(
+                                    "COMMIT failed: {}",
+                                    format_pg_error(&e)
+                                ))
+                            })?;
+                            g.tx_depth = 0;
+                        } else {
+                            g.client
+                                .batch_execute(&format!("RELEASE SAVEPOINT {name};"))
+                                .map_err(|e| {
+                                    LedgerError::Postgres(format!(
+                                        "RELEASE SAVEPOINT {name} failed: {}",
+                                        format_pg_error(&e)
+                                    ))
+                                })?;
+                            g.tx_depth -= 1;
+                        }
+                        Ok(val)
+                    }
+                    Err(e) => {
+                        let mut g = pg.lock_inner();
+                        if is_outer || g.tx_depth <= 1 {
+                            let _ = g.client.batch_execute("ROLLBACK");
+                            g.tx_depth = 0;
+                        } else {
+                            let _ = g.client.batch_execute(&format!(
+                                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                            ));
+                            g.tx_depth -= 1;
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
     pub fn transaction<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&DbConn) -> Result<T>,
@@ -958,42 +1110,18 @@ impl DbConn {
         match self {
             Self::Sqlite(_) => {
                 self.execute_batch("BEGIN")?;
-            }
-            Self::Postgres(pg) => {
-                let mut g = pg.lock_inner();
-                g.client
-                    .batch_execute("BEGIN")
-                    .map_err(|e| LedgerError::Postgres(format!("BEGIN failed: {}", format_pg_error(&e))))?;
-                g.in_transaction = true;
-            }
-        }
-        match f(self) {
-            Ok(val) => {
-                match self {
-                    Self::Sqlite(_) => self.execute_batch("COMMIT")?,
-                    Self::Postgres(pg) => {
-                        let mut g = pg.lock_inner();
-                        g.client
-                            .batch_execute("COMMIT")
-                            .map_err(|e| LedgerError::Postgres(format!("COMMIT failed: {}", format_pg_error(&e))))?;
-                        g.in_transaction = false;
+                match f(self) {
+                    Ok(val) => {
+                        self.execute_batch("COMMIT")?;
+                        Ok(val)
                     }
-                }
-                Ok(val)
-            }
-            Err(e) => {
-                match self {
-                    Self::Sqlite(_) => {
+                    Err(e) => {
                         let _ = self.execute_batch("ROLLBACK");
-                    }
-                    Self::Postgres(pg) => {
-                        let mut g = pg.lock_inner();
-                        let _ = g.client.batch_execute("ROLLBACK");
-                        g.in_transaction = false;
+                        Err(e)
                     }
                 }
-                Err(e)
             }
+            Self::Postgres(_) => self.with_savepoint("_mw_tx", f),
         }
     }
 

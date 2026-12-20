@@ -2324,17 +2324,7 @@ impl Database {
     }
 
     fn with_savepoint<T>(&self, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
-        match f() {
-            Ok(v) => {
-                self.conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"));
-                Err(e)
-            }
-        }
+        self.conn.with_savepoint(name, |_| f())
     }
 
     pub fn insert_transaction_with_review(&self, tx_in: &Transaction, needs_review: bool) -> Result<()> {
@@ -10596,9 +10586,8 @@ impl Database {
             by_tx.entry(row.tx_id.clone()).or_default().push(row);
         }
 
-        self.conn.execute_batch("SAVEPOINT mw_repair_splits;")?;
-        let mut repaired = 0usize;
-        let run_res: Result<()> = (|| {
+        self.with_savepoint("mw_repair_splits", || {
+            let mut repaired = 0usize;
             for (_tx_id, pair) in by_tx {
                 if pair.len() != 2 {
                     continue;
@@ -10635,34 +10624,12 @@ impl Database {
                 )?;
                 repaired += 1;
             }
-            Ok(())
-        })();
-
-        match run_res {
-            Ok(()) => {
-                let _ = self.conn.execute_batch("RELEASE SAVEPOINT mw_repair_splits;");
-                Ok(repaired)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT mw_repair_splits; RELEASE SAVEPOINT mw_repair_splits;");
-                Err(e)
-            }
-        }
+            Ok(repaired)
+        })
     }
 
     pub fn record_investment_trade(&self, req: &InvestmentTradeRequest) -> Result<InvestmentTradeResult> {
-        self.conn.execute_batch("SAVEPOINT mw_trade;")?;
-        let res = self.record_investment_trade_inner(req);
-        match res {
-            Ok(val) => {
-                let _ = self.conn.execute_batch("RELEASE SAVEPOINT mw_trade;");
-                Ok(val)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT mw_trade; RELEASE SAVEPOINT mw_trade;");
-                Err(e)
-            }
-        }
+        self.with_savepoint("mw_trade", || self.record_investment_trade_inner(req))
     }
 
     fn record_investment_trade_inner(&self, req: &InvestmentTradeRequest) -> Result<InvestmentTradeResult> {

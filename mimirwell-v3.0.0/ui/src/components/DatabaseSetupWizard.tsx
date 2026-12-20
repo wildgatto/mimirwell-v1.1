@@ -96,238 +96,351 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
     }
   };
 
+  const stepPillStyle = (active: boolean): React.CSSProperties => ({
+    padding: '5px 10px',
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: active ? 600 : 500,
+    background: active ? 'var(--emerald-soft)' : 'var(--surface-2)',
+    color: active ? 'var(--badge-strong-text)' : 'var(--muted)',
+    border: `1px solid ${active ? 'var(--emerald)' : 'var(--border)'}`,
+    whiteSpace: 'nowrap',
+  });
+
+  const engineCardStyle = (selected: boolean): React.CSSProperties => ({
+    flex: 1,
+    padding: '12px 14px',
+    borderRadius: 8,
+    border: `1px solid ${selected ? 'var(--emerald)' : 'var(--border-strong)'}`,
+    background: selected ? 'var(--emerald-soft)' : 'var(--surface-2)',
+    color: 'var(--text)',
+    textAlign: 'left',
+    cursor: 'pointer',
+    transition: 'border-color 0.15s, background 0.15s',
+  });
+
+  const fieldLabelStyle: React.CSSProperties = {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 5,
+    fontSize: 12,
+    color: 'var(--muted)',
+    width: '100%',
+  };
+
+  const inputStyle: React.CSSProperties = {
+    width: '100%',
+    boxSizing: 'border-box',
+    padding: '8px 10px',
+    borderRadius: 6,
+    border: '1px solid var(--input-border)',
+    background: 'var(--input-bg)',
+    color: 'var(--text)',
+    fontSize: 13,
+  };
+
   return (
-    <div className="rounded-xl border border-slate-700/80 bg-slate-900/95 p-6 text-slate-100 max-w-2xl mx-auto shadow-xl">
-      <div className="flex items-center gap-2.5 mb-4">
-        <span className="text-emerald-400 font-semibold text-sm">[DB]</span>
-        <h2 className="text-lg font-semibold">Database Setup Wizard</h2>
-      </div>
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1200,
+        background: 'var(--backdrop)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 20,
+      }}
+      onClick={onCancel}
+    >
+      <div
+        className="card"
+        style={{
+          width: 'min(520px, 94vw)',
+          maxHeight: '90vh',
+          overflowY: 'auto',
+          padding: 24,
+          background: 'var(--surface)',
+          border: '1px solid var(--border-strong)',
+          borderRadius: 12,
+          boxShadow: 'var(--shadow-modal)',
+          color: 'var(--text)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="row" style={{ gap: 10, marginBottom: 16, alignItems: 'center' }}>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              padding: '3px 7px',
+              borderRadius: 5,
+              background: 'var(--emerald-soft)',
+              color: 'var(--badge-strong-text)',
+              border: '1px solid var(--emerald)',
+            }}
+          >
+            DB
+          </span>
+          <h2 style={{ margin: 0, fontSize: 18, color: 'var(--text-strong)' }}>Database Setup Wizard</h2>
+        </div>
 
-      <div className="flex gap-2 mb-6 text-xs">
-        <span className={`px-2.5 py-1 rounded ${step === 1 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-400'}`}>
-          1. Choose Engine
-        </span>
-        <span className={`px-2.5 py-1 rounded ${step === 2 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-400'}`}>
-          2. Test Connection
-        </span>
-        <span className={`px-2.5 py-1 rounded ${step === 3 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-400'}`}>
-          3. Ready
-        </span>
-      </div>
+        <div className="row" style={{ gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
+          <span style={stepPillStyle(step === 1)}>1. Choose Engine</span>
+          <span style={stepPillStyle(step === 2)}>2. Test Connection</span>
+          <span style={stepPillStyle(step === 3)}>3. Ready</span>
+        </div>
 
-      {step === 1 && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
-            <button
-              type="button"
-              onClick={() => setEngine('sqlite')}
-              className={`p-3 rounded-lg border text-left transition ${
-                engine === 'sqlite'
-                  ? 'border-emerald-500 bg-emerald-500/10'
-                  : 'border-slate-700 bg-slate-800/50 hover:border-slate-600'
-              }`}
-            >
-              <div className="font-medium text-sm">Local SQLite</div>
-              <div className="text-xs text-slate-400 mt-1">Default, single-file, 100% offline.</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => setEngine('postgres')}
-              className={`p-3 rounded-lg border text-left transition ${
-                engine === 'postgres'
-                  ? 'border-emerald-500 bg-emerald-500/10'
-                  : 'border-slate-700 bg-slate-800/50 hover:border-slate-600'
-              }`}
-            >
-              <div className="font-medium text-sm">Hosted PostgreSQL</div>
-              <div className="text-xs text-slate-400 mt-1">Multi-machine LAN or Cloud with TLS.</div>
-            </button>
-          </div>
-
-          {engine === 'sqlite' ? (
-            <div className="space-y-2">
-              <label className="block text-xs text-slate-300">Custom Database Path (optional)</label>
-              <input
-                type="text"
-                value={sqlitePath}
-                onChange={(e) => setSqlitePath(e.target.value)}
-                placeholder="Leave blank for default app-data path"
-                className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-sm"
-              />
-              {hasRiskySqlitePath && (
-                <div className="flex items-start gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5">
-                  <span className="font-bold shrink-0">!</span>
-                  <span>This path looks like a network share or cloud-sync folder. SQLite WAL files can corrupt on shared filesystems.</span>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Host / VIP</label>
-                <input
-                  type="text"
-                  value={host}
-                  onChange={(e) => setHost(e.target.value)}
-                  placeholder="db.example.invalid"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Port</label>
-                <input
-                  type="number"
-                  value={port}
-                  onChange={(e) => setPort(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Database</label>
-                <input
-                  type="text"
-                  value={database}
-                  onChange={(e) => setDatabase(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Username</label>
-                <input
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Password (not saved to config)</label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">TLS Mode</label>
-                <select
-                  value={tlsMode}
-                  onChange={(e) => setTlsMode(e.target.value as TlsMode)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                >
-                  <option value="verify-full">verify-full (Recommended)</option>
-                  <option value="verify-ca">verify-ca</option>
-                  <option value="require">require</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Custom CA Cert Path (optional)</label>
-                <input
-                  type="text"
-                  value={caCertPath}
-                  onChange={(e) => setCaCertPath(e.target.value)}
-                  placeholder="/etc/ssl/certs/ca.pem"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Connect Timeout (sec)</label>
-                <input
-                  type="number"
-                  value={timeoutSecs}
-                  onChange={(e) => setTimeoutSecs(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700"
-                />
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
-              {error}
-            </div>
-          )}
-
-          <div className="flex justify-end gap-2 pt-2">
-            {onCancel && (
+        {step === 1 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <button
                 type="button"
-                onClick={onCancel}
-                className="px-3 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800"
+                onClick={() => setEngine('sqlite')}
+                style={engineCardStyle(engine === 'sqlite')}
               >
-                Cancel
+                <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-strong)' }}>Local SQLite</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>Default, single-file, 100% offline.</div>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => (engine === 'sqlite' ? saveAndConnect() : setStep(2))}
-              disabled={saving || (engine === 'postgres' && !host.trim())}
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
-            >
-              {engine === 'sqlite' ? (saving ? 'Saving...' : 'Save & Continue') : 'Next: Test Connection'}
-            </button>
-          </div>
-        </div>
-      )}
+              <button
+                type="button"
+                onClick={() => setEngine('postgres')}
+                style={engineCardStyle(engine === 'postgres')}
+              >
+                <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-strong)' }}>Hosted PostgreSQL</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>Multi-machine LAN or Cloud with TLS.</div>
+              </button>
+            </div>
 
-      {step === 2 && engine === 'postgres' && (
-        <div className="space-y-4">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={runTest}
-              disabled={testing}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-medium text-white"
-            >
-              {testing ? 'Testing...' : 'Test Connection'}
-            </button>
-          </div>
-
-          {report && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs space-y-1">
-              <div className="font-medium text-emerald-300 flex items-center gap-1.5">
-                <span>✓</span> Connection verified ({report.latency_ms} ms)
+            {engine === 'sqlite' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <label style={fieldLabelStyle}>
+                  Custom Database Path (optional)
+                  <input
+                    type="text"
+                    value={sqlitePath}
+                    onChange={(e) => setSqlitePath(e.target.value)}
+                    placeholder="Leave blank for default app-data path"
+                    style={inputStyle}
+                  />
+                </label>
+                {hasRiskySqlitePath && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                      fontSize: 12,
+                      color: 'var(--badge-warn-text)',
+                      background: 'var(--amber-soft)',
+                      border: '1px solid var(--amber)',
+                      borderRadius: 8,
+                      padding: '8px 10px',
+                    }}
+                  >
+                    <span style={{ fontWeight: 700, flexShrink: 0 }}>!</span>
+                    <span>This path looks like a network share or cloud-sync folder. SQLite WAL files can corrupt on shared filesystems.</span>
+                  </div>
+                )}
               </div>
-              <div>Server: {report.server_version}</div>
-              <div>Encoding: {report.encoding} {report.encoding !== 'UTF8' && <span className="text-amber-300">(Warning: UTF8 recommended)</span>}</div>
-              <div>TLS Active: {report.tls_active ? 'Yes' : 'No'}</div>
-              <div>Temp Table Write Check: {report.can_create_temp_table ? 'Passed' : 'Failed'}</div>
-            </div>
-          )}
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <label style={fieldLabelStyle}>
+                  Host / VIP
+                  <input
+                    type="text"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                    placeholder="db.example.invalid"
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  Port
+                  <input
+                    type="number"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  Database
+                  <input
+                    type="text"
+                    value={database}
+                    onChange={(e) => setDatabase(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  Username
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  Password (not saved to config)
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  TLS Mode
+                  <select
+                    value={tlsMode}
+                    onChange={(e) => setTlsMode(e.target.value as TlsMode)}
+                    style={inputStyle}
+                  >
+                    <option value="verify-full">verify-full (Recommended)</option>
+                    <option value="verify-ca">verify-ca</option>
+                    <option value="require">require</option>
+                  </select>
+                </label>
+                <label style={fieldLabelStyle}>
+                  Custom CA Cert Path (optional)
+                  <input
+                    type="text"
+                    value={caCertPath}
+                    onChange={(e) => setCaCertPath(e.target.value)}
+                    placeholder="/etc/ssl/certs/ca.pem"
+                    style={inputStyle}
+                  />
+                </label>
+                <label style={fieldLabelStyle}>
+                  Connect Timeout (sec)
+                  <input
+                    type="number"
+                    value={timeoutSecs}
+                    onChange={(e) => setTimeoutSecs(e.target.value)}
+                    style={inputStyle}
+                  />
+                </label>
+              </div>
+            )}
 
-          {error && (
-            <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
-              {error}
-            </div>
-          )}
+            {error && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--danger-text)',
+                  background: 'var(--crimson-soft)',
+                  border: '1px solid var(--crimson)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                }}
+              >
+                {error}
+              </div>
+            )}
 
-          <div className="flex justify-between pt-2">
-            <button
-              type="button"
-              onClick={() => setStep(1)}
-              className="px-3 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800"
-            >
-              Back
-            </button>
-            <button
-              type="button"
-              onClick={saveAndConnect}
-              disabled={saving}
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white"
-            >
-              {saving ? 'Connecting...' : 'Save & Initialize Vault'}
-            </button>
+            <div className="row" style={{ justifyContent: 'flex-end', gap: 8, paddingTop: 6 }}>
+              {onCancel && (
+                <button type="button" onClick={onCancel} className="btn">
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => (engine === 'sqlite' ? saveAndConnect() : setStep(2))}
+                disabled={saving || (engine === 'postgres' && !host.trim())}
+                className="btn btn-primary"
+              >
+                {engine === 'sqlite' ? (saving ? 'Saving...' : 'Save & Continue') : 'Next: Test Connection'}
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {step === 3 && (
-        <div className="text-sm text-emerald-300 flex items-center gap-2 py-4">
-          <span>✓</span>
-          Database backend configured and ready.
-        </div>
-      )}
+        {step === 2 && engine === 'postgres' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                onClick={runTest}
+                disabled={testing}
+                className="btn"
+                style={{
+                  borderColor: 'var(--sky)',
+                  background: 'var(--sky-soft)',
+                  color: 'var(--badge-buy-text)',
+                }}
+              >
+                {testing ? 'Testing...' : 'Test Connection'}
+              </button>
+            </div>
+
+            {report && (
+              <div
+                style={{
+                  borderRadius: 8,
+                  border: '1px solid var(--emerald)',
+                  background: 'var(--emerald-soft)',
+                  padding: 12,
+                  fontSize: 12.5,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ fontWeight: 600, color: 'var(--badge-strong-text)' }}>
+                  ✓ Connection verified ({report.latency_ms} ms)
+                </div>
+                <div>Server: {report.server_version}</div>
+                <div>
+                  Encoding: {report.encoding}{' '}
+                  {report.encoding !== 'UTF8' && (
+                    <span style={{ color: 'var(--badge-warn-text)' }}>(Warning: UTF8 recommended)</span>
+                  )}
+                </div>
+                <div>TLS Active: {report.tls_active ? 'Yes' : 'No'}</div>
+                <div>Temp Table Write Check: {report.can_create_temp_table ? 'Passed' : 'Failed'}</div>
+              </div>
+            )}
+
+            {error && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--danger-text)',
+                  background: 'var(--crimson-soft)',
+                  border: '1px solid var(--crimson)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                }}
+              >
+                {error}
+              </div>
+            )}
+
+            <div className="row" style={{ justifyContent: 'space-between', paddingTop: 6 }}>
+              <button type="button" onClick={() => setStep(1)} className="btn">
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={saveAndConnect}
+                disabled={saving}
+                className="btn btn-primary"
+              >
+                {saving ? 'Connecting...' : 'Save & Initialize Vault'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div style={{ fontSize: 14, color: 'var(--badge-strong-text)', padding: '16px 0' }}>
+            ✓ Database backend configured and ready.
+          </div>
+        )}
+      </div>
     </div>
   );
 };
