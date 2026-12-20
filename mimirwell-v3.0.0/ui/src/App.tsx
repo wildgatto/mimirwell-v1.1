@@ -84,11 +84,14 @@ export default function App() {
   const [themeStudioOpen, setThemeStudioOpen] = useState(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
   const [dbWizardOpen, setDbWizardOpen] = useState(false);
+  const lastReconnectCountRef = useRef<number>(0);
+  const lastFocusRefreshAtRef = useRef<number>(0);
 
   useEffect(() => {
     getBackendStatus()
       .then((status) => {
         setBackendStatus(status);
+        lastReconnectCountRef.current = status.reconnect_count ?? 0;
         if (
           status.is_first_run ||
           (status.engine === 'postgres' && (!status.connected || status.needs_reconnect))
@@ -208,6 +211,42 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('mimirwell_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
   }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (backendStatus?.engine !== 'postgres') return;
+    const anyModalOpen = dbWizardOpen || themeStudioOpen || cmdPaletteOpen || showAccountOrganizer;
+    if (anyModalOpen) return;
+
+    const handleFocusRefresh = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusRefreshAtRef.current < 15_000) return;
+      lastFocusRefreshAtRef.current = now;
+
+      getBackendStatus()
+        .then((status) => {
+          setBackendStatus(status);
+          const nextCount = status.reconnect_count ?? 0;
+          if (nextCount > lastReconnectCountRef.current) {
+            lastReconnectCountRef.current = nextCount;
+            notify('Database connection recovered — view refreshed.');
+          }
+          if (status.engine === 'postgres' && status.connected && !status.needs_reconnect) {
+            void refreshAll();
+          }
+        })
+        .catch(() => {
+          // Ignore transient focus-check errors.
+        });
+    };
+
+    window.addEventListener('focus', handleFocusRefresh);
+    document.addEventListener('visibilitychange', handleFocusRefresh);
+    return () => {
+      window.removeEventListener('focus', handleFocusRefresh);
+      document.removeEventListener('visibilitychange', handleFocusRefresh);
+    };
+  }, [backendStatus?.engine, dbWizardOpen, themeStudioOpen, cmdPaletteOpen, showAccountOrganizer]);
 
   useEffect(() => {
     setPrivacyModeEnabled(privacyMode);

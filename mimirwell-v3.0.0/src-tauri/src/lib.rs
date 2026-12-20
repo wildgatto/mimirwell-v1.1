@@ -4246,9 +4246,13 @@ fn get_backend_status(state: State<'_, AppState>) -> AppResult<mimirwell_core::b
     let path = mimirwell_core::backend::default_backend_config_path();
     let cfg = mimirwell_core::backend::load_backend_config(&path)?;
     let needs_reconnect = state.backend_needs_reconnect.load(Ordering::SeqCst);
-    let connected = !needs_reconnect && state.db.lock().is_ok();
+    let (connected, reconnect_count) = match state.db.lock() {
+        Ok(db_guard) => (!needs_reconnect, db_guard.reconnect_count()),
+        Err(_) => (false, 0),
+    };
     let mut status = mimirwell_core::backend::build_backend_status(&cfg, connected);
     status.needs_reconnect = needs_reconnect;
+    status.reconnect_count = reconnect_count;
     Ok(status)
 }
 

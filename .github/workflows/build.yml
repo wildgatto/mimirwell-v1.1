@@ -18,6 +18,21 @@ jobs:
 
     runs-on: ${{ matrix.os }}
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mimirwell
+          POSTGRES_USER: mimirwell_app
+          POSTGRES_PASSWORD: mimirwell_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mimirwell_app -d mimirwell"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +60,13 @@ jobs:
           npm --prefix ui install
           npm --prefix ui test
           npm --prefix ui run build
+
+      - name: Run PostgreSQL 16 integration tests
+        if: matrix.platform == 'linux'
+        working-directory: mimirwell-v3.0.0
+        env:
+          MIMIRWELL_TEST_PG_URL: "postgresql://mimirwell_app:mimirwell_ci_test@127.0.0.1:5432/mimirwell?sslmode=disable"
+        run: cargo test -p mimirwell-core -- --ignored --nocapture --test-threads=1
 
       - name: Build CLI release binary
         working-directory: mimirwell-v3.0.0

@@ -98,3 +98,9 @@ Supported managed cloud targets include **AWS RDS / Aurora** (Postgres & MySQL),
 - [ ] Automated backups (and PITR/WAL archiving where supported) are configured and test-restored.
 - [ ] All other MimirWell desktop instances are closed before starting a migration.
 - [ ] A manual backup copy of your source database has been saved outside the active data directory.
+
+## 6. macOS Sequoia Local Network Note
+
+When connecting to a LAN-hosted PostgreSQL instance from macOS Sequoia (macOS 15+):
+- **Usage Description (`src-tauri/Info.plist`):** Ensure `src-tauri/Info.plist` includes `NSLocalNetworkUsageDescription` explaining why MimirWell accesses your local network to reach your hosted database.
+- **Stable Code Signing (`APPLE_SIGNING_IDENTITY`):** Sign self-built `.app` bundles with a local Code Signing certificate via `APPLE_SIGNING_IDENTITY` so macOS Sequoia preserves both **Local Network** and **Keychain** (`keyring` v3) permissions across rebuilds instead of re-prompting or blocking connections.

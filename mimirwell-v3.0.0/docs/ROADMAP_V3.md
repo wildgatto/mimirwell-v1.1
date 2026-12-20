@@ -36,17 +36,17 @@ Core v3.x deliverables:
 - Add `docs/ROADMAP_V3.md` and `docs/HOSTED_DB_PREREQS.md` covering multi-engine LAN and Cloud prerequisites.
 - Define the extensible `BackendConfig` enum (`Sqlite`, `Postgres`, plus reserved variants for `MySql`, `LibSql`, `CockroachDb`, `SqlServer`).
 
-### Phase 1 — Database Abstraction & PostgreSQL Core (`v3.0.0`)
-- Introduce a backend-neutral storage layer / `DbBackend` trait in `mimirwell-core` (keeping local SQLite as default).
-- Translate SQLite-specific DDL/DML for multi-dialect compatibility:
-  - Parameter binding (`?` vs. `$1` vs. `@P1` handled via `sqlx`/`sea-query`).
-  - Identity keys (`AUTOINCREMENT` vs. `BIGSERIAL`/`GENERATED ALWAYS AS IDENTITY` vs. `AUTO_INCREMENT`).
-  - Upserts (`ON CONFLICT DO UPDATE` vs. `ON DUPLICATE KEY UPDATE`).
-  - Strict types & date/time functions (avoid SQLite dynamic-typing assumptions; normalize UTC ISO-8601 / native timestamps).
-  - Replace SQLite `PRAGMA` calls with per-backend session initialization.
-- Ship versioned schema migrations for SQLite and PostgreSQL 16+ with dual-backend CI integration tests.
+### Phase 1 — Database Abstraction & PostgreSQL Core (`v3.0.0`) (Done)
+- **Shipped Architecture:** Synchronous `DbConn` (`rusqlite` + `postgres` + `postgres-native-tls`) + `keyring` v3 OS keychain credential storage + portable PostgreSQL backup/restore (keeping local SQLite as default).
+- Translated SQLite-specific DDL/DML for PostgreSQL compatibility:
+  - Parameter binding (`?` vs. `$1`).
+  - Identity keys (`AUTOINCREMENT` vs. `BIGSERIAL`/`GENERATED ALWAYS AS IDENTITY`).
+  - Upserts (`ON CONFLICT DO UPDATE`).
+  - Strict types & date/time normalization.
+  - Per-backend session initialization replacing SQLite `PRAGMA` calls.
+- Shipped versioned schema migrations for SQLite and PostgreSQL 16+ with dual-backend CI integration tests.
 
-### Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`)
+### Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`) (Done)
 - Build a **Setup Wizard** shown on first launch (or when switching vaults/profiles):
   1. **Choose Storage Engine:**
      - **Local Database (SQLite):** Default app-data path or custom local directory (warn if path is on SMB/NFS or cloud-sync folder).
@@ -55,7 +55,7 @@ Core v3.x deliverables:
   3. **Bootstrap / Attach:** Initialize schema + vault passphrase on an empty DB, or attach to an existing MimirWell vault after validating schema version compatibility.
 - Add a **Connection Status Bar** in the UI showing active engine, host, TLS state, and reconnect status during HA failovers.
 
-### Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`)
+### Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`) (Done)
 Provide both a guided UI wizard (Settings -> Database -> Migrate Backend) and `mimirwell-cli migrate-db`:
 
 1. **Pre-Flight & Safety Checks:**
@@ -73,10 +73,10 @@ Provide both a guided UI wizard (Settings -> Database -> Migrate Backend) and `m
    - Verify double-entry accounting invariants (zero-sum transaction splits, matching account balances, matching holding share totals).
    - Switch active `BackendConfig` only after all checks pass; on failure, keep the original backend active and untouched.
 
-### Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`)
-- Handle HA failovers cleanly (detect broken/read-only connections after Patroni/VIP or ProxySQL switchover, reconnect pool with backoff, and show a non-destructive retry toast).
-- Add lightweight optimistic concurrency checks (or refresh-on-focus) so multiple open desktop clients stay consistent.
-- Verify clean builds on Linux (`.deb`, `.rpm`, `.AppImage`, `pacman`) and macOS (`.app`, `.dmg` via MacPorts or `rustup`), and extend `.github/workflows/build.yml` with multi-DB service containers.
+### Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`) (Done)
+- Handle HA failovers cleanly (detect broken/read-only connections after Patroni/VIP switchover, reconnect with bounded backoff, expose `reconnect_count` via `get_backend_status`, and show a non-destructive info toast on recovery).
+- Add throttled refresh-on-focus (`focus` / `visibilitychange`, max once every 15s when hosted PostgreSQL is active and no modal/wizard is open) so multiple open desktop clients stay consistent.
+- Extend `.github/workflows/build.yml` with a `postgres:16` service container for CI integration tests, and document macOS Sequoia Local Network / signing requirements in `docs/HOSTED_DB_PREREQS.md`.
 
 ### Phase 5 — Tier 2 & Tier 3 Hosted Backends (`v3.1.0` & `v3.2.0+`)
 - **`v3.1.0` — MariaDB / MySQL:** Add `sqlx` `mysql` backend, `InnoDB` + `utf8mb4` migrations, Galera/ProxySQL failover testing, and Setup/Migration Wizard support.

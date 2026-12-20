@@ -479,6 +479,7 @@ mod tests {
                 match k {
                     "sslmode" => {
                         tls_mode = match v {
+                            "disable" | "prefer" => crate::backend::TlsMode::Disable,
                             "require" => crate::backend::TlsMode::Require,
                             "verify-ca" => crate::backend::TlsMode::VerifyCa,
                             _ => crate::backend::TlsMode::VerifyFull,

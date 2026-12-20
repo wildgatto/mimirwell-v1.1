@@ -17,21 +17,21 @@ Detailed design, database tier matrix, and deployment prerequisites live in `mim
   - **Where:** `mimirwell-v3.0.0/`, `mimirwell-v3.0.0/docs/ROADMAP_V3.md`, `mimirwell-v3.0.0/docs/HOSTED_DB_PREREQS.md`
   - **Done:** Duplicated `mimirwell-v2.6.4/` into `mimirwell-v3.0.0/`, bumped workspace/Tauri/root pointers to `3.0.0`, and documented LAN (Proxmox HA) and Cloud prerequisites across supported SQL engines.
 
-- [ ] **Phase 1 — Storage Backend Abstraction & PostgreSQL Core (`v3.0.0`)**
-  - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/src/db.rs` (and new backend modules)
-  - **Action:** Introduce a backend-neutral `DbBackend` abstraction (evaluating `sqlx` + `sea-query` so SQLite, PostgreSQL, and future MariaDB/MySQL share a single query/migration architecture rather than duplicating raw SQL per engine). Ship SQLite (default) + PostgreSQL 16+ first with versioned migrations and dual-backend CI tests.
+- [x] **Phase 1 — Storage Backend Abstraction & PostgreSQL Core (`v3.0.0`)**
+  - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/src/db_conn.rs`, `backend.rs`, `db.rs`
+  - **Done:** Shipped synchronous `DbConn` (`rusqlite` + `postgres` + `postgres-native-tls`) + `keyring` v3 OS keychain credential storage + portable PostgreSQL backup/restore and dual-backend schema migrations.
 
-- [ ] **Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`)**
+- [x] **Phase 2 — First-Run Setup Wizard & Connection Profiles (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/src-tauri/src/lib.rs`, `mimirwell-v3.0.0/ui/src/`
-  - **Action:** Add a guided Setup Wizard letting users choose **Local SQLite** or a **Hosted Database** (PostgreSQL in `v3.0.0`, extensible to MariaDB/MySQL, libSQL/Turso, CockroachDB, and SQL Server). Include TCP/TLS (`sslmode=require` / `verify-full` + custom CA) and privilege pre-flight checks, store DB credentials in the OS keychain (never plaintext in repo/config), and add an active backend/TLS status indicator in the UI.
+  - **Done:** Shipped guided Setup Wizard letting users choose **Local SQLite** or **Hosted PostgreSQL** with TCP/TLS (`sslmode=require` / `verify-ca` / `verify-full` + custom CA) and privilege pre-flight checks, OS keychain credential storage (`keyring` v3), and active backend/TLS status indicator in the UI.
 
-- [ ] **Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`)**
-  - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `crates/mimirwell-cli/`, `ui/src/`
-  - **Action:** Implement a canonical export/import migration engine (UI wizard + `mimirwell-cli migrate-db`) so adding a new DB engine automatically enables migrating to/from every other backend (starting with `SQLite <-> PostgreSQL`, then extending to MariaDB/MySQL and libSQL). Include automatic pre-migration backups, FK-ordered transactional copy preserving `crypto_v2` blobs and `holding_tx_sync`, sequence/auto-increment reset, per-table row-count and double-entry zero-sum verification, and atomic cutover with rollback on any error.
+- [x] **Phase 3 — Any-to-Any Migration Wizard (`v3.0.0`)**
+  - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/src/migrate_db.rs`, `crates/mimirwell-cli/`, `ui/src/`
+  - **Done:** Shipped canonical migration engine (UI wizard + `mimirwell-cli migrate-db`) for `SQLite <-> PostgreSQL` with automatic pre-migration backups, FK-ordered transactional copy preserving `crypto_v2` blobs and `holding_tx_sync`, sequence reset, per-table row-count and double-entry zero-sum verification, and atomic cutover.
 
-- [ ] **Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`)**
+- [x] **Phase 4 — Multi-Machine Resilience & Cross-Platform Packaging (`v3.0.0`)**
   - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `src-tauri/`, `.github/workflows/build.yml`
-  - **Action:** Handle HA failovers cleanly (pool reconnect + retry toast on Patroni/VIP or Galera/ProxySQL switchover), add refresh-on-focus / optimistic concurrency checks for multiple open desktops, and verify macOS (`.app`/`.dmg` via MacPorts/`rustup`) alongside Linux bundles.
+  - **Done:** Exposed `reconnect_count` on `PgConnection`/`BackendStatus`, added throttled focus/`visibilitychange` refresh and HA reconnect toast in `ui/src/App.tsx`, added PostgreSQL 16 CI integration tests in `.github/workflows/build.yml`, and documented macOS Sequoia Local Network / signing requirements.
 
 - [ ] **Phase 5 — Additional Hosted Backends (`v3.1.0` & `v3.2.0+`)**
   - **Where:** `mimirwell-v3.0.0/crates/mimirwell-core/`, `ui/src/`, `.github/workflows/build.yml`

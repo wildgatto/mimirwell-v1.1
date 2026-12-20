@@ -78,6 +78,10 @@ impl Database {
         self.conn.is_postgres()
     }
 
+    pub fn reconnect_count(&self) -> u64 {
+        self.conn.reconnect_count()
+    }
+
     /// Consumes this `Database` into a unified `DbConn` (`Postgres` or `Sqlite`).
     pub fn into_db_conn(self) -> crate::db_conn::DbConn {
         self.conn
@@ -12887,6 +12891,7 @@ mod v128_tests {
                 if let Some((k, v)) = pair.split_once('=') {
                     if k.eq_ignore_ascii_case("sslmode") {
                         tls_mode = match v.to_ascii_lowercase().as_str() {
+                            "disable" | "prefer" => TlsMode::Disable,
                             "verify-full" => TlsMode::VerifyFull,
                             "verify-ca" => TlsMode::VerifyCa,
                             _ => TlsMode::Require,

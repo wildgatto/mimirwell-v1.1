@@ -490,6 +490,7 @@ struct PgInner {
     client: Client,
     tx_depth: usize,
     last_reconnect_at: Option<Instant>,
+    reconnect_count: u64,
     stmt_cache: std::collections::HashMap<String, postgres::Statement>,
 }
 
@@ -511,6 +512,7 @@ impl PgConnection {
                 client,
                 tx_depth: 0,
                 last_reconnect_at: None,
+                reconnect_count: 0,
                 stmt_cache: std::collections::HashMap::new(),
             }),
         })
@@ -541,6 +543,14 @@ impl PgConnection {
             .and_then(|g| g.last_reconnect_at)
     }
 
+    pub fn reconnect_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .map(|g| g.reconnect_count)
+            .unwrap_or(0)
+    }
+
     /// Reconnects with bounded exponential backoff (3 attempts: 100ms, 300ms, 700ms).
     pub fn reconnect_with_backoff(&self) -> Result<()> {
         let delays_ms = [100_u64, 300, 700];
@@ -552,6 +562,7 @@ impl PgConnection {
                         g.client = client;
                         g.tx_depth = 0;
                         g.last_reconnect_at = Some(Instant::now());
+                        g.reconnect_count = g.reconnect_count.saturating_add(1);
                         g.stmt_cache.clear();
                     }
                     return Ok(());
@@ -588,6 +599,22 @@ fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
         ));
     };
 
+    if matches!(tls_mode, TlsMode::Disable) {
+        let mut pg_config = PgConfig::new();
+        pg_config
+            .host(host)
+            .port(*port)
+            .dbname(database)
+            .user(username)
+            .password(password)
+            .connect_timeout(Duration::from_secs(*connect_timeout_secs))
+            .ssl_mode(SslMode::Disable)
+            .application_name("mimirwell");
+        return pg_config
+            .connect(postgres::NoTls)
+            .map_err(|e| LedgerError::Postgres(format!("PostgreSQL connection failed: {}", format_pg_error(&e))));
+    }
+
     let mut tls_builder = TlsConnector::builder();
     if let Some(ca_path) = ca_cert_path {
         let pem_bytes = std::fs::read(ca_path)?;
@@ -601,6 +628,7 @@ fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
     }
 
     match tls_mode {
+        TlsMode::Disable => unreachable!(),
         TlsMode::VerifyFull => {}
         TlsMode::VerifyCa => {
             tls_builder.danger_accept_invalid_hostnames(true);
@@ -852,6 +880,13 @@ impl DbConn {
 
     pub fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))
+    }
+
+    pub fn reconnect_count(&self) -> u64 {
+        match self {
+            Self::Sqlite(_) => 0,
+            Self::Postgres(pg) => pg.reconnect_count(),
+        }
     }
 
     pub fn as_sqlite(&self) -> Result<&Connection> {

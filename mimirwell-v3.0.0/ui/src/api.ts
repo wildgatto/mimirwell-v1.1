@@ -2759,6 +2759,7 @@ export interface BackendStatus {
   tls_active: boolean;
   connected: boolean;
   needs_reconnect?: boolean;
+  reconnect_count?: number;
   is_first_run?: boolean;
   warning?: string | null;
 }

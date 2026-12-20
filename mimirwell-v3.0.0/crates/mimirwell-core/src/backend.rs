@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsMode {
+    Disable,
     Require,
     VerifyCa,
     #[default]
@@ -54,6 +55,7 @@ pub struct BackendStatus {
     pub tls_active: bool,
     pub connected: bool,
     pub needs_reconnect: bool,
+    pub reconnect_count: u64,
     pub is_first_run: bool,
     pub warning: Option<String>,
 }
@@ -164,6 +166,7 @@ pub fn build_backend_status(cfg: &BackendConfig, connected: bool) -> BackendStat
                 tls_active: false,
                 connected,
                 needs_reconnect: !connected,
+                reconnect_count: 0,
                 is_first_run,
                 warning,
             }
@@ -187,6 +190,7 @@ pub fn build_backend_status(cfg: &BackendConfig, connected: bool) -> BackendStat
             ),
             connected,
             needs_reconnect: !connected,
+            reconnect_count: 0,
             is_first_run,
             warning: None,
         },
@@ -249,6 +253,11 @@ pub fn test_postgres_connection(
     }
 
     match tls_mode {
+        TlsMode::Disable => {
+            return Err(LedgerError::InvalidInput(
+                "TLS is required for hosted PostgreSQL connection checks".to_string(),
+            ));
+        }
         TlsMode::VerifyFull => {}
         TlsMode::VerifyCa => {
             tls_builder.danger_accept_invalid_hostnames(true);
