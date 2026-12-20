@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 
 #[tauri::command]
@@ -4234,7 +4234,7 @@ fn get_backend_status(state: State<'_, AppState>) -> AppResult<mimirwell_core::b
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn test_hosted_db_connection(
+async fn test_hosted_db_connection(
     host: String,
     port: u16,
     database: String,
@@ -4244,21 +4244,25 @@ fn test_hosted_db_connection(
     ca_cert_path: Option<String>,
     connect_timeout_secs: u64,
 ) -> AppResult<mimirwell_core::backend::DbCheckReport> {
-    let ca_path = ca_cert_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    let report = mimirwell_core::backend::test_postgres_connection(
-        host.trim(),
-        port,
-        database.trim(),
-        username.trim(),
-        &password,
-        tls_mode,
-        ca_path.as_deref(),
-        connect_timeout_secs.max(1),
-    )?;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let ca_path = ca_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        mimirwell_core::backend::test_postgres_connection(
+            host.trim(),
+            port,
+            database.trim(),
+            username.trim(),
+            &password,
+            tls_mode,
+            ca_path.as_deref(),
+            connect_timeout_secs.max(1),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Connection test task failed: {e}")))??;
     Ok(report)
 }
 
@@ -4279,32 +4283,46 @@ fn configure_backend(
 }
 
 #[tauri::command]
-fn migrate_database_backend(
+async fn migrate_database_backend(
+    app: AppHandle,
     state: State<'_, AppState>,
     target: mimirwell_core::backend::BackendConfig,
     password: Option<String>,
     force_overwrite: bool,
 ) -> AppResult<mimirwell_core::migrate_db::MigrationReport> {
     require_unlocked(&state)?;
-    let cfg_path = mimirwell_core::backend::default_backend_config_path();
-    let source_cfg = mimirwell_core::backend::load_backend_config(&cfg_path)?;
-    let src_pw = mimirwell_core::backend::resolve_db_password(&source_cfg, None);
-    let dst_pw = mimirwell_core::backend::resolve_db_password(&target, password.as_deref());
+    let report = tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
+        let cfg_path = mimirwell_core::backend::default_backend_config_path();
+        let source_cfg = mimirwell_core::backend::load_backend_config(&cfg_path)?;
+        let src_pw = mimirwell_core::backend::resolve_db_password(&source_cfg, None);
+        let dst_pw = mimirwell_core::backend::resolve_db_password(&target, password.as_deref());
 
-    let src_db = mimirwell_core::Database::open_from_config(&source_cfg, src_pw.as_deref())?;
-    let dst_db = mimirwell_core::Database::open_from_config(&target, dst_pw.as_deref())?;
+        let src_db = mimirwell_core::Database::open_from_config(&source_cfg, src_pw.as_deref())?;
+        let dst_db = mimirwell_core::Database::open_from_config(&target, dst_pw.as_deref())?;
 
-    let mut src_conn = src_db.into_db_conn();
-    let mut dst_conn = dst_db.into_db_conn();
+        let mut src_conn = src_db.into_db_conn();
+        let mut dst_conn = dst_db.into_db_conn();
 
-    let opts = mimirwell_core::migrate_db::MigrationOptions {
-        force_overwrite,
-        backup_dir: None,
-    };
-    let report = mimirwell_core::migrate_db::migrate_database(&mut src_conn, &mut dst_conn, &opts)?;
+        let opts = mimirwell_core::migrate_db::MigrationOptions {
+            force_overwrite,
+            backup_dir: None,
+        };
+        let app_for_emit = app.clone();
+        let report = mimirwell_core::migrate_db::migrate_database_with_progress(
+            &mut src_conn,
+            &mut dst_conn,
+            &opts,
+            move |progress| {
+                let _ = app_for_emit.emit("migrate-progress", &progress);
+            },
+        )?;
 
-    // Atomic cutover: only update backend.json after verification passes.
-    mimirwell_core::backend::save_backend_config(&cfg_path, &target)?;
+        // Atomic cutover: only update backend.json after verification passes.
+        mimirwell_core::backend::save_backend_config(&cfg_path, &target)?;
+        Ok(report)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Migration task failed: {e}")))??;
     Ok(report)
 }
 

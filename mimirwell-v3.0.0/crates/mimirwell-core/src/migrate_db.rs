@@ -19,6 +19,14 @@ pub struct TableMigrationCount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationProgress {
+    pub table: String,
+    pub table_index: usize,
+    pub total_tables: usize,
+    pub rows_copied: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MigrationReport {
     pub tables_copied: Vec<TableMigrationCount>,
     pub total_rows_copied: i64,
@@ -95,6 +103,7 @@ fn toposort_self_ref_rows(
     let mut remaining = rows;
 
     while !remaining.is_empty() {
+        let mut progressed = false;
         let mut ready = Vec::new();
         let mut pending = Vec::new();
 
@@ -111,6 +120,7 @@ fn toposort_self_ref_rows(
         }
 
         if !ready.is_empty() {
+            progressed = true;
             for row in ready {
                 if let Some(id) = param_to_key(&row[id_idx]) {
                     inserted_ids.insert(id);
@@ -118,35 +128,31 @@ fn toposort_self_ref_rows(
                 ordered.push(row);
             }
             remaining = pending;
-            continue;
         }
 
-        // No progress: nullify any dangling self-references pointing outside `all_ids`.
-        let mut cleared_dangling = false;
-        for row in &mut pending {
-            let row_id = param_to_key(&row[id_idx]).unwrap_or_else(|| "<unknown>".to_string());
-            for &fk_idx in &fk_indices {
-                if let Some(ref_id) = param_to_key(&row[fk_idx]) {
-                    if !all_ids.contains(&ref_id) {
+        if !progressed {
+            // Break immediately if no row became ready: clear any remaining cyclic/orphan
+            // self-references (e.g. parent_id, linked_asset_id) to NULL with a warning.
+            for row in &mut pending {
+                let row_id = param_to_key(&row[id_idx]).unwrap_or_else(|| "<unknown>".to_string());
+                for &fk_idx in &fk_indices {
+                    if let Some(ref_id) = param_to_key(&row[fk_idx]) {
+                        let reason = if all_ids.contains(&ref_id) {
+                            "cyclic"
+                        } else {
+                            "dangling"
+                        };
                         eprintln!(
-                            "warning: migrate_db: table '{table}' row '{row_id}' has dangling {}='{ref_id}'; setting to NULL",
+                            "warning: migrate_db: table '{table}' row '{row_id}' has {reason} {}='{ref_id}'; setting to NULL",
                             cols[fk_idx]
                         );
                         row[fk_idx] = DbParam::Null;
-                        cleared_dangling = true;
                     }
                 }
             }
+            ordered.extend(pending);
+            break;
         }
-
-        if cleared_dangling {
-            remaining = pending;
-            continue;
-        }
-
-        // Genuine cycle remaining; emit in original order.
-        ordered.extend(pending);
-        break;
     }
 
     ordered
@@ -170,6 +176,19 @@ pub fn migrate_database(
     dst: &mut DbConn,
     opts: &MigrationOptions,
 ) -> Result<MigrationReport> {
+    migrate_database_with_progress(src, dst, opts, |_| {})
+}
+
+/// Same as [`migrate_database`], invoking `on_progress` after each table is copied.
+pub fn migrate_database_with_progress<F>(
+    src: &mut DbConn,
+    dst: &mut DbConn,
+    opts: &MigrationOptions,
+    mut on_progress: F,
+) -> Result<MigrationReport>
+where
+    F: FnMut(MigrationProgress),
+{
     // Pre-flight: refuse to overwrite a non-empty target unless explicitly forced.
     if !opts.force_overwrite && table_exists(dst, "accounts")? {
         let existing_accounts = count_rows(dst, "accounts")?;
@@ -187,19 +206,8 @@ pub fn migrate_database(
 
     let imbalance_count_source = count_unbalanced_transactions(src)?;
 
-    // If force_overwrite is enabled, clear existing target rows in reverse FK order.
-    if opts.force_overwrite {
-        for table in ALL_TABLES_FK_ORDER.iter().rev() {
-            if table_exists(dst, table)? {
-                let del_sql = format!("DELETE FROM \"{table}\"");
-                let _ = dst.execute(&del_sql, &[]);
-            }
-        }
-    }
-
-    let mut tables_copied = Vec::new();
-    let mut total_rows_copied: i64 = 0;
-
+    // Determine the exact list of tables to migrate so progress indices are accurate.
+    let mut active_tables: Vec<(&'static str, Vec<String>)> = Vec::new();
     for table in ALL_TABLES_FK_ORDER {
         if !table_exists(src, table)? || !table_exists(dst, table)? {
             continue;
@@ -208,44 +216,103 @@ pub fn migrate_database(
         if src_cols.is_empty() {
             continue;
         }
+        active_tables.push((table, src_cols));
+    }
+    let total_tables = active_tables.len();
+    let dst_is_postgres = dst.is_postgres();
 
+    // Load and toposort source rows before opening the target write transaction.
+    let mut table_payloads: Vec<(&'static str, Vec<String>, Vec<Vec<DbParam>>)> =
+        Vec::with_capacity(total_tables);
+    for (table, src_cols) in active_tables {
         let col_list = src_cols
             .iter()
             .map(|c| format!("\"{c}\""))
             .collect::<Vec<_>>()
             .join(", ");
-        let placeholders = src_cols.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-
         let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
         let rows: Vec<Vec<DbParam>> = src.query_map(&select_sql, &[], |row| {
             Ok(row.values().iter().cloned().map(db_value_to_param).collect())
         })?;
         let rows = toposort_self_ref_rows(table, &src_cols, rows);
+        table_payloads.push((table, src_cols, rows));
+    }
 
-        let source_rows = rows.len() as i64;
-        if source_rows > 0 {
-            let insert_sql = if dst.is_postgres() {
-                format!("INSERT INTO \"{table}\" ({col_list}) VALUES ({placeholders}) ON CONFLICT DO NOTHING")
-            } else {
-                format!("INSERT OR IGNORE INTO \"{table}\" ({col_list}) VALUES ({placeholders})")
-            };
+    // Wrap all target writes (optional delete + batched multi-row inserts) in a single transaction.
+    dst.transaction(|tx| {
+        if opts.force_overwrite {
+            for table in ALL_TABLES_FK_ORDER.iter().rev() {
+                let del_sql = format!("DELETE FROM \"{table}\"");
+                let _ = tx.execute(&del_sql, &[]);
+            }
+        }
 
-            dst.transaction(|tx| {
-                for params in &rows {
-                    tx.execute(&insert_sql, params)?;
+        for (idx, (table, src_cols, rows)) in table_payloads.iter().enumerate() {
+            let row_count = rows.len() as i64;
+            if row_count > 0 {
+                let col_list = src_cols
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let col_count = src_cols.len().max(1);
+                // Stay well under PostgreSQL's 65,535 bind parameter limit per statement.
+                let batch_size = (60_000 / col_count).clamp(1, 500);
+                let row_placeholder = format!(
+                    "({})",
+                    src_cols.iter().map(|_| "?").collect::<Vec<_>>().join(", ")
+                );
+
+                for chunk in rows.chunks(batch_size) {
+                    let values_sql = std::iter::repeat(row_placeholder.as_str())
+                        .take(chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let insert_sql = if dst_is_postgres {
+                        format!(
+                            "INSERT INTO \"{table}\" ({col_list}) VALUES {values_sql} ON CONFLICT DO NOTHING"
+                        )
+                    } else {
+                        format!(
+                            "INSERT OR IGNORE INTO \"{table}\" ({col_list}) VALUES {values_sql}"
+                        )
+                    };
+
+                    let mut params: Vec<DbParam> = Vec::with_capacity(chunk.len() * col_count);
+                    for row in chunk {
+                        params.extend(row.iter().cloned());
+                    }
+                    tx.execute(&insert_sql, &params)?;
                 }
-                Ok(())
-            })?;
+            }
 
-            // Reset PostgreSQL serial sequence if the table has an `id` column.
-            if dst.is_postgres() && src_cols.iter().any(|c| c == "id") {
+            on_progress(MigrationProgress {
+                table: (*table).to_string(),
+                table_index: idx + 1,
+                total_tables,
+                rows_copied: row_count,
+            });
+        }
+        Ok(())
+    })?;
+
+    // Reset PostgreSQL serial sequences outside the main transaction so non-serial TEXT `id`
+    // columns cannot abort the bulk insert transaction.
+    if dst_is_postgres {
+        for (table, src_cols, rows) in &table_payloads {
+            if !rows.is_empty() && src_cols.iter().any(|c| c == "id") {
                 let seq_sql = format!(
                     "SELECT setval(pg_get_serial_sequence('{table}', 'id'), COALESCE((SELECT MAX(id) FROM \"{table}\"), 1), true)"
                 );
                 let _ = dst.execute_batch(&seq_sql);
             }
         }
+    }
 
+    let mut tables_copied = Vec::with_capacity(total_tables);
+    let mut total_rows_copied: i64 = 0;
+    for (table, _src_cols, rows) in &table_payloads {
+        let source_rows = rows.len() as i64;
         let target_rows = count_rows(dst, table)?;
         total_rows_copied += target_rows;
         tables_copied.push(TableMigrationCount {
