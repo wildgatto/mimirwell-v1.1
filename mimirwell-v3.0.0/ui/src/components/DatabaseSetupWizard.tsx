@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type { BackendStatusInfo } from './BackendStatusBadge';
 
 export type TlsMode = 'verify-full' | 'verify-ca' | 'require';
@@ -17,6 +18,13 @@ export interface TableMigrationCount {
   table: string;
   source_rows: number;
   target_rows: number;
+}
+
+export interface MigrationProgress {
+  table: string;
+  table_index: number;
+  total_tables: number;
+  rows_copied: number;
 }
 
 export interface MigrationReport {
@@ -52,12 +60,34 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [migrating, setMigrating] = useState(false);
+  const [migrationProgress, setMigrationProgress] = useState<MigrationProgress | null>(null);
   const [saveMode, setSaveMode] = useState<SaveMode>('migrate');
   const [forceOverwrite, setForceOverwrite] = useState(false);
   const [migrationReport, setMigrationReport] = useState<MigrationReport | null>(null);
   const [pendingStatus, setPendingStatus] = useState<BackendStatusInfo | null>(null);
   const [report, setReport] = useState<DbCheckReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!migrating) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<MigrationProgress>('migrate-progress', (event) => {
+      if (!cancelled) {
+        setMigrationProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [migrating]);
 
   const lowerPath = sqlitePath.toLowerCase();
   const hasRiskySqlitePath =
@@ -110,6 +140,7 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
     const pw = engine === 'postgres' ? password : null;
 
     if (saveMode === 'migrate') {
+      setMigrationProgress(null);
       setMigrating(true);
       try {
         const res = await invoke<MigrationReport>('migrate_database_backend', {
@@ -571,6 +602,23 @@ export const DatabaseSetupWizard: React.FC<DatabaseSetupWizardProps> = ({ onComp
             )}
 
             {renderSaveModePicker()}
+
+            {migrating && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border-strong)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                }}
+              >
+                {migrationProgress
+                  ? `Migrating table ${migrationProgress.table_index}/${migrationProgress.total_tables}: ${migrationProgress.table} (${migrationProgress.rows_copied.toLocaleString()} rows)`
+                  : 'Preparing migration...'}
+              </div>
+            )}
 
             {error && (
               <div

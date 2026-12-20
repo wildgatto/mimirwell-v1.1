@@ -9307,7 +9307,7 @@ impl Database {
         self.get_setting("vault_passphrase_hash")
             .ok()
             .flatten()
-            .map(|h| !h.is_empty())
+            .map(|h| !h.trim().is_empty())
             .unwrap_or(false)
     }
 
@@ -9330,7 +9330,7 @@ impl Database {
         let Some(expected) = self.get_setting("vault_passphrase_hash").ok().flatten() else {
             return true;
         };
-        if expected.is_empty() {
+        if expected.trim().is_empty() {
             return true;
         }
         let trimmed = passphrase.trim();
@@ -11647,6 +11647,22 @@ mod v122_tier3_tests {
         assert!(!db.verify_vault_passphrase("wrong-pass"));
         db.clear_vault_passphrase().unwrap();
         assert!(!db.is_vault_locked());
+    }
+
+    #[test]
+    fn vault_without_passphrase_starts_unlocked_for_absent_empty_or_whitespace() {
+        let db = Database::open_in_memory().unwrap();
+        // Absent row
+        assert!(!db.is_vault_locked());
+        assert!(db.verify_vault_passphrase(""));
+        // Empty string
+        db.set_setting("vault_passphrase_hash", "").unwrap();
+        assert!(!db.is_vault_locked());
+        assert!(db.verify_vault_passphrase(""));
+        // Whitespace-only string
+        db.set_setting("vault_passphrase_hash", "   \t\n").unwrap();
+        assert!(!db.is_vault_locked());
+        assert!(db.verify_vault_passphrase(""));
     }
 }
 

@@ -103,7 +103,6 @@ fn toposort_self_ref_rows(
     let mut remaining = rows;
 
     while !remaining.is_empty() {
-        let mut progressed = false;
         let mut ready = Vec::new();
         let mut pending = Vec::new();
 
@@ -120,7 +119,6 @@ fn toposort_self_ref_rows(
         }
 
         if !ready.is_empty() {
-            progressed = true;
             for row in ready {
                 if let Some(id) = param_to_key(&row[id_idx]) {
                     inserted_ids.insert(id);
@@ -128,9 +126,7 @@ fn toposort_self_ref_rows(
                 ordered.push(row);
             }
             remaining = pending;
-        }
-
-        if !progressed {
+        } else {
             // Break immediately if no row became ready: clear any remaining cyclic/orphan
             // self-references (e.g. parent_id, linked_asset_id) to NULL with a warning.
             for row in &mut pending {
@@ -200,23 +196,48 @@ where
     }
 
     // Bootstrap PostgreSQL schema if target is PostgreSQL.
+    // When force_overwrite is enabled, drop all managed tables first so any stale
+    // table definitions from an earlier build are cleanly replaced.
     if dst.is_postgres() {
+        if opts.force_overwrite {
+            for table in ALL_TABLES_FK_ORDER.iter().rev() {
+                let drop_sql = format!("DROP TABLE IF EXISTS \"{table}\" CASCADE");
+                dst.execute(&drop_sql, &[])?;
+            }
+        }
         crate::pg_schema::bootstrap_postgres_schema(dst)?;
     }
 
     let imbalance_count_source = count_unbalanced_transactions(src)?;
 
     // Determine the exact list of tables to migrate so progress indices are accurate.
+    // Intersect source and target columns so obsolete legacy columns in older vaults
+    // are skipped with a warning instead of aborting the migration.
     let mut active_tables: Vec<(&'static str, Vec<String>)> = Vec::new();
     for table in ALL_TABLES_FK_ORDER {
-        if !table_exists(src, table)? || !table_exists(dst, table)? {
-            continue;
-        }
         let src_cols = src.table_columns(table)?;
         if src_cols.is_empty() {
             continue;
         }
-        active_tables.push((table, src_cols));
+        let dst_cols = dst.table_columns(table)?;
+        if dst_cols.is_empty() {
+            continue;
+        }
+        let dst_col_set: HashSet<String> = dst_cols.into_iter().collect();
+        let mut common_cols = Vec::with_capacity(src_cols.len());
+        for col in src_cols {
+            if dst_col_set.contains(&col) {
+                common_cols.push(col);
+            } else {
+                eprintln!(
+                    "warning: migrate_db: skipping column '{col}' on table '{table}' (not present in target schema)"
+                );
+            }
+        }
+        if common_cols.is_empty() {
+            continue;
+        }
+        active_tables.push((table, common_cols));
     }
     let total_tables = active_tables.len();
     let dst_is_postgres = dst.is_postgres();

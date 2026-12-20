@@ -344,6 +344,8 @@ struct AppState {
 fn require_unlocked(state: &AppState) -> AppResult<()> {
     if state.vault_unlocked.load(Ordering::SeqCst) {
         Ok(())
+    } else if state.backend_needs_reconnect.load(Ordering::SeqCst) {
+        Err("PostgreSQL password required. Reconnect to your database in Settings -> Database Backend.".into())
     } else {
         Err("Vault is locked. Enter your passphrase to unlock first.".into())
     }
@@ -4262,7 +4264,7 @@ async fn test_hosted_db_connection(
         )
     })
     .await
-    .map_err(|e| AppError::Internal(format!("Connection test task failed: {e}")))??;
+    .map_err(|e| AppError::Message(format!("Connection test task failed: {e}")))??;
     Ok(report)
 }
 
@@ -4274,11 +4276,13 @@ fn configure_backend(
 ) -> AppResult<mimirwell_core::backend::BackendStatus> {
     let resolved_pw = mimirwell_core::backend::resolve_db_password(&config, password.as_deref());
     let new_db = mimirwell_core::Database::open_from_config(&config, resolved_pw.as_deref())?;
+    let has_lock = new_db.is_vault_locked();
     let cfg_path = mimirwell_core::backend::default_backend_config_path();
     mimirwell_core::backend::save_backend_config(&cfg_path, &config)?;
     let mut guard = state.db.lock().map_err(|_| AppError::Lock("Database lock poisoned".to_string()))?;
     *guard = new_db;
     state.backend_needs_reconnect.store(false, Ordering::SeqCst);
+    state.vault_unlocked.store(!has_lock, Ordering::SeqCst);
     Ok(mimirwell_core::backend::build_backend_status(&config, true))
 }
 
@@ -4322,7 +4326,7 @@ async fn migrate_database_backend(
         Ok(report)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("Migration task failed: {e}")))??;
+    .map_err(|e| AppError::Message(format!("Migration task failed: {e}")))??;
     Ok(report)
 }
 
@@ -4348,7 +4352,7 @@ pub fn run() {
                     }
                 }
             } else {
-                eprintln!("[mimirwell] PostgreSQL password not found in env; waiting for reconnect.");
+                eprintln!("[mimirwell] PostgreSQL password not found in env or OS keychain; waiting for reconnect.");
                 (Database::open_in_memory().expect("Failed to init placeholder db"), true)
             }
         }

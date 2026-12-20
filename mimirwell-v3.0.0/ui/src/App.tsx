@@ -108,6 +108,7 @@ export default function App() {
   const [showAccountOrganizer, setShowAccountOrganizer] = useState(false);
 
   const [appVersion, setAppVersion] = useState('1.8.0');
+  const [vaultChecked, setVaultChecked] = useState(false);
   const [vaultLocked, setVaultLocked] = useState(false);
   const [vaultPassInput, setVaultPassInput] = useState('');
 
@@ -317,18 +318,26 @@ export default function App() {
         setDebtCmp(null);
       }
     } catch (e) {
+      if (String(e).includes('Vault is locked')) {
+        setVaultLocked(true);
+        return;
+      }
       notify(`Load error: ${e}`);
     }
   };
 
   useEffect(() => {
     api.listStandardCategories().then(setStandardCategories).catch(() => {});
-    api.isVaultLocked().then(setVaultLocked).catch(() => {});
+    api.isVaultLocked()
+      .then((locked) => setVaultLocked(locked))
+      .catch(() => {})
+      .finally(() => setVaultChecked(true));
   }, []);
 
   useEffect(() => {
+    if (!vaultChecked || vaultLocked) return;
     void refreshAll();
-  }, [ownerFilter, includeHiddenAccts]);
+  }, [vaultChecked, vaultLocked, ownerFilter, includeHiddenAccts]);
 
   const cmdActions = [
     { label: 'Go to Command Center', hint: 'Hub', run: () => setHub('command') },
@@ -778,11 +787,18 @@ export default function App() {
           style={{ position: 'fixed', inset: 0, zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, background: 'rgba(0,0,0,0.65)' }}
         >
           <DatabaseSetupWizard
-            onComplete={(status) => {
+            onComplete={async (status) => {
               setBackendStatus(status);
               setDbWizardOpen(false);
               notify(`Database backend active: ${status.display_label}`);
-              refreshAll();
+              try {
+                const locked = await api.isVaultLocked();
+                setVaultLocked(locked);
+                if (locked) return;
+              } catch {
+                // proceed to refreshAll which handles lock errors
+              }
+              void refreshAll();
             }}
             onCancel={() => setDbWizardOpen(false)}
           />

@@ -751,9 +751,8 @@ VALUES ('USD', 1.0), ('EUR', 1.08), ('GBP', 1.27), ('CAD', 0.72), ('JPY', 0.0066
 ON CONFLICT (currency) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS holding_tx_sync (
-    holding_id TEXT NOT NULL,
-    tx_id TEXT NOT NULL,
-    PRIMARY KEY (holding_id, tx_id)
+    transaction_id TEXT PRIMARY KEY,
+    synced_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS property_maint_tasks (
@@ -932,6 +931,10 @@ CREATE TABLE IF NOT EXISTS property_depreciation_schedules (
 pub fn bootstrap_postgres_schema(conn: &mut DbConn) -> Result<()> {
     conn.execute_batch(PG_SCHEMA_META_DDL)?;
     conn.execute_batch(PG_CORE_SCHEMA_DDL)?;
+    conn.execute_batch(
+        "ALTER TABLE holding_tx_sync ADD COLUMN IF NOT EXISTS transaction_id TEXT;
+         ALTER TABLE holding_tx_sync ADD COLUMN IF NOT EXISTS synced_at TEXT;",
+    )?;
     set_pg_schema_version(conn, PG_SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1153,6 +1156,7 @@ mod tests {
         let mut missing_tables = Vec::new();
         let mut missing_from_fk_order = Vec::new();
         let mut missing_columns = Vec::new();
+        let mut extra_pg_columns = Vec::new();
 
         for table in &sqlite_tables {
             let t_low = table.to_lowercase();
@@ -1173,16 +1177,26 @@ mod tests {
                 .expect("map col names")
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .expect("collect col names");
+            let sqlite_col_set: std::collections::BTreeSet<String> =
+                sqlite_cols.iter().map(|c| c.to_lowercase()).collect();
             for col in sqlite_cols {
                 if !pg_cols.contains(&col.to_lowercase()) {
                     missing_columns.push(format!("{table}.{col}"));
                 }
             }
+            for pg_col in pg_cols {
+                if !sqlite_col_set.contains(pg_col) {
+                    extra_pg_columns.push(format!("{table}.{pg_col}"));
+                }
+            }
         }
 
         assert!(
-            missing_tables.is_empty() && missing_from_fk_order.is_empty() && missing_columns.is_empty(),
-            "SQLite vs PG schema mismatch:\n  missing_tables: {missing_tables:?}\n  missing_from_fk_order: {missing_from_fk_order:?}\n  missing_columns: {missing_columns:?}"
+            missing_tables.is_empty()
+                && missing_from_fk_order.is_empty()
+                && missing_columns.is_empty()
+                && extra_pg_columns.is_empty(),
+            "SQLite vs PG schema mismatch:\n  missing_tables: {missing_tables:?}\n  missing_from_fk_order: {missing_from_fk_order:?}\n  missing_columns: {missing_columns:?}\n  extra_pg_columns: {extra_pg_columns:?}"
         );
     }
 
