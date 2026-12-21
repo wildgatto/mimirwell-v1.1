@@ -489,12 +489,29 @@ impl DbRow {
 struct PgInner {
     client: Client,
     tx_depth: usize,
+    last_activity: Instant,
     last_reconnect_at: Option<Instant>,
     reconnect_count: u64,
     stmt_cache: std::collections::HashMap<String, postgres::Statement>,
 }
 
 const PG_STMT_CACHE_MAX: usize = 512;
+const PG_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+const PG_KEEPALIVES_INTERVAL: Duration = Duration::from_secs(10);
+const PG_KEEPALIVES_RETRIES: u32 = 3;
+const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_IDLE_PROBE_THRESHOLD: Duration = Duration::from_secs(60);
+const PG_STATEMENT_TIMEOUT_OPTION: &str = "-c statement_timeout=30000";
+
+/// Returns true when a top-level query should probe/reconnect before running.
+fn should_probe_idle(
+    is_closed: bool,
+    tx_depth: usize,
+    last_activity: Instant,
+    threshold: Duration,
+) -> bool {
+    tx_depth == 0 && (is_closed || last_activity.elapsed() > threshold)
+}
 
 pub struct PgConnection {
     config: BackendConfig,
@@ -511,6 +528,7 @@ impl PgConnection {
             inner: std::sync::Mutex::new(PgInner {
                 client,
                 tx_depth: 0,
+                last_activity: Instant::now(),
                 last_reconnect_at: None,
                 reconnect_count: 0,
                 stmt_cache: std::collections::HashMap::new(),
@@ -561,6 +579,7 @@ impl PgConnection {
                     if let Ok(mut g) = self.inner.lock() {
                         g.client = client;
                         g.tx_depth = 0;
+                        g.last_activity = Instant::now();
                         g.last_reconnect_at = Some(Instant::now());
                         g.reconnect_count = g.reconnect_count.saturating_add(1);
                         g.stmt_cache.clear();
@@ -578,9 +597,71 @@ impl PgConnection {
         }))
     }
 
+    /// Probes an idle or closed top-level connection before executing a query.
+    /// If the connection is closed or the probe fails, reconnects and clears `stmt_cache`.
+    fn ensure_pg_live(&self) -> Result<()> {
+        let need_reconnect = {
+            let mut g = self.lock_inner();
+            if !should_probe_idle(
+                g.client.is_closed(),
+                g.tx_depth,
+                g.last_activity,
+                PG_IDLE_PROBE_THRESHOLD,
+            ) {
+                return Ok(());
+            }
+            if g.client.is_closed() {
+                true
+            } else {
+                match g.client.simple_query("") {
+                    Ok(_) => {
+                        g.last_activity = Instant::now();
+                        false
+                    }
+                    Err(_) => true,
+                }
+            }
+        };
+        if need_reconnect {
+            self.reconnect_with_backoff()?;
+        }
+        Ok(())
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, PgInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn configure_pg_config(
+    pg_config: &mut PgConfig,
+    host: &str,
+    port: u16,
+    database: &str,
+    username: &str,
+    password: &str,
+    connect_timeout_secs: u64,
+    ssl_mode: SslMode,
+) {
+    let timeout = if connect_timeout_secs == 0 {
+        PG_CONNECT_TIMEOUT
+    } else {
+        Duration::from_secs(connect_timeout_secs.min(PG_CONNECT_TIMEOUT.as_secs()))
+    };
+    pg_config
+        .host(host)
+        .port(port)
+        .dbname(database)
+        .user(username)
+        .password(password)
+        .connect_timeout(timeout)
+        .keepalives(true)
+        .keepalives_idle(PG_KEEPALIVES_IDLE)
+        .keepalives_interval(PG_KEEPALIVES_INTERVAL)
+        .keepalives_retries(PG_KEEPALIVES_RETRIES)
+        .options(PG_STATEMENT_TIMEOUT_OPTION)
+        .ssl_mode(ssl_mode)
+        .application_name("mimirwell");
 }
 
 fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
@@ -601,15 +682,16 @@ fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
 
     if matches!(tls_mode, TlsMode::Disable) {
         let mut pg_config = PgConfig::new();
-        pg_config
-            .host(host)
-            .port(*port)
-            .dbname(database)
-            .user(username)
-            .password(password)
-            .connect_timeout(Duration::from_secs(*connect_timeout_secs))
-            .ssl_mode(SslMode::Disable)
-            .application_name("mimirwell");
+        configure_pg_config(
+            &mut pg_config,
+            host,
+            *port,
+            database,
+            username,
+            password,
+            *connect_timeout_secs,
+            SslMode::Disable,
+        );
         return pg_config
             .connect(postgres::NoTls)
             .map_err(|e| LedgerError::Postgres(format!("PostgreSQL connection failed: {}", format_pg_error(&e))));
@@ -645,15 +727,16 @@ fn open_pg_client(config: &BackendConfig, password: &str) -> Result<Client> {
     let tls = MakeTlsConnector::new(connector);
 
     let mut pg_config = PgConfig::new();
-    pg_config
-        .host(host)
-        .port(*port)
-        .dbname(database)
-        .user(username)
-        .password(password)
-        .connect_timeout(Duration::from_secs(*connect_timeout_secs))
-        .ssl_mode(SslMode::Require)
-        .application_name("mimirwell");
+    configure_pg_config(
+        &mut pg_config,
+        host,
+        *port,
+        database,
+        username,
+        password,
+        *connect_timeout_secs,
+        SslMode::Require,
+    );
 
     pg_config
         .connect(tls)
@@ -693,10 +776,28 @@ pub fn format_pg_error(e: &postgres::Error) -> String {
     }
 }
 
+fn is_retryable_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 /// Returns true if the `postgres::Error` indicates a closed/broken socket or read-only failover state.
 pub fn is_retryable_pg_error(err: &postgres::Error) -> bool {
     if err.is_closed() {
         return true;
+    }
+    if let Some(io_err) = std::error::Error::source(err)
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+    {
+        if is_retryable_io_kind(io_err.kind()) {
+            return true;
+        }
     }
     if let Some(db_err) = err.as_db_error() {
         let code = db_err.code().code();
@@ -922,11 +1023,15 @@ impl DbConn {
                 if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("PRAGMA") {
                     return Ok(0);
                 }
+                pg.ensure_pg_live()?;
                 let pg_sql = translate_sql_to_pg(sql);
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
                     let in_tx = g.tx_depth > 0;
                     let r = exec_pg_params(&mut g, &pg_sql, params);
+                    if r.is_ok() {
+                        g.last_activity = Instant::now();
+                    }
                     (r, in_tx)
                 };
                 match result {
@@ -941,8 +1046,11 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         let mut g = pg.lock_inner();
-                        exec_pg_params(&mut g, &pg_sql, params)
-                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {}", format_pg_error(&e2))))
+                        let res = exec_pg_params(&mut g, &pg_sql, params);
+                        if res.is_ok() {
+                            g.last_activity = Instant::now();
+                        }
+                        res.map_err(|e2| LedgerError::Postgres(format!("PostgreSQL execute failed after reconnect: {}", format_pg_error(&e2))))
                     }
                     Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL execute failed: {}", format_pg_error(&e)))),
                 }
@@ -961,10 +1069,14 @@ impl DbConn {
                 if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("PRAGMA") {
                     return Ok(());
                 }
+                pg.ensure_pg_live()?;
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
                     let in_tx = g.tx_depth > 0;
                     let r = g.client.batch_execute(sql);
+                    if r.is_ok() {
+                        g.last_activity = Instant::now();
+                    }
                     (r, in_tx)
                 };
                 match result {
@@ -972,9 +1084,11 @@ impl DbConn {
                     Err(e) if is_retryable_pg_error(&e) && !in_tx => {
                         pg.reconnect_with_backoff()?;
                         let mut g = pg.lock_inner();
-                        g.client
-                            .batch_execute(sql)
-                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {}", format_pg_error(&e2))))
+                        let res = g.client.batch_execute(sql);
+                        if res.is_ok() {
+                            g.last_activity = Instant::now();
+                        }
+                        res.map_err(|e2| LedgerError::Postgres(format!("PostgreSQL batch failed after reconnect: {}", format_pg_error(&e2))))
                     }
                     Err(e) => Err(LedgerError::Postgres(format!("PostgreSQL batch failed: {}", format_pg_error(&e)))),
                 }
@@ -1026,11 +1140,15 @@ impl DbConn {
                 Ok(out)
             }
             Self::Postgres(pg) => {
+                pg.ensure_pg_live()?;
                 let pg_sql = translate_sql_to_pg(sql);
                 let (result, in_tx) = {
                     let mut g = pg.lock_inner();
                     let in_tx = g.tx_depth > 0;
                     let r = query_pg_params(&mut g, &pg_sql, params);
+                    if r.is_ok() {
+                        g.last_activity = Instant::now();
+                    }
                     (r, in_tx)
                 };
                 let pg_rows = match result {
@@ -1045,8 +1163,11 @@ impl DbConn {
                         }
                         pg.reconnect_with_backoff()?;
                         let mut g = pg.lock_inner();
-                        query_pg_params(&mut g, &pg_sql, params)
-                            .map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {}", format_pg_error(&e2))))?
+                        let res = query_pg_params(&mut g, &pg_sql, params);
+                        if res.is_ok() {
+                            g.last_activity = Instant::now();
+                        }
+                        res.map_err(|e2| LedgerError::Postgres(format!("PostgreSQL query failed after reconnect: {}", format_pg_error(&e2))))?
                     }
                     Err(e) => return Err(LedgerError::Postgres(format!("PostgreSQL query failed: {}", format_pg_error(&e)))),
                 };
@@ -1501,5 +1622,52 @@ mod tests {
             conn.insert_or_replace_sql("t", &["a", "b"], &["a"], "?, ?"),
             "INSERT OR REPLACE INTO t (a, b) VALUES (?, ?)"
         );
+    }
+
+    #[test]
+    fn idle_probe_trigger_respects_tx_depth_and_elapsed() {
+        let fresh = Instant::now();
+        let stale = Instant::now() - Duration::from_secs(61);
+        let threshold = Duration::from_secs(60);
+
+        assert!(!should_probe_idle(false, 0, fresh, threshold));
+        assert!(should_probe_idle(true, 0, fresh, threshold));
+        assert!(should_probe_idle(false, 0, stale, threshold));
+        // Never probe mid-transaction
+        assert!(!should_probe_idle(true, 1, stale, threshold));
+        assert!(!should_probe_idle(false, 2, stale, threshold));
+    }
+
+    #[test]
+    fn retryable_io_kinds_include_expected_disconnect_errors() {
+        use std::io::ErrorKind;
+        assert!(is_retryable_io_kind(ErrorKind::BrokenPipe));
+        assert!(is_retryable_io_kind(ErrorKind::ConnectionReset));
+        assert!(is_retryable_io_kind(ErrorKind::TimedOut));
+        assert!(is_retryable_io_kind(ErrorKind::UnexpectedEof));
+        assert!(is_retryable_io_kind(ErrorKind::ConnectionAborted));
+        assert!(!is_retryable_io_kind(ErrorKind::InvalidInput));
+        assert!(!is_retryable_io_kind(ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn configure_pg_config_applies_keepalives_timeout_and_options() {
+        let mut cfg = PgConfig::new();
+        configure_pg_config(
+            &mut cfg,
+            "localhost",
+            5432,
+            "mimirwell",
+            "app",
+            "secret",
+            30,
+            SslMode::Disable,
+        );
+        assert_eq!(cfg.get_connect_timeout(), Some(&PG_CONNECT_TIMEOUT));
+        assert_eq!(cfg.get_keepalives(), true);
+        assert_eq!(cfg.get_keepalives_idle(), PG_KEEPALIVES_IDLE);
+        assert_eq!(cfg.get_keepalives_interval(), Some(PG_KEEPALIVES_INTERVAL));
+        assert_eq!(cfg.get_keepalives_retries(), Some(PG_KEEPALIVES_RETRIES));
+        assert_eq!(cfg.get_options(), Some(PG_STATEMENT_TIMEOUT_OPTION));
     }
 }
