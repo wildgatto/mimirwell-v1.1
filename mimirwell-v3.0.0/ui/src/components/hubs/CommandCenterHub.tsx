@@ -235,6 +235,11 @@ export function CommandCenterHub({
           recurringBills={recurringBills}
           spendingWatchlists={spendingWatchlists}
           notify={notify}
+          onNavigateHub={(hub, tab) => {
+            setHub(hub as Hub);
+            if (hub === 'cash' && tab) setCashTab(tab as any);
+            if (hub === 'portfolio' && tab) setPortTab(tab as any);
+          }}
         />
       )}
 

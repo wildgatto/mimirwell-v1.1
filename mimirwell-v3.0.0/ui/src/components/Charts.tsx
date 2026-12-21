@@ -836,3 +836,743 @@ export function TickerHistorySparkline({
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 Zero-Dependency Pure-SVG Chart Primitives
+// ---------------------------------------------------------------------------
+
+export interface TreemapTile {
+  id: string;
+  label: string;
+  group?: string;
+  value: number;
+  deltaPct?: number;
+  subtitle?: string;
+}
+
+interface LayoutRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  item: TreemapTile;
+}
+
+function squarifyLayout(
+  items: TreemapTile[],
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): LayoutRect[] {
+  const positive = items.filter((it) => it.value > 0).sort((a, b) => b.value - a.value);
+  if (positive.length === 0 || w <= 0 || h <= 0) return [];
+  const total = positive.reduce((s, it) => s + it.value, 0);
+  if (total <= 0) return [];
+
+  const result: LayoutRect[] = [];
+  let rx = x;
+  let ry = y;
+  let rw = w;
+  let rh = h;
+  let remaining = positive;
+  let remTotal = total;
+
+  while (remaining.length > 0 && rw > 0.5 && rh > 0.5) {
+    const horiz = rw >= rh;
+    const side = horiz ? rh : rw;
+    const area = rw * rh;
+
+    let row: TreemapTile[] = [];
+    let rowSum = 0;
+    let bestWorst = Infinity;
+    let splitIdx = 1;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const nextSum = rowSum + remaining[i].value;
+      const rowFrac = nextSum / remTotal;
+      const rowThickness = (rowFrac * area) / side;
+      let worst = 0;
+      for (let j = 0; j <= i; j++) {
+        const tileLen = (remaining[j].value / nextSum) * side;
+        const ratio = Math.max(tileLen / Math.max(rowThickness, 0.01), rowThickness / Math.max(tileLen, 0.01));
+        if (ratio > worst) worst = ratio;
+      }
+      if (worst <= bestWorst || i === 0) {
+        bestWorst = worst;
+        rowSum = nextSum;
+        splitIdx = i + 1;
+      } else {
+        break;
+      }
+    }
+
+    row = remaining.slice(0, splitIdx);
+    const rowFrac = rowSum / remTotal;
+    if (horiz) {
+      const colW = rw * rowFrac;
+      let cy = ry;
+      for (const item of row) {
+        const tileH = rowSum > 0 ? (item.value / rowSum) * rh : 0;
+        result.push({ x: rx, y: cy, w: colW, h: tileH, item });
+        cy += tileH;
+      }
+      rx += colW;
+      rw -= colW;
+    } else {
+      const rowH = rh * rowFrac;
+      let cx = rx;
+      for (const item of row) {
+        const tileW = rowSum > 0 ? (item.value / rowSum) * rw : 0;
+        result.push({ x: cx, y: ry, w: tileW, h: rowH, item });
+        cx += tileW;
+      }
+      ry += rowH;
+      rh -= rowH;
+    }
+
+    remaining = remaining.slice(splitIdx);
+    remTotal -= rowSum;
+  }
+
+  return result;
+}
+
+function deltaFill(deltaPct?: number, fallbackIdx = 0): string {
+  if (deltaPct === undefined || Number.isNaN(deltaPct)) {
+    return PALETTE[fallbackIdx % PALETTE.length];
+  }
+  if (deltaPct >= 15) return '#059669';
+  if (deltaPct >= 5) return '#10b981';
+  if (deltaPct >= 0) return '#0d9488';
+  if (deltaPct >= -5) return '#b45309';
+  if (deltaPct >= -15) return '#e11d48';
+  return '#be123c';
+}
+
+export function TreemapChart({
+  tiles,
+  fmtUsd,
+  height = 240,
+  onTileClick,
+}: {
+  tiles: TreemapTile[];
+  fmtUsd: (n: number) => string;
+  height?: number;
+  onTileClick?: (tile: TreemapTile) => void;
+}) {
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const valid = tiles.filter((t) => t.value > 0);
+  if (valid.length === 0) {
+    return (
+      <div className="empty-state" style={{ padding: 20 }}>
+        <p style={{ margin: 0 }}>No treemap values yet.</p>
+      </div>
+    );
+  }
+
+  const W = 640;
+  const H = height;
+  const total = valid.reduce((s, t) => s + t.value, 0);
+
+  const groupMap = new Map<string, TreemapTile[]>();
+  for (const t of valid) {
+    const g = t.group || 'Holdings';
+    const arr = groupMap.get(g) ?? [];
+    arr.push(t);
+    groupMap.set(g, arr);
+  }
+
+  const groupNodes: TreemapTile[] = Array.from(groupMap.entries()).map(([g, items]) => ({
+    id: `__group__:${g}`,
+    label: g,
+    value: items.reduce((s, i) => s + i.value, 0),
+  }));
+
+  const groupRects = squarifyLayout(groupNodes, 0, 0, W, H);
+  const activeTile = valid.find((t) => t.id === hoverId) ?? null;
+
+  return (
+    <div>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        style={{ width: '100%', height, display: 'block', borderRadius: 8, overflow: 'hidden' }}
+        role="img"
+        aria-label="Holdings treemap chart"
+      >
+        {groupRects.map((gr, gIdx) => {
+          const items = groupMap.get(gr.item.label) ?? [];
+          const headerH = gr.h > 44 && gr.w > 64 ? 16 : 0;
+          const innerRects = squarifyLayout(
+            items,
+            gr.x + 1,
+            gr.y + headerH + 1,
+            Math.max(0, gr.w - 2),
+            Math.max(0, gr.h - headerH - 2),
+          );
+          return (
+            <g key={gr.item.id}>
+              <rect
+                x={gr.x}
+                y={gr.y}
+                width={Math.max(0, gr.w)}
+                height={Math.max(0, gr.h)}
+                fill="var(--surface-2)"
+                stroke="var(--border)"
+                strokeWidth="1"
+              />
+              {headerH > 0 && (
+                <text
+                  x={gr.x + 5}
+                  y={gr.y + 11.5}
+                  fontSize="9.5"
+                  fontWeight="700"
+                  fill="var(--muted)"
+                >
+                  {gr.item.label.length > 22 ? `${gr.item.label.slice(0, 21)}…` : gr.item.label}
+                </text>
+              )}
+              {innerRects.map((r, rIdx) => {
+                const isHover = hoverId === r.item.id;
+                const fill = deltaFill(r.item.deltaPct, gIdx + rIdx);
+                const showLabel = r.w > 42 && r.h > 22;
+                const showVal = r.w > 54 && r.h > 36;
+                return (
+                  <g
+                    key={r.item.id}
+                    style={{ cursor: onTileClick ? 'pointer' : 'default' }}
+                    onMouseEnter={() => setHoverId(r.item.id)}
+                    onMouseLeave={() => setHoverId(null)}
+                    onClick={() => onTileClick?.(r.item)}
+                  >
+                    <rect
+                      x={r.x + 0.5}
+                      y={r.y + 0.5}
+                      width={Math.max(0, r.w - 1)}
+                      height={Math.max(0, r.h - 1)}
+                      rx="3"
+                      fill={fill}
+                      fillOpacity={hoverId === null || isHover ? 0.88 : 0.48}
+                      stroke={isHover ? 'var(--text-strong)' : 'rgba(15,23,42,0.55)'}
+                      strokeWidth={isHover ? 1.8 : 0.8}
+                    />
+                    {showLabel && (
+                      <text
+                        x={r.x + 5}
+                        y={r.y + 14}
+                        fontSize="10.5"
+                        fontWeight="700"
+                        fill="#f8fafc"
+                        style={{ pointerEvents: 'none' }}
+                      >
+                        {r.item.label.length > Math.floor(r.w / 6.5)
+                          ? `${r.item.label.slice(0, Math.max(2, Math.floor(r.w / 6.5) - 1))}…`
+                          : r.item.label}
+                      </text>
+                    )}
+                    {showVal && (
+                      <text
+                        x={r.x + 5}
+                        y={r.y + 27}
+                        fontSize="9"
+                        fill="rgba(248,250,252,0.88)"
+                        style={{ pointerEvents: 'none' }}
+                      >
+                        {fmtUsd(r.item.value)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          );
+        })}
+      </svg>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, marginTop: 6, color: 'var(--muted)', minHeight: 18 }}>
+        {activeTile ? (
+          <>
+            <span>
+              <strong style={{ color: 'var(--text-strong)' }}>{activeTile.label}</strong>
+              {activeTile.subtitle ? ` · ${activeTile.subtitle}` : ''}
+            </span>
+            <span className="tabular" style={{ color: 'var(--text-strong)' }}>
+              {fmtUsd(activeTile.value)} ({((activeTile.value / total) * 100).toFixed(1)}%)
+              {activeTile.deltaPct !== undefined && (
+                <span style={{ marginLeft: 6, color: activeTile.deltaPct >= 0 ? 'var(--emerald)' : 'var(--crimson)' }}>
+                  {activeTile.deltaPct >= 0 ? '+' : ''}{activeTile.deltaPct.toFixed(1)}%
+                </span>
+              )}
+            </span>
+          </>
+        ) : (
+          <>
+            <span>Hover a tile to inspect · Click to drill down</span>
+            <span className="tabular">{fmtUsd(total)}</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface CalendarHeatmapDay {
+  date: string;
+  amount: number;
+  count?: number;
+}
+
+export function CalendarHeatmapChart({
+  days,
+  range = '3M',
+  fmtUsd,
+  onDayClick,
+}: {
+  days: CalendarHeatmapDay[];
+  range?: '3M' | '12M';
+  fmtUsd: (n: number) => string;
+  onDayClick?: (day: CalendarHeatmapDay) => void;
+}) {
+  const [hoverDay, setHoverDay] = useState<CalendarHeatmapDay | null>(null);
+  if (!days || days.length === 0) {
+    return (
+      <div className="empty-state" style={{ padding: 20 }}>
+        <p style={{ margin: 0 }}>No daily spending data yet.</p>
+      </div>
+    );
+  }
+
+  const totalDays = range === '12M' ? 364 : 91;
+  const weeks = Math.ceil(totalDays / 7);
+  const byDate = new Map<string, CalendarHeatmapDay>();
+  for (const d of days) {
+    byDate.set(d.date.slice(0, 10), d);
+  }
+
+  const maxAmount = Math.max(...days.map((d) => d.amount), 1);
+  const anchor = new Date(
+    days.map((d) => d.date.slice(0, 10)).sort().at(-1) || new Date().toISOString().slice(0, 10),
+  );
+  anchor.setUTCHours(0, 0, 0, 0);
+
+  const cells: { x: number; y: number; date: string; amount: number; count: number; level: number }[] = [];
+  const cellSize = range === '12M' ? 10 : 14;
+  const gap = range === '12M' ? 2 : 3;
+
+  for (let i = 0; i < weeks * 7; i++) {
+    const dt = new Date(anchor.getTime() - (weeks * 7 - 1 - i) * 86_400_000);
+    const iso = dt.toISOString().slice(0, 10);
+    const entry = byDate.get(iso);
+    const amount = entry?.amount ?? 0;
+    const count = entry?.count ?? 0;
+    const ratio = amount > 0 ? amount / maxAmount : 0;
+    const level = amount <= 0 ? 0 : ratio < 0.25 ? 1 : ratio < 0.5 ? 2 : ratio < 0.75 ? 3 : 4;
+    const col = Math.floor(i / 7);
+    const row = i % 7;
+    cells.push({
+      x: col * (cellSize + gap),
+      y: row * (cellSize + gap),
+      date: iso,
+      amount,
+      count,
+      level,
+    });
+  }
+
+  const levelColors = ['var(--surface-2)', '#065f46', '#059669', '#f59e0b', '#f43f5e'];
+  const W = weeks * (cellSize + gap);
+  const H = 7 * (cellSize + gap);
+
+  return (
+    <div>
+      <div style={{ overflowX: 'auto' }}>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: '100%', maxHeight: 140, display: 'block' }}
+          role="img"
+          aria-label={`Spending calendar heatmap (${range})`}
+        >
+          {cells.map((c) => {
+            const isHover = hoverDay?.date === c.date;
+            return (
+              <rect
+                key={c.date}
+                x={c.x}
+                y={c.y}
+                width={cellSize}
+                height={cellSize}
+                rx={2.5}
+                fill={levelColors[c.level]}
+                stroke={isHover ? 'var(--text-strong)' : 'rgba(15,23,42,0.35)'}
+                strokeWidth={isHover ? 1.5 : 0.6}
+                style={{ cursor: onDayClick ? 'pointer' : 'default' }}
+                onMouseEnter={() => setHoverDay({ date: c.date, amount: c.amount, count: c.count })}
+                onMouseLeave={() => setHoverDay(null)}
+                onClick={() => onDayClick?.({ date: c.date, amount: c.amount, count: c.count })}
+              />
+            );
+          })}
+        </svg>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--muted)', marginTop: 6, flexWrap: 'wrap', gap: 8 }}>
+        <span>
+          {hoverDay ? (
+            <>
+              <strong style={{ color: 'var(--text-strong)' }}>{hoverDay.date}</strong>:{' '}
+              <span className="tabular" style={{ color: 'var(--text-strong)' }}>{fmtUsd(hoverDay.amount)}</span>
+              {hoverDay.count ? ` (${hoverDay.count} tx)` : ''}
+            </>
+          ) : (
+            'Hover or click a day to inspect transactions'
+          )}
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <span>Less</span>
+          {levelColors.map((col, idx) => (
+            <span
+              key={idx}
+              style={{ width: 9, height: 9, borderRadius: 2, background: col, display: 'inline-block' }}
+            />
+          ))}
+          <span>More</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export interface DivergingBarItem {
+  label: string;
+  driftPct: number;
+  rebalanceUsd: number;
+  actualPct?: number;
+  targetPct?: number;
+}
+
+export function DivergingBarChart({
+  items,
+  fmtUsd,
+  onBarClick,
+}: {
+  items: DivergingBarItem[];
+  fmtUsd: (n: number) => string;
+  onBarClick?: (item: DivergingBarItem) => void;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  if (!items || items.length === 0) {
+    return (
+      <div className="empty-state" style={{ padding: 20 }}>
+        <p style={{ margin: 0 }}>No allocation drift data yet.</p>
+      </div>
+    );
+  }
+
+  const maxAbs = Math.max(...items.map((it) => Math.abs(it.driftPct)), 1);
+  const rowH = 28;
+  const W = 440;
+  const labelW = 104;
+  const rightW = 108;
+  const plotW = W - labelW - rightW;
+  const centerX = labelW + plotW / 2;
+  const H = items.length * rowH + 16;
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      style={{ width: '100%', height: Math.max(H, 60), display: 'block' }}
+      role="img"
+      aria-label="Allocation drift diverging bar chart"
+    >
+      <line x1={centerX} y1={4} x2={centerX} y2={H - 8} stroke="var(--border)" strokeWidth="1.2" strokeDasharray="3 2" />
+      {items.map((it, idx) => {
+        const y = idx * rowH + 8;
+        const barW = (Math.abs(it.driftPct) / maxAbs) * (plotW / 2 - 4);
+        const over = it.driftPct >= 0;
+        const x = over ? centerX : centerX - barW;
+        const fill = over ? 'var(--emerald)' : 'var(--crimson)';
+        const isHover = hoverIdx === idx;
+        const hint = it.rebalanceUsd >= 0 ? `Buy ${fmtUsd(it.rebalanceUsd)}` : `Sell ${fmtUsd(Math.abs(it.rebalanceUsd))}`;
+
+        return (
+          <g
+            key={it.label}
+            style={{ cursor: onBarClick ? 'pointer' : 'default' }}
+            onMouseEnter={() => setHoverIdx(idx)}
+            onMouseLeave={() => setHoverIdx(null)}
+            onClick={() => onBarClick?.(it)}
+          >
+            <text x={labelW - 6} y={y + 14} textAnchor="end" fontSize="10.5" fill={isHover ? 'var(--text-strong)' : 'var(--muted)'}>
+              {it.label.length > 15 ? `${it.label.slice(0, 14)}…` : it.label}
+            </text>
+            <rect
+              x={x}
+              y={y + 4}
+              width={Math.max(2, barW)}
+              height={14}
+              rx={3}
+              fill={fill}
+              fillOpacity={hoverIdx === null || isHover ? 0.9 : 0.45}
+            />
+            <text
+              x={W - rightW + 6}
+              y={y + 14}
+              fontSize="9.5"
+              fontWeight="600"
+              fill={over ? 'var(--emerald)' : 'var(--crimson)'}
+            >
+              {it.driftPct >= 0 ? '+' : ''}{it.driftPct.toFixed(1)}% · {hint}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export function BulletPaceBar({
+  label,
+  actual,
+  limit,
+  paceFraction,
+  fmtUsd,
+}: {
+  label: string;
+  actual: number;
+  limit: number;
+  paceFraction: number;
+  fmtUsd: (n: number) => string;
+}) {
+  const safeLimit = Math.max(limit, 1);
+  const clampedPace = Math.max(0, Math.min(1, paceFraction));
+  const usedFrac = Math.max(0, Math.min(1.25, actual / safeLimit));
+  const barFrac = Math.min(1, usedFrac);
+  const overBudget = actual > safeLimit;
+  const overPace = usedFrac > clampedPace + 0.05;
+  const fill = overBudget ? '#f43f5e' : overPace ? '#f59e0b' : '#10b981';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
+        <span style={{ color: 'var(--text-strong)', fontWeight: 500 }}>{label}</span>
+        <span className="tabular" style={{ color: overBudget ? 'var(--crimson)' : overPace ? 'var(--amber, #f59e0b)' : 'var(--muted)' }}>
+          {fmtUsd(actual)} / {fmtUsd(safeLimit)} ({Math.round(usedFrac * 100)}%)
+        </span>
+      </div>
+      <svg viewBox="0 0 320 14" style={{ width: '100%', height: 14, display: 'block' }} role="img" aria-label={`${label} budget pace bar`}>
+        <rect x={0} y={2} width={320} height={10} rx={4} fill="var(--surface-2)" />
+        <rect x={240} y={2} width={80} height={10} rx={3} fill="rgba(244,63,94,0.12)" />
+        <rect x={0} y={2} width={Math.max(2, barFrac * 320)} height={10} rx={4} fill={fill} />
+        <line
+          x1={clampedPace * 320}
+          y1={0}
+          x2={clampedPace * 320}
+          y2={14}
+          stroke="var(--text-strong)"
+          strokeWidth="2"
+        />
+      </svg>
+    </div>
+  );
+}
+
+export interface StackedBarSeries {
+  key: string;
+  label: string;
+  color?: string;
+}
+
+export interface StackedBarPoint {
+  label: string;
+  values: Record<string, number>;
+}
+
+export function StackedBarChart({
+  data,
+  series,
+  orientation = 'vertical',
+  fmtUsd,
+  height = 200,
+}: {
+  data: StackedBarPoint[];
+  series: StackedBarSeries[];
+  orientation?: 'vertical' | 'horizontal';
+  fmtUsd: (n: number) => string;
+  height?: number;
+}) {
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  if (!data || data.length === 0 || !series || series.length === 0) {
+    return (
+      <div className="empty-state" style={{ padding: 20 }}>
+        <p style={{ margin: 0 }}>No stacked series data yet.</p>
+      </div>
+    );
+  }
+
+  const visibleSeries = series
+    .map((s, idx) => ({ ...s, color: s.color || PALETTE[idx % PALETTE.length] }))
+    .filter((s) => !hidden.has(s.key));
+
+  const totals = data.map((d) =>
+    visibleSeries.reduce((s, ser) => s + Math.max(0, d.values[ser.key] ?? 0), 0),
+  );
+  const maxVal = Math.max(...totals, 1);
+
+  const toggleSeries = (key: string) => {
+    setHidden((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const activePoint = hoverIdx !== null ? data[hoverIdx] : null;
+  const W = 560;
+  const H = height;
+  const padL = 12;
+  const padR = 12;
+  const padT = 12;
+  const padB = 26;
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 8, fontSize: 11 }}>
+        {series.map((s, idx) => {
+          const col = s.color || PALETTE[idx % PALETTE.length];
+          const off = hidden.has(s.key);
+          return (
+            <button
+              key={s.key}
+              type="button"
+              onClick={() => toggleSeries(s.key)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                background: 'none',
+                border: '1px solid var(--border)',
+                borderRadius: 999,
+                padding: '2px 8px',
+                cursor: 'pointer',
+                color: off ? 'var(--muted)' : 'var(--text-strong)',
+                opacity: off ? 0.5 : 1,
+                fontSize: 11,
+              }}
+            >
+              <span style={{ width: 8, height: 8, borderRadius: 2, background: col, display: 'inline-block' }} />
+              {s.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        style={{ width: '100%', height, display: 'block' }}
+        role="img"
+        aria-label="Stacked bar chart"
+      >
+        {orientation === 'vertical' ? (
+          data.map((d, i) => {
+            const slotW = (W - padL - padR) / data.length;
+            const barW = Math.max(8, slotW * 0.66);
+            const x = padL + i * slotW + (slotW - barW) / 2;
+            const chartH = H - padT - padB;
+            let cursorY = H - padB;
+            const isHover = hoverIdx === i;
+
+            return (
+              <g
+                key={d.label}
+                onMouseEnter={() => setHoverIdx(i)}
+                onMouseLeave={() => setHoverIdx(null)}
+              >
+                {visibleSeries.map((ser) => {
+                  const v = Math.max(0, d.values[ser.key] ?? 0);
+                  const segH = (v / maxVal) * chartH;
+                  cursorY -= segH;
+                  if (segH <= 0.4) return null;
+                  return (
+                    <rect
+                      key={ser.key}
+                      x={x}
+                      y={cursorY}
+                      width={barW}
+                      height={segH}
+                      rx={2}
+                      fill={ser.color}
+                      fillOpacity={hoverIdx === null || isHover ? 0.92 : 0.45}
+                    />
+                  );
+                })}
+                <text
+                  x={x + barW / 2}
+                  y={H - 8}
+                  textAnchor="middle"
+                  fontSize="9.5"
+                  fill={isHover ? 'var(--text-strong)' : 'var(--muted)'}
+                >
+                  {d.label}
+                </text>
+              </g>
+            );
+          })
+        ) : (
+          data.map((d, i) => {
+            const rowH = (H - padT - padB) / data.length;
+            const barH = Math.max(8, rowH * 0.64);
+            const y = padT + i * rowH + (rowH - barH) / 2;
+            let cursorX = 76;
+            const plotW = W - cursorX - padR;
+            const isHover = hoverIdx === i;
+
+            return (
+              <g
+                key={d.label}
+                onMouseEnter={() => setHoverIdx(i)}
+                onMouseLeave={() => setHoverIdx(null)}
+              >
+                <text x={70} y={y + barH / 2 + 3.5} textAnchor="end" fontSize="9.5" fill={isHover ? 'var(--text-strong)' : 'var(--muted)'}>
+                  {d.label}
+                </text>
+                {visibleSeries.map((ser) => {
+                  const v = Math.max(0, d.values[ser.key] ?? 0);
+                  const segW = (v / maxVal) * plotW;
+                  const rx = cursorX;
+                  cursorX += segW;
+                  if (segW <= 0.4) return null;
+                  return (
+                    <rect
+                      key={ser.key}
+                      x={rx}
+                      y={y}
+                      width={segW}
+                      height={barH}
+                      rx={2}
+                      fill={ser.color}
+                      fillOpacity={hoverIdx === null || isHover ? 0.92 : 0.45}
+                    />
+                  );
+                })}
+              </g>
+            );
+          })
+        )}
+      </svg>
+
+      {activePoint && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
+          <strong style={{ color: 'var(--text-strong)' }}>{activePoint.label}</strong>
+          <span className="tabular" style={{ display: 'inline-flex', gap: 10 }}>
+            {visibleSeries.map((ser) => (
+              <span key={ser.key}>
+                <span style={{ color: ser.color }}>●</span> {ser.label}: {fmtUsd(activePoint.values[ser.key] ?? 0)}
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
