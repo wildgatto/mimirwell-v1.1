@@ -1352,15 +1352,79 @@ impl Database {
     /// v2.6.0 (gap #2): returns the USD rate as an exact Decimal; falls back
     /// to 1 when no row exists or the stored value is NaN/inf.
     pub fn get_fx_rate(&self, currency: &str) -> Decimal {
+        let code = currency.trim().to_ascii_uppercase();
+        if code.is_empty() || code == "USD" {
+            return Decimal::ONE;
+        }
         self.conn
             .query_row(
                 "SELECT usd_rate FROM fx_rates WHERE UPPER(currency) = UPPER(?1)",
-                params![currency],
+                params![&code],
                 |r| r.get::<_, f64>(0),
             )
             .ok()
             .and_then(|v| Decimal::try_from(v).ok())
             .unwrap_or(Decimal::ONE)
+    }
+
+    /// Loads all current FX rates into an uppercase-keyed map in a single query.
+    fn load_fx_rates_map(&self) -> HashMap<String, Decimal> {
+        let mut map = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare("SELECT UPPER(currency), usd_rate FROM fx_rates") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) {
+                for row in rows.flatten() {
+                    if let Ok(dec) = Decimal::try_from(row.1) {
+                        map.insert(row.0, dec);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// Loads FX rate history sorted ascending by `as_of_date` per uppercase currency in a single query.
+    fn load_fx_history_map(&self) -> HashMap<String, Vec<(String, Decimal)>> {
+        let mut map: HashMap<String, Vec<(String, Decimal)>> = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT UPPER(currency), as_of_date, usd_rate FROM fx_rate_history ORDER BY as_of_date ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+            }) {
+                for (cur, dt, rate) in rows.flatten() {
+                    if let Ok(dec) = Decimal::try_from(rate) {
+                        map.entry(cur).or_default().push((dt, dec));
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn convert_with_fx_cache(
+        amount: Decimal,
+        currency: &str,
+        as_of_date: &str,
+        fx_rates: &HashMap<String, Decimal>,
+        fx_history: &HashMap<String, Vec<(String, Decimal)>>,
+    ) -> Decimal {
+        let code = currency.trim().to_ascii_uppercase();
+        if code.is_empty() || code == "USD" {
+            return amount.round_dp(2);
+        }
+        let rate = fx_history
+            .get(&code)
+            .and_then(|series| {
+                let target = as_of_date.trim();
+                series
+                    .iter()
+                    .rev()
+                    .find(|(dt, _)| dt.as_str() <= target)
+                    .map(|(_, r)| *r)
+            })
+            .or_else(|| fx_rates.get(&code).copied())
+            .unwrap_or(Decimal::ONE);
+        (amount * rate).round_dp(2)
     }
 
     pub fn is_credit_normal(t: &AccountType) -> bool {
@@ -3072,7 +3136,7 @@ impl Database {
         }
 
         fn dfs(
-            db: &Database,
+            fx_rates: &HashMap<String, Decimal>,
             parent_key: Option<String>,
             prefix: &str,
             depth: usize,
@@ -3100,7 +3164,12 @@ impl Database {
                     };
                     let direct_balance = *direct_balances.get(&acct.id).unwrap_or(&Decimal::ZERO) * sign;
                     let rolled_up_balance = calc_rollup(&acct.id, children_map, direct_balances) * sign;
-                    let fx = db.get_fx_rate(&acct.currency);
+                    let code = acct.currency.trim().to_ascii_uppercase();
+                    let fx = if code.is_empty() || code == "USD" {
+                        Decimal::ONE
+                    } else {
+                        fx_rates.get(&code).copied().unwrap_or(Decimal::ONE)
+                    };
                     // v2.6.0 (gap #2): native Decimal multiply + round; no f64/string roundtrip.
                     let usd_rolled = (rolled_up_balance * fx).round_dp(2);
                     let net_equity = linked_debt.get(&acct.id).map(|debt| (usd_rolled - *debt).round_dp(2));
@@ -3117,7 +3186,7 @@ impl Database {
                         split_count,
                     });
                     dfs(
-                        db,
+                        fx_rates,
                         Some(acct.id.clone()),
                         &full_path,
                         depth + 1,
@@ -3131,8 +3200,9 @@ impl Database {
             }
         }
 
+        let fx_rates = self.load_fx_rates_map();
         let mut out = Vec::new();
-        dfs(self, None, "", 0, &children_map, &direct_balances, &split_counts, &linked_debt, &mut out);
+        dfs(&fx_rates, None, "", 0, &children_map, &direct_balances, &split_counts, &linked_debt, &mut out);
         Ok(out)
     }
 
@@ -3199,14 +3269,26 @@ impl Database {
             acct_names.insert(a.id, a.name);
         }
 
-        let sql = match limit {
-            Some(lim) => format!("SELECT id, date, description, fitid FROM transactions ORDER BY date DESC, id DESC LIMIT {lim}"),
-            None => "SELECT id, date, description, fitid FROM transactions ORDER BY date DESC, id DESC".to_string(),
+        let tx_rows: Vec<(String, String, String, Option<String>)> = match limit {
+            Some(lim) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, date, description, fitid FROM transactions ORDER BY date DESC, id DESC LIMIT ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![lim as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, date, description, fitid FROM transactions ORDER BY date DESC, id DESC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            }
         };
-        let mut stmt = self.conn.prepare(&sql)?;
-        let tx_rows: Vec<(String, String, String, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut splits_by_tx: HashMap<String, Vec<Split>> = HashMap::with_capacity(tx_rows.len());
         if !tx_rows.is_empty() {
@@ -3294,7 +3376,6 @@ impl Database {
     }
 
     pub fn list_holdings(&self) -> Result<Vec<Holding>> {
-        let _ = self.sync_investment_portfolios();
         self.list_holdings_raw()
     }
 
@@ -5403,8 +5484,19 @@ impl Database {
     }
 
     pub fn forecast_cashflow(&self, days_ahead: i64) -> Result<Vec<CashflowForecastPoint>> {
-        let summary = self.get_command_center_summary(None)?;
-        let mut bal = summary.liquid_cash;
+        // Compute starting liquid cash directly from the account tree instead of
+        // calling get_command_center_summary (which runs alerts/anomalies/screener/TLH).
+        let tree = self.get_account_tree(false, None)?;
+        let mut bal = Decimal::ZERO;
+        for n in &tree {
+            if !n.has_children
+                && n.account.account_type == AccountType::Asset
+                && n.account.asset_category == "Cash"
+            {
+                bal += n.usd_rolled_up_balance;
+            }
+        }
+        bal = bal.round_dp(2);
         let bills = self.list_recurring_bills()?;
         let start = Utc::now().date_naive();
         let end = start + Duration::days(days_ahead.clamp(30, 365));
@@ -5599,6 +5691,8 @@ impl Database {
         let debt_to_asset_pct = ((total_liabilities.to_f64().unwrap_or(0.0) / total_a_f) * 1000.0).round() / 10.0;
 
         // Spending breakdown: only include Expense accounts for the current period (current month, falling back to 90d)
+        let fx_rates = self.load_fx_rates_map();
+        let fx_history = self.load_fx_history_map();
         let month_start = Utc::now().date_naive().format("%Y-%m-01").to_string();
         let cutoff_90_spend = (Utc::now().date_naive() - Duration::days(90)).format("%Y-%m-%d").to_string();
         let collect_expense_splits = |since_date: &str| -> Result<HashMap<String, Decimal>> {
@@ -5617,7 +5711,7 @@ impl Database {
             for (name, cur, amt_s, dt) in rows.flatten() {
                 let raw = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO);
                 if raw > Decimal::ZERO {
-                    let usd = self.convert_to_base_currency_on_date(raw, &cur, &dt);
+                    let usd = Self::convert_with_fx_cache(raw, &cur, &dt, &fx_rates, &fx_history);
                     *totals.entry(name).or_insert(Decimal::ZERO) += usd;
                 }
             }
@@ -5654,7 +5748,7 @@ impl Database {
                 .flatten()
                 .map(|(cur, amt_s, dt)| {
                     let amt = Decimal::from_str(&amt_s).unwrap_or(Decimal::ZERO).abs();
-                    self.convert_to_base_currency_on_date(amt, &cur, &dt)
+                    Self::convert_with_fx_cache(amt, &cur, &dt, &fx_rates, &fx_history)
                 })
                 .sum();
             monthly_spend_d = exp_90 / Decimal::from(3);
@@ -11757,6 +11851,7 @@ mod v122_bugfix_tests {
         }).unwrap();
         db.set_account_ending_balance("inv_child", Decimal::from(15000), Some("2026-12-01"), false).unwrap();
 
+        db.sync_investment_portfolios().unwrap();
         let holdings = db.list_holdings().unwrap();
         assert!(holdings.iter().any(|h| h.account_id == "inv_child" && h.ticker == "VTI" && h.market_value == Decimal::from(15000)));
         let rollups = db.get_investment_rollups().unwrap();
@@ -12099,6 +12194,7 @@ mod v126_tests {
         assert_eq!(updated.last_price, Decimal::from(300));
         assert!(updated.manual_override);
 
+        db.sync_investment_portfolios().unwrap();
         let holdings = db.list_holdings().unwrap();
         let vti = holdings.iter().find(|h| h.ticker == "VTI").unwrap();
         assert_eq!(vti.current_price, Decimal::from(300));

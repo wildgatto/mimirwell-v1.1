@@ -96,7 +96,7 @@ export function CommandCenterHub({
       for (const k of keys) map[k] = true;
       setDismissedKeys(map);
     }).catch(() => {});
-  }, [summary, ownerFilter, privacyVersion]);
+  }, [summary, ownerFilter]);
 
   const visibleTreeRows = (nodes: AccountTreeNode[]) => {
     const out: AccountTreeNode[] = [];

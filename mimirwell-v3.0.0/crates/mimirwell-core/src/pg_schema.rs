@@ -927,8 +927,10 @@ CREATE TABLE IF NOT EXISTS property_depreciation_schedules (
 
             -- Core query-path indexes mirrored from SQLite db.rs
             CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC);
+            CREATE INDEX IF NOT EXISTS idx_transactions_date_id ON transactions(date DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_transactions_needs_review ON transactions(needs_review);
             CREATE INDEX IF NOT EXISTS idx_accounts_parent ON accounts(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_accounts_type ON accounts(account_type);
             CREATE INDEX IF NOT EXISTS idx_holdings_account ON holdings(account_id);
             CREATE INDEX IF NOT EXISTS idx_tax_lots_acct_ticker ON tax_lots(account_id, ticker);
             CREATE INDEX IF NOT EXISTS idx_lot_disposals_acct_date ON lot_disposals(account_id, disposed_date);

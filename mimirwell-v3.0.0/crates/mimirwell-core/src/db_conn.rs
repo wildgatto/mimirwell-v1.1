@@ -493,6 +493,7 @@ struct PgInner {
     last_reconnect_at: Option<Instant>,
     reconnect_count: u64,
     stmt_cache: std::collections::HashMap<String, postgres::Statement>,
+    stmt_cache_order: std::collections::VecDeque<String>,
 }
 
 const PG_STMT_CACHE_MAX: usize = 512;
@@ -532,6 +533,7 @@ impl PgConnection {
                 last_reconnect_at: None,
                 reconnect_count: 0,
                 stmt_cache: std::collections::HashMap::new(),
+                stmt_cache_order: std::collections::VecDeque::new(),
             }),
         })
     }
@@ -583,6 +585,7 @@ impl PgConnection {
                         g.last_reconnect_at = Some(Instant::now());
                         g.reconnect_count = g.reconnect_count.saturating_add(1);
                         g.stmt_cache.clear();
+                        g.stmt_cache_order.clear();
                     }
                     return Ok(());
                 }
@@ -1387,9 +1390,13 @@ fn get_or_prepare_pg(
     }
     let stmt = inner.client.prepare(sql)?;
     if inner.stmt_cache.len() >= PG_STMT_CACHE_MAX {
-        inner.stmt_cache.clear();
+        if let Some(oldest) = inner.stmt_cache_order.pop_front() {
+            inner.stmt_cache.remove(&oldest);
+        }
     }
-    inner.stmt_cache.insert(sql.to_string(), stmt.clone());
+    let key = sql.to_string();
+    inner.stmt_cache_order.push_back(key.clone());
+    inner.stmt_cache.insert(key, stmt.clone());
     Ok(stmt)
 }
 

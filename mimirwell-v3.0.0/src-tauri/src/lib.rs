@@ -4390,18 +4390,25 @@ pub fn run() {
         }
     };
 
-    if !needs_reconnect {
-        let _ = db.process_due_recurring_bills();
-        let _ = db.record_daily_net_worth_snapshot();
-        // Demo seeding is strictly opt-in via Vault -> Load Demo Book.
-        let _ = run_quantitative_screener(&db, ScreenerWeights::default());
-    }
     let unlocked_on_start = !needs_reconnect && !db.is_vault_locked();
+    let db_arc = Arc::new(Mutex::new(db));
+
+    if !needs_reconnect {
+        let db_bg = Arc::clone(&db_arc);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(guard) = db_bg.lock() {
+                let _ = guard.process_due_recurring_bills();
+                let _ = guard.record_daily_net_worth_snapshot();
+                // Demo seeding is strictly opt-in via Vault -> Load Demo Book.
+                let _ = run_quantitative_screener(&guard, ScreenerWeights::default());
+            }
+        });
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
-            db: Arc::new(Mutex::new(db)),
+            db: db_arc,
             vault_unlocked: AtomicBool::new(unlocked_on_start),
             backend_needs_reconnect: AtomicBool::new(needs_reconnect),
         })
