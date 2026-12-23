@@ -191,17 +191,34 @@ export function TransactionEditorPanel({
               <option value="C">C</option>
               <option value="R">R</option>
             </select>
-            <input
-              className="tabular"
-              placeholder="0.00"
-              value={sp.amount}
-              onChange={(e) =>
-                setTxEditor({
-                  ...txEditor,
-                  splits: txEditor.splits.map((s, i) => (i === idx ? { ...s, amount: e.target.value } : s)),
-                })
-              }
-            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                className="tabular"
+                style={{ width: '100%' }}
+                placeholder="0.00"
+                title="Raw signed amount (DR >= 0, CR < 0). Splits must sum to $0.00."
+                value={sp.amount}
+                onChange={(e) =>
+                  setTxEditor({
+                    ...txEditor,
+                    splits: txEditor.splits.map((s, i) => (i === idx ? { ...s, amount: e.target.value } : s)),
+                  })
+                }
+              />
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '2px 4px',
+                  borderRadius: 4,
+                  background: 'var(--surface-2, rgba(255,255,255,0.08))',
+                  color: 'var(--muted)',
+                  letterSpacing: '0.03em',
+                }}
+              >
+                {(Number(sp.amount) || 0) >= 0 ? 'DR' : 'CR'}
+              </span>
+            </div>
             <button
               className="btn"
               disabled={txEditor.splits.length <= 2}

@@ -27,6 +27,7 @@ import { MiniTrendSparkline, SankeyFlowChart } from '../Charts';
 import { ConfirmDialog, ConfirmDialogState } from '../ConfirmDialog';
 import { StatementReconcileModal } from '../StatementReconcileModal';
 import { PaycheckAuditPanel } from '../PaycheckAuditPanel';
+import { formatSplitDisplay, splitToneColor } from '../../utils/format';
 import { RewardsSweepPanel } from '../RewardsSweepPanel';
 import { CashFlowRadarPanel } from '../CashFlowRadarPanel';
 import { ReceiptsPanel } from '../ReceiptsPanel';
@@ -1104,12 +1105,33 @@ export function CashFlowHub({
                                         + Attach Receipt
                                       </button>
                                     </div>
-                                    {row.splits.map((s) => (
-                                      <div key={s.id} className="row" style={{ justifyContent: 'space-between', padding: '3px 0' }}>
-                                        <span><strong>{s.account_name}</strong> ({s.reconcile_state}) {s.memo ? <span style={{ color: 'var(--muted)' }}>— {s.memo}</span> : null}</span>
-                                        <span className={`num ${parseFloat(s.amount) < 0 ? 'neg' : 'pos'}`}>{fmtUsd(s.amount)}</span>
-                                      </div>
-                                    ))}
+                                    {row.splits.map((s) => {
+                                      const acctType = tree.find((n) => n.account.id === s.account_id)?.account.account_type;
+                                      const disp = formatSplitDisplay(s.amount, acctType);
+                                      const color = splitToneColor(disp.tone);
+                                      const cls = disp.tone === 'pos' ? 'pos' : disp.tone === 'neg' ? 'neg' : '';
+                                      return (
+                                        <div key={s.id} className="row" style={{ justifyContent: 'space-between', padding: '3px 0' }}>
+                                          <span><strong>{s.account_name}</strong> ({s.reconcile_state}) {s.memo ? <span style={{ color: 'var(--muted)' }}>— {s.memo}</span> : null}</span>
+                                          <span className="row" style={{ gap: 6, alignItems: 'center' }}>
+                                            <span
+                                              style={{
+                                                fontSize: 10,
+                                                fontWeight: 700,
+                                                padding: '1px 5px',
+                                                borderRadius: 4,
+                                                background: 'var(--surface-2, rgba(255,255,255,0.08))',
+                                                color: 'var(--muted)',
+                                                letterSpacing: '0.03em',
+                                              }}
+                                            >
+                                              {disp.side}
+                                            </span>
+                                            <span className={`num ${cls}`} style={color ? { color } : undefined}>{disp.text}</span>
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
                                     {rowReceipts.length > 0 && (
                                       <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 6 }}>
                                         Receipts: {rowReceipts.map((rc) => rc.file_name).join(', ')}
