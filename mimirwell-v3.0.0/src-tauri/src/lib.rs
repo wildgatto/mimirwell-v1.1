@@ -98,73 +98,74 @@ async fn generate_ai_rules_from_csv(
     desc_col: usize,
 ) -> AppResult<usize> {
     require_unlocked(&state)?;
-    let (ai_cfg, items, existing_patterns, acct_opts) = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        let preview = io_ofx_csv::preview_csv_file(&PathBuf::from(&path)).map_err(crate::AppError::from)?;
-        let mut seen = std::collections::HashSet::new();
-        let mut cat_inputs = Vec::new();
-        for (i, row) in preview.sample_rows.iter().enumerate() {
-            if let Some(d) = row.get(desc_col) {
-                let clean = d.trim().to_string();
-                if !clean.is_empty() && seen.insert(clean.to_ascii_uppercase()) {
-                    cat_inputs.push(mimirwell_core::models::AiCategoryInput {
-                        item_id: format!("csv-sample-{i}"),
-                        description: clean.clone(),
-                        memo: clean,
-                        amount: "0".into(),
-                        date: String::new(),
-                    });
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<usize> {
+        let (ai_cfg, items, existing_patterns, acct_opts) = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            let preview = io_ofx_csv::preview_csv_file(&PathBuf::from(&path)).map_err(crate::AppError::from)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut cat_inputs = Vec::new();
+            for (i, row) in preview.sample_rows.iter().enumerate() {
+                if let Some(d) = row.get(desc_col) {
+                    let clean = d.trim().to_string();
+                    if !clean.is_empty() && seen.insert(clean.to_ascii_uppercase()) {
+                        cat_inputs.push(mimirwell_core::models::AiCategoryInput {
+                            item_id: format!("csv-sample-{i}"),
+                            description: clean.clone(),
+                            memo: clean,
+                            amount: "0".into(),
+                            date: String::new(),
+                        });
+                    }
                 }
             }
+            let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
+            let rules = db.list_smart_rules().map_err(crate::AppError::from)?;
+            let patterns: std::collections::HashSet<String> =
+                rules.into_iter().map(|r| r.pattern.to_ascii_uppercase()).collect();
+            let opts = db
+                .list_accounts()
+                .map_err(crate::AppError::from)?
+                .into_iter()
+                .map(|a| mimirwell_core::models::AiAccountOption {
+                    id: a.id,
+                    name: a.name,
+                    account_type: format!("{:?}", a.account_type),
+                })
+                .collect::<Vec<_>>();
+            (cfg, cat_inputs, patterns, opts)
+        };
+
+        if items.is_empty() {
+            return Ok(0);
         }
-        let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
-        let rules = db.list_smart_rules().map_err(crate::AppError::from)?;
-        let patterns: std::collections::HashSet<String> =
-            rules.into_iter().map(|r| r.pattern.to_ascii_uppercase()).collect();
-        let opts = db
-            .list_accounts()
-            .map_err(crate::AppError::from)?
-            .into_iter()
-            .map(|a| mimirwell_core::models::AiAccountOption {
-                id: a.id,
-                name: a.name,
-                account_type: format!("{:?}", a.account_type),
-            })
-            .collect::<Vec<_>>();
-        (cfg, cat_inputs, patterns, opts)
-    };
 
-    if items.is_empty() {
-        return Ok(0);
-    }
-
-    let force_offline = !ai_cfg.enabled;
-    let suggestions = tauri::async_runtime::spawn_blocking(move || {
-        mimirwell_ai::categorizer::suggest_categories_with_options(
+        let force_offline = !ai_cfg.enabled;
+        let suggestions = mimirwell_ai::categorizer::suggest_categories_with_options(
             &ai_cfg,
             &items,
             &acct_opts,
             false,
             force_offline,
-        )
+        );
+
+        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        let mut created = 0usize;
+        for s in suggestions {
+            let Some(acct_id) = s.matched_account_id else { continue; };
+            let Some(ref raw_pat) = s.normalized_payee else { continue; };
+            let pattern = raw_pat.trim();
+            if pattern.len() < 3 || existing_patterns.contains(&pattern.to_ascii_uppercase()) {
+                continue;
+            }
+            if db.upsert_smart_rule(None, pattern, pattern, &acct_id, 80).is_ok() {
+                created += 1;
+            }
+        }
+        Ok(created)
     })
     .await
-    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?;
-
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    let mut created = 0usize;
-    for s in suggestions {
-        let Some(acct_id) = s.matched_account_id else { continue; };
-        let Some(ref raw_pat) = s.normalized_payee else { continue; };
-        let pattern = raw_pat.trim();
-        if pattern.len() < 3 || existing_patterns.contains(&pattern.to_ascii_uppercase()) {
-            continue;
-        }
-        if db.upsert_smart_rule(None, pattern, pattern, &acct_id, 80).is_ok() {
-            created += 1;
-        }
-    }
-    Ok(created)
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
 }
 
 #[tauri::command]
@@ -295,33 +296,34 @@ async fn suggest_ai_categories(
     force_offline: Option<bool>,
 ) -> AppResult<Vec<mimirwell_core::models::AiCategorySuggestion>> {
     require_unlocked(&state)?;
-    let (cfg, acct_opts) = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
-        let accts = db.list_accounts().map_err(crate::AppError::from)?;
-        let opts = accts
-            .into_iter()
-            .map(|a| mimirwell_core::models::AiAccountOption {
-                id: a.id,
-                name: a.name,
-                account_type: format!("{:?}", a.account_type),
-            })
-            .collect::<Vec<_>>();
-        (cfg, opts)
-    };
-    let auto_create = allow_auto_create.unwrap_or(cfg.allow_auto_create_accounts);
-    let offline = force_offline.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
-        mimirwell_ai::categorizer::suggest_categories_with_options(
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<mimirwell_core::models::AiCategorySuggestion>> {
+        let (cfg, acct_opts) = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
+            let accts = db.list_accounts().map_err(crate::AppError::from)?;
+            let opts = accts
+                .into_iter()
+                .map(|a| mimirwell_core::models::AiAccountOption {
+                    id: a.id,
+                    name: a.name,
+                    account_type: format!("{:?}", a.account_type),
+                })
+                .collect::<Vec<_>>();
+            (cfg, opts)
+        };
+        let auto_create = allow_auto_create.unwrap_or(cfg.allow_auto_create_accounts);
+        let offline = force_offline.unwrap_or(false);
+        Ok(mimirwell_ai::categorizer::suggest_categories_with_options(
             &cfg,
             &items,
             &acct_opts,
             auto_create,
             offline,
-        )
+        ))
     })
     .await
-    .map_err(|e| AppError::Message(format!("Task join error: {e}")))
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
 }
 
 
@@ -837,26 +839,26 @@ async fn generate_ai_thesis(
     _model: Option<String>,
 ) -> AppResult<AiThesisCard> {
     require_unlocked(&state)?;
-    let (cand, cfg) = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        let list = db.list_screener_results().map_err(crate::AppError::from)?;
-        let cand = list
-            .into_iter()
-            .find(|c| c.ticker.eq_ignore_ascii_case(&ticker))
-            .ok_or_else(|| format!("Ticker {ticker} not found"))?;
-        let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
-        (cand, cfg)
-    };
-    let cand_clone = cand.clone();
-    let card = tauri::async_runtime::spawn_blocking(move || {
-        generate_stock_thesis_with_config(&cand_clone, &cfg)
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<AiThesisCard> {
+        let (cand, cfg) = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            let list = db.list_screener_results().map_err(crate::AppError::from)?;
+            let cand = list
+                .into_iter()
+                .find(|c| c.ticker.eq_ignore_ascii_case(&ticker))
+                .ok_or_else(|| format!("Ticker {ticker} not found"))?;
+            let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
+            (cand, cfg)
+        };
+        let card = generate_stock_thesis_with_config(&cand, &cfg);
+        let json = serde_json::to_string(&card).map_err(crate::AppError::from)?;
+        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        db.attach_ai_thesis(&cand.ticker, &json).map_err(crate::AppError::from)?;
+        Ok(card)
     })
     .await
-    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?;
-    let json = serde_json::to_string(&card).map_err(crate::AppError::from)?;
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.attach_ai_thesis(&cand.ticker, &json).map_err(crate::AppError::from)?;
-    Ok(card)
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
 }
 
 struct TauriToolHost {
@@ -2609,13 +2611,16 @@ async fn extract_receipt_preview(state: State<'_, AppState>, source_path: String
     require_unlocked(&state)?;
     let src_read = std::path::PathBuf::from(source_path.trim());
     let fname = src_read.file_name().and_then(|n| n.to_str()).unwrap_or("receipt").to_string();
-    let cfg = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        db.get_ai_config().map_err(crate::AppError::from)?
-    };
-    tauri::async_runtime::spawn_blocking(move || extract_receipt_blocking(&src_read, &fname, &cfg))
-        .await
-        .map_err(|e| AppError::Message(format!("Task join error: {e}")))
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<mimirwell_ai::ExtractedReceipt> {
+        let cfg = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            db.get_ai_config().map_err(crate::AppError::from)?
+        };
+        Ok(extract_receipt_blocking(&src_read, &fname, &cfg))
+    })
+    .await
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
 }
 
 #[tauri::command]
@@ -2634,26 +2639,25 @@ async fn attach_receipt(
         .and_then(|n| n.to_str())
         .unwrap_or("receipt")
         .to_string();
-    let cfg = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        db.get_ai_config().map_err(crate::AppError::from)?
-    };
-    let (merchant, total, notes) = if use_ollama {
-        let fname = file_name.clone();
-        let src_read = src_owned.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let ex = extract_receipt_blocking(&src_read, &fname, &cfg);
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<mimirwell_core::ReceiptAttachment> {
+        let cfg = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            db.get_ai_config().map_err(crate::AppError::from)?
+        };
+        let (merchant, total, notes) = if use_ollama {
+            let ex = extract_receipt_blocking(&src_owned, &file_name, &cfg);
             (ex.merchant, ex.total, format!("{} ({})", ex.notes, ex.source))
-        })
-        .await
-        .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
-    } else {
-        (file_name, String::new(), "Attached locally".into())
-    };
-    let receipts_dir = mimirwell_core::default_receipts_dir();
-    let db = state.db.lock().map_err(crate::AppError::from)?;
-    db.attach_receipt(&transaction_id, &src_owned, &receipts_dir, &merchant, &total, &notes)
-        .map_err(crate::AppError::from)
+        } else {
+            (file_name, String::new(), "Attached locally".into())
+        };
+        let receipts_dir = mimirwell_core::default_receipts_dir();
+        let db = db_arc.lock().map_err(crate::AppError::from)?;
+        db.attach_receipt(&transaction_id, &src_owned, &receipts_dir, &merchant, &total, &notes)
+            .map_err(crate::AppError::from)
+    })
+    .await
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?
 }
 
 #[tauri::command]
@@ -2998,28 +3002,29 @@ fn import_receipt_to_ledger(
 #[tauri::command]
 async fn run_budget_health_audit(state: State<'_, AppState>) -> AppResult<mimirwell_core::models::BudgetHealthAudit> {
     require_unlocked(&state)?;
-    let (base, cfg, ctx) = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        let base = db.compute_budget_health_audit().map_err(crate::AppError::from)?;
-        let cfg = db.get_ai_config().unwrap_or_default();
-        let sts = db.get_safe_to_spend().ok();
-        let merchants = db.get_merchant_analytics(3).unwrap_or_default();
-        let top_m: Vec<String> = merchants.iter().take(5).map(|m| format!("{} (${})", m.merchant, m.total_spent)).collect();
-        let ctx = format!(
-            "Safe-to-Spend: ${} (${}/day), Liquid Cash: ${}, Upcoming Bills: ${}, Top 3M Merchants: {}",
-            sts.as_ref().map(|s| s.safe_to_spend_monthly.to_string()).unwrap_or_default(),
-            sts.as_ref().map(|s| s.safe_to_spend_daily.to_string()).unwrap_or_default(),
-            sts.as_ref().map(|s| s.liquid_cash.to_string()).unwrap_or_default(),
-            sts.as_ref().map(|s| s.upcoming_bills_30d.to_string()).unwrap_or_default(),
-            top_m.join(", ")
-        );
-        (base, cfg, ctx)
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        mimirwell_ai::run_budget_health_audit_with_config(&base, &ctx, &cfg)
+    let db_arc = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<mimirwell_core::models::BudgetHealthAudit> {
+        let (base, cfg, ctx) = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            let base = db.compute_budget_health_audit().map_err(crate::AppError::from)?;
+            let cfg = db.get_ai_config().unwrap_or_default();
+            let sts = db.get_safe_to_spend().ok();
+            let merchants = db.get_merchant_analytics(3).unwrap_or_default();
+            let top_m: Vec<String> = merchants.iter().take(5).map(|m| format!("{} (${})", m.merchant, m.total_spent)).collect();
+            let ctx = format!(
+                "Safe-to-Spend: ${} (${}/day), Liquid Cash: ${}, Upcoming Bills: ${}, Top 3M Merchants: {}",
+                sts.as_ref().map(|s| s.safe_to_spend_monthly.to_string()).unwrap_or_default(),
+                sts.as_ref().map(|s| s.safe_to_spend_daily.to_string()).unwrap_or_default(),
+                sts.as_ref().map(|s| s.liquid_cash.to_string()).unwrap_or_default(),
+                sts.as_ref().map(|s| s.upcoming_bills_30d.to_string()).unwrap_or_default(),
+                top_m.join(", ")
+            );
+            (base, cfg, ctx)
+        };
+        Ok(mimirwell_ai::run_budget_health_audit_with_config(&base, &ctx, &cfg))
     })
     .await
-    .map_err(crate::AppError::from)
+    .map_err(crate::AppError::from)?
 }
 
 #[tauri::command]
