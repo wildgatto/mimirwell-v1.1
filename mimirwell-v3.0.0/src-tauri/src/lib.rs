@@ -187,11 +187,11 @@ fn save_ai_config(
 }
 
 fn resolve_ai_config_with_stored_secret(
-    state: &State<'_, AppState>,
+    db_arc: &Arc<Mutex<Database>>,
     mut config: mimirwell_core::models::AiConfig,
 ) -> AppResult<mimirwell_core::models::AiConfig> {
     if config.api_key.trim().starts_with("••••") {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
+        let db = db_arc.lock().map_err(crate::AppError::from)?;
         config.api_key = db.get_ai_config().map(|c| c.api_key).unwrap_or_default();
     }
     Ok(config)
@@ -203,14 +203,15 @@ async fn test_ai_connection(
     config: mimirwell_core::models::AiConfig,
 ) -> AppResult<mimirwell_core::models::AiTestResult> {
     require_unlocked(&state)?;
-    let eff = resolve_ai_config_with_stored_secret(&state, config)?;
-    let res: Result<mimirwell_core::models::AiTestResult, String> = tauri::async_runtime::spawn_blocking(move || {
-        let client = mimirwell_ai::provider::AiClient::new(eff)?;
+    let db_arc = Arc::clone(&state.db);
+    let res: Result<mimirwell_core::models::AiTestResult, AppError> = tauri::async_runtime::spawn_blocking(move || {
+        let eff = resolve_ai_config_with_stored_secret(&db_arc, config)?;
+        let client = mimirwell_ai::provider::AiClient::new(eff).map_err(AppError::from)?;
         Ok(client.test_connection())
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {e}")))?;
-    Ok(res?)
+    res
 }
 
 #[tauri::command]
@@ -219,14 +220,15 @@ async fn list_ai_models(
     config: mimirwell_core::models::AiConfig,
 ) -> AppResult<Vec<String>> {
     require_unlocked(&state)?;
-    let eff = resolve_ai_config_with_stored_secret(&state, config)?;
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        let client = mimirwell_ai::provider::AiClient::new(eff)?;
-        client.list_models()
+    let db_arc = Arc::clone(&state.db);
+    let res: Result<Vec<String>, AppError> = tauri::async_runtime::spawn_blocking(move || {
+        let eff = resolve_ai_config_with_stored_secret(&db_arc, config)?;
+        let client = mimirwell_ai::provider::AiClient::new(eff).map_err(AppError::from)?;
+        client.list_models().map_err(AppError::from)
     })
     .await
     .map_err(|e| AppError::Message(format!("Task join error: {e}")))?;
-    Ok(res?)
+    res
 }
 
 
@@ -981,64 +983,65 @@ async fn ask_ai(
     _model: Option<String>,
 ) -> AppResult<String> {
     require_unlocked(&state)?;
-    let (ctx, cfg, parsed_hist) = {
-        let db = state.db.lock().map_err(crate::AppError::from)?;
-        let s = db.get_command_center_summary(None).map_err(crate::AppError::from)?;
-        let p = compute_portfolio_analytics(&db).map_err(crate::AppError::from)?;
-        let budgets = db.list_budgets().unwrap_or_default();
-        let bills = db.list_recurring_bills().unwrap_or_default();
-        let mut holdings = db.list_holdings().unwrap_or_default();
-        holdings.sort_by(|a, b| b.market_value.cmp(&a.market_value));
-        let tlh = find_tlh_candidates(&db).unwrap_or_default();
-        let sankey = db.get_cash_flow_sankey(3).ok();
-        let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
-        let exp_cats: Vec<String> = sankey
-            .as_ref()
-            .map(|sk| {
-                sk.nodes
-                    .iter()
-                    .filter(|n| n.group == "expense")
-                    .take(6)
-                    .map(|n| format!("{}: ${}", n.label, n.amount))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let top_holdings: Vec<String> = holdings.iter().take(8).map(|h| format!("{} ${} (gain ${})", h.ticker, h.market_value, h.unrealized_gain)).collect();
-        let over_budgets: Vec<String> = budgets.iter().filter(|b| b.pct_used > 90.0).map(|b| format!("{} ({:.0}%)", b.account_name, b.pct_used)).collect();
-        let mut parsed_hist: Vec<(String, String)> = Vec::new();
-        if let Some(raw_h) = history.as_deref() {
-            for line in raw_h.lines() {
-                if let Some((r, txt)) = line.split_once(':') {
-                    parsed_hist.push((r.trim().to_string(), txt.trim().to_string()));
+    let db_arc = Arc::clone(&state.db);
+    let res = tauri::async_runtime::spawn_blocking(move || -> AppResult<String> {
+        let (ctx, cfg, parsed_hist) = {
+            let db = db_arc.lock().map_err(crate::AppError::from)?;
+            let s = db.get_command_center_summary(None).map_err(crate::AppError::from)?;
+            let p = compute_portfolio_analytics(&db).map_err(crate::AppError::from)?;
+            let budgets = db.list_budgets().unwrap_or_default();
+            let bills = db.list_recurring_bills().unwrap_or_default();
+            let mut holdings = db.list_holdings().unwrap_or_default();
+            holdings.sort_by(|a, b| b.market_value.cmp(&a.market_value));
+            let tlh = find_tlh_candidates(&db).unwrap_or_default();
+            let sankey = db.get_cash_flow_sankey(3).ok();
+            let cfg = db.get_ai_config().map_err(crate::AppError::from)?;
+            let exp_cats: Vec<String> = sankey
+                .as_ref()
+                .map(|sk| {
+                    sk.nodes
+                        .iter()
+                        .filter(|n| n.group == "expense")
+                        .take(6)
+                        .map(|n| format!("{}: ${}", n.label, n.amount))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let top_holdings: Vec<String> = holdings.iter().take(8).map(|h| format!("{} ${} (gain ${})", h.ticker, h.market_value, h.unrealized_gain)).collect();
+            let over_budgets: Vec<String> = budgets.iter().filter(|b| b.pct_used > 90.0).map(|b| format!("{} ({:.0}%)", b.account_name, b.pct_used)).collect();
+            let mut parsed_hist: Vec<(String, String)> = Vec::new();
+            if let Some(raw_h) = history.as_deref() {
+                for line in raw_h.lines() {
+                    if let Some((r, txt)) = line.split_once(':') {
+                        parsed_hist.push((r.trim().to_string(), txt.trim().to_string()));
+                    }
                 }
             }
-        }
-        let ctx = format!(
-            "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo.\n\
-             YTD Realized Gains: ST ${}, LT ${}. TLH Candidates: {}.\n\
-             Portfolio: MV ${}, Basis ${}, Unrealized ${}, Est Div ${}/yr (Yield {:.2}%), Weighted ER {:.3}%, Top1 {:.1}%, Sharpe {:.2}.\n\
-             3M Expense Categories: [{}]\n\
-             Largest Holdings: [{}]\n\
-             Upcoming Bills: {} tracked | Budgets >90%: [{}]",
-            s.net_worth, s.liquid_net_worth, s.illiquid_net_worth, s.total_liabilities,
-            s.savings_rate_pct, s.emergency_runway_months,
-            s.ytd_realized_st, s.ytd_realized_lt, tlh.len(),
-            p.total_market_value, p.total_cost_basis, p.total_unrealized_gain, p.est_annual_dividends, p.portfolio_yield_pct, p.weighted_expense_ratio_pct, p.top1_weight_pct, p.sharpe_ratio,
-            exp_cats.join(", "),
-            top_holdings.join(", "),
-            bills.len(),
-            over_budgets.join(", "),
-        );
-        (ctx, cfg, parsed_hist)
-    };
-    let host = TauriToolHost {
-        db: Arc::clone(&state.db),
-    };
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        ask_wealth_assistant_with_tools(&question, &ctx, &parsed_hist, &host, &cfg)
+            let ctx = format!(
+                "Net Worth: ${} (Liquid: ${}, Illiquid: ${}, Debt: ${}). Savings Rate: {:.1}%, Emergency Runway: {:.1} mo.\n\
+                 YTD Realized Gains: ST ${}, LT ${}. TLH Candidates: {}.\n\
+                 Portfolio: MV ${}, Basis ${}, Unrealized ${}, Est Div ${}/yr (Yield {:.2}%), Weighted ER {:.3}%, Top1 {:.1}%, Sharpe {:.2}.\n\
+                 3M Expense Categories: [{}]\n\
+                 Largest Holdings: [{}]\n\
+                 Upcoming Bills: {} tracked | Budgets >90%: [{}]",
+                s.net_worth, s.liquid_net_worth, s.illiquid_net_worth, s.total_liabilities,
+                s.savings_rate_pct, s.emergency_runway_months,
+                s.ytd_realized_st, s.ytd_realized_lt, tlh.len(),
+                p.total_market_value, p.total_cost_basis, p.total_unrealized_gain, p.est_annual_dividends, p.portfolio_yield_pct, p.weighted_expense_ratio_pct, p.top1_weight_pct, p.sharpe_ratio,
+                exp_cats.join(", "),
+                top_holdings.join(", "),
+                bills.len(),
+                over_budgets.join(", "),
+            );
+            (ctx, cfg, parsed_hist)
+        };
+        let host = TauriToolHost {
+            db: db_arc,
+        };
+        Ok(ask_wealth_assistant_with_tools(&question, &ctx, &parsed_hist, &host, &cfg))
     })
     .await
-    .map_err(|e| AppError::Message(format!("Task join error: {e}")))?;
+    .map_err(|e| AppError::Message(format!("Task join error: {e}")))??;
     Ok(res)
 }
 
